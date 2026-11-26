@@ -105,6 +105,20 @@ typedef struct NetConnect {
     struct NetConnect *next;
 } NetConnect;
 
+/* read_timeout 等待项：pid 键控的重入检测（同 connects 表的模式）。
+ * entry 只在「本 actor 正挂在这个 fd 的 POLLIN 上」期间存在：
+ *   - 新调用（无 entry）：read 就绪则返回数据；EAGAIN 则登记 entry、
+ *     设 wait_deadline_ms、挂起。
+ *   - 重入（有 entry，fd 可读或 deadline 到）：先摘除 entry；deadline 已过
+ *     返回 'timeout，否则重试 read（可能再次 EAGAIN → 重新登记挂起）。
+ * 与 connects 表同樣不清理 actor 死亡残留（pid 复用窗口同 connects）。 */
+typedef struct NetReadWait {
+    int pid;
+    int fd;
+    int64_t deadline_ms; /* monotonic ms */
+    struct NetReadWait *next;
+} NetReadWait;
+
 typedef struct NetState {
     VM *vm;
     pthread_mutex_t lock;
@@ -116,6 +130,7 @@ typedef struct NetState {
     NetResolve *in_flight; /* dequeued by the resolver, getaddrinfo running */
     NetResolve *resolves;  /* done requests awaiting worker pickup */
     NetConnect *connects;  /* in-progress non-blocking connects */
+    NetReadWait *read_waits; /* suspended reads with a deadline */
     struct NetState *next;
 } NetState;
 
@@ -730,6 +745,94 @@ static Val net_read(VM *vm, Proc *p, Val *args, int nargs) {
     return result;
 }
 
+/* ============================================================
+ * net_read_timeout(fd, n, ms) — net_read 带 deadline 的变体。
+ * EAGAIN 挂起时设 p->wait_deadline_ms（VM 的 I/O poller 会在 deadline
+ * 到点唤醒 actor，整条 call 指令重执行），重入时靠 read_waits 表
+ * （pid 键）区分「fd 可读」与「deadline 到」。
+ * ============================================================ */
+static Val net_read_timeout(VM *vm, Proc *p, Val *args, int nargs) {
+    if (nargs < 3)
+        return val_int(-1);
+    int fd = (int)val_get_int(args[0]);
+    int max_len = 4096;
+    if (val_is_int(args[1]))
+        max_len = (int)val_get_int(args[1]);
+    if (max_len <= 0)
+        max_len = 4096;
+    if (max_len > 65536)
+        max_len = 65536;
+    int64_t timeout_ms = (int64_t)val_get_int(args[2]);
+    if (timeout_ms < 0)
+        timeout_ms = 0;
+
+        NetState *ns = get_net_state(vm);
+    if (!ns)
+        return val_int(-1);
+
+    /* 重入：摘除本 pid 的 entry；deadline 已过返回 'timeout，
+     * 否则解锁落到下方 read（fd 已就绪或虚假唤醒）。 */
+    {
+        pthread_mutex_lock(&ns->lock);
+        NetReadWait **pp = &ns->read_waits;
+        int expired = 0;
+        int found = 0;
+        while (*pp) {
+            NetReadWait *e = *pp;
+            if (e->pid == p->pid) {
+                found = 1;
+                *pp = e->next;
+                if (mono_now_ms() > e->deadline_ms)
+                    expired = 1;
+                free(e);
+                break;
+            }
+            pp = &e->next;
+        }
+        pthread_mutex_unlock(&ns->lock);
+        if (found) {
+            atomic_store(&p->wait_deadline_ms, -1);
+            if (expired)
+                return net_sym(vm, "timeout");
+        }
+    }
+
+    char *buf = malloc((size_t)max_len);
+    if (!buf)
+        return val_int(-1);
+    ssize_t n = read(fd, buf, (size_t)max_len);
+    if (n < 0) {
+        free(buf);
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            NetReadWait *e = malloc(sizeof(NetReadWait));
+            if (!e)
+                return val_int(-1);
+            e->pid = p->pid;
+            e->fd = fd;
+            e->deadline_ms = mono_now_ms() + timeout_ms;
+            pthread_mutex_lock(&ns->lock);
+            e->next = ns->read_waits;
+            ns->read_waits = e;
+            pthread_mutex_unlock(&ns->lock);
+            vm_watch_fd(vm, p, fd, POLLIN);
+            atomic_store(&p->wait_deadline_ms, e->deadline_ms);
+            vm_wake_poller(vm);
+            vm_yield(vm, p);
+            return val_nil();
+        }
+        p->last_errno = errno;
+        return val_int(-1);
+    }
+    if (n == 0) {
+        free(buf);
+        return sym_eof(vm);
+    }
+
+    Val result = val_string(p, buf, (int)n);
+    free(buf);
+    return result;
+}
+
 static Val net_write(VM *vm, Proc *p, Val *args, int nargs) {
     int fd = (int)val_get_int(args[0]);
     if (!val_is_string(args[1]))
@@ -758,6 +861,7 @@ TaFunc net_funcs[] = {{"listen", net_listen, 1},
                       {"connect", net_connect, 2},
                       {"connect_timeout", net_connect, 3},
                       {"read", net_read, -1}, /* -1 = variable args */
+                      {"read_timeout", net_read_timeout, 3},
                       {"write", net_write, 2},
                       {"close", net_close, 1},
                       {"errno", net_errno, 0},
@@ -778,5 +882,5 @@ void vm_load_self(VM *vm) {
      * per-call equivalent (MSG_NOSIGNAL is Linux-only, SO_NOSIGPIPE does not
      * apply to pipes). */
     signal(SIGPIPE, SIG_IGN);
-    vm_register_module(vm, "net", net_funcs, 8);
+    vm_register_module(vm, "net", net_funcs, 9);
 }

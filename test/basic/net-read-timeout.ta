@@ -1,0 +1,115 @@
+// test/basic/net-read-timeout.ta — net.read_timeout(fd, n, ms)：
+// net.read 的带 deadline 变体（connect_timeout 的「两个名字」约定）。
+//
+// Checks:
+//   1. silent fd + 300ms deadline    → 'timeout（poller 到点唤醒，
+//                                      重执行后由 read_waits 表判定）
+//   2. 数据先到 + 2s deadline        → 数据（不受 deadline 影响）
+//   3. 对端 close + 2s deadline      → 'eof（就绪优先于 deadline）
+//
+// 端口随机（碰撞重试），不占固定端口。Expected: "ok - <label>" × 3，PASS。
+// expect: PASS
+
+import "tinyactor:lib/net"
+import "tinyactor:lib/option"
+import "tinyactor:lib/random"
+import "tinyactor:lib/result"
+
+fn check(label, ok) {
+  if ok {
+    print(str.concat("ok - ", label))
+    0
+  } else {
+    print(str.concat("FAIL - ", label))
+  }
+}
+
+fn connect_retry(host, port, tries) {
+  if tries == 0 {
+    -1
+  } else {
+    let c = net.connect(host, port)
+    match c {
+      cli when int?(cli) && cli > 0 -> cli
+      _ -> connect_retry(host, port, tries - 1)
+    }
+  }
+}
+
+fn accept_retry(s) {
+  let a = net.accept(s)
+  match a {
+    nil -> accept_retry(s)
+    x -> x
+  }
+}
+
+// read_timeout 的 nil（挂起后转交）不应逃逸到 TA 层；防御性重试。
+fn rt(fd, n, ms) {
+  let d = net.read_timeout(fd, n, ms)
+  match d {
+    nil -> rt(fd, n, ms)
+    x -> x
+  }
+}
+
+type Bound {
+  Bound(sock, port)
+}
+
+fn bind_random_port(tries) {
+  if tries == 0 {
+    option.None
+  } else {
+    let r = random.rand_int(20000)
+    let p = match r {
+      result.Ok(p) -> 20000 + p
+      _ -> -1
+    }
+    if p == -1 {
+      bind_random_port(tries - 1)
+    } else {
+      let s = net.listen(p)
+      if s == -1 {
+        bind_random_port(tries - 1)
+      } else {
+        option.Some(Bound(s, p))
+      }
+    }
+  }
+}
+
+fn main() {
+  match bind_random_port(50) {
+    option.None -> print("FAIL - listen")
+    option.Some(b) -> {
+      match b {
+        Bound(lst, port) -> {
+          match connect_retry("localhost", port, 50) {
+            cli when int?(cli) && cli > 0 -> {
+              let srv = accept_retry(lst)
+              // 1. 无数据，300ms deadline → 'timeout
+              let t1 = rt(srv, 4096, 300)
+              check("timeout on silent fd", t1 == 'timeout)
+              // 2. 客户端写入后读取 → 数据
+              let _ = net.write(cli, "late-data")
+              let t2 = rt(srv, 4096, 2000)
+              check("data after write", t2 == "late-data")
+              // 3. 对端关闭 → 'eof
+              net.close(cli)
+              let t3 = rt(srv, 4096, 2000)
+              check("eof after peer close", t3 == 'eof)
+              net.close(srv)
+              net.close(lst)
+              print("PASS")
+            }
+            _ -> {
+              print("FAIL - connect")
+              net.close(lst)
+            }
+          }
+        }
+      }
+    }
+  }
+}

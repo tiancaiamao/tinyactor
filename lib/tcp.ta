@@ -153,6 +153,25 @@ fn read_fd(fd, n) -> result.Result(option.Option(String), NetErr) {
   }
 }
 
+// read_timeout：read 的带 deadline 变体（与 connect_timeout 同一「两个名字」
+// 约定）。deadline 到点仍无数据 → Err(ConnErr('timeout))——复用 connect
+// 的既有 reason 形状，不新增 NetErr 构造器，既有穷举匹配不受波及。
+pub fn read_timeout(c : TcpConn, n : Int, timeout_ms : Int) -> result.Result(option.Option(String), NetErr) {
+  match c {
+    Conn(fd) -> read_timeout_fd(fd, n, timeout_ms)
+  }
+}
+
+fn read_timeout_fd(fd, n, timeout_ms) -> result.Result(option.Option(String), NetErr) {
+  match net.read_timeout(fd, n, timeout_ms) {
+    nil -> read_timeout_fd(fd, n, timeout_ms)
+    'eof -> result.Ok(option.None)
+    'timeout -> result.Err(ConnErr('timeout))
+    -1 -> result.Err(IoErr(net.errno()))
+    data -> result.Ok(option.Some(data))
+  }
+}
+
 // write: full-write — retries suspension and partial writes until every
 // byte of s is out, then returns the total. Byte counting follows the v1
 // string convention (see header caveat).

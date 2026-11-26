@@ -102,6 +102,7 @@ import "tinyactor:lib/result"
 external fn tls.raw_wrap(fd : Int, host : String) -> a
 external fn tls.raw_hs(h) -> a
 external fn tls.raw_read(h, n : Int) -> a
+external fn tls.raw_read_timeout(h, n : Int, ms : Int) -> a
 external fn tls.raw_write(h, s : String) -> a
 external fn tls.raw_close(h, keep_fd : Int) -> a
 
@@ -173,6 +174,26 @@ fn read_h(h : Resource, n : Int) -> result.Result(option.Option(String), tcp.Net
   match tls.raw_read(h, n) {
     nil -> read_h(h, n)
     'eof -> result.Ok(option.None)
+    -1 -> result.Err(tcp.IoErr(net.errno()))
+    -2 -> result.Err(tcp.IoErr(net.errno()))
+    data -> result.Ok(option.Some(data))
+  }
+}
+
+// read_timeout：read 的带 deadline 变体（与 connect_timeout 同一「两个名字」
+// 约定）。deadline 到点仍无数据 → Err(ConnErr('timeout))——ConnErr 的
+// reason 是无类型 payload，不新增构造器，既有穷举匹配不受波及。
+pub fn read_timeout(c : TlsConn, n : Int, timeout_ms : Int) -> result.Result(option.Option(String), tcp.NetErr) {
+  match c {
+    Tls(h) -> read_timeout_h(h, n, timeout_ms)
+  }
+}
+
+fn read_timeout_h(h : Resource, n : Int, timeout_ms : Int) -> result.Result(option.Option(String), tcp.NetErr) {
+  match tls.raw_read_timeout(h, n, timeout_ms) {
+    nil -> read_timeout_h(h, n, timeout_ms)
+    'eof -> result.Ok(option.None)
+    'timeout -> result.Err(tcp.ConnErr('timeout))
     -1 -> result.Err(tcp.IoErr(net.errno()))
     -2 -> result.Err(tcp.IoErr(net.errno()))
     data -> result.Ok(option.Some(data))

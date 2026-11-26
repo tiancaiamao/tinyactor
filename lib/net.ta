@@ -47,6 +47,10 @@ external fn net.connect_timeout(host : String, port : Int, ms : Int) -> a
 external fn net.listen(port : Int) -> a
 external fn net.accept(fd : Int) -> a
 external fn net.read(fd : Int, n : Int) -> a
+// read_timeout：net.read 的带 deadline 变体（与 connect_timeout 同一
+// 「两个名字」约定）。ms 到点仍无数据 → 'timeout（poller 在 deadline
+// 唤醒 actor，整条 call 指令重执行后由 C 侧 read_waits 表判定）。
+external fn net.read_timeout(fd : Int, n : Int, ms : Int) -> a
 external fn net.write(fd : Int, s : String) -> a
 external fn net.close(fd : Int) -> a
 external fn net.errno() -> Int
