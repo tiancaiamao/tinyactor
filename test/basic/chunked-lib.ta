@@ -1,0 +1,143 @@
+// test/basic/chunked-lib.ta — lib/chunked.ta incremental HTTP chunked decoder.
+//
+// Covers: every split boundary of a body with a size extension and a
+// trailer, byte-at-a-time delivery, uppercase hex, binary payload bytes
+// (NUL/CRLF inside data), plus malformed/truncated input tolerance.
+// expect: PASS
+
+import "tinyactor:lib/chunked"
+import "tinyactor:lib/str"
+import "tinyactor:lib/list"
+
+// All probe fields are strings so comparisons stay monomorphic.
+type Probe {
+  Probe(payload, is_done, err)
+}
+
+fn check(label, got, want) {
+  if got == want {
+    print(str.concat("ok - ", label))
+    1
+  } else {
+    print(str.concat(str.concat("FAIL - ", label),
+                     str.concat(str.concat(" (got ", got), str.concat(" want ", want))))
+    0
+  }
+}
+
+fn flag(b) {
+  if b { "true" } else { "false" }
+}
+
+fn payload_of(p) {
+  match p { Probe(s, _, _) -> s }
+}
+
+fn done_of(p) {
+  match p { Probe(_, d, _) -> d }
+}
+
+fn err_of(p) {
+  match p { Probe(_, _, e) -> e }
+}
+
+fn body() {
+  "5\r\nhello\r\n3;ext=value\r\nabc\r\n0\r\nX-Trace: t1\r\n\r\n"
+}
+
+fn binary_body() {
+  str.concat(str.concat("5\r\na", str.chr(0)), str.concat("\r\nb\r\n0\r\n\r\n", ""))
+}
+
+fn quiet(label, got, want) {
+  if got == want { 1 } else { check(label, got, want) }
+}
+
+fn probe(chunk) {
+  match chunked.decode(chunk, chunked.state_new()) {
+    chunked.Decoded(parts, st) ->
+      Probe(str.join(parts, ""), flag(chunked.done(st)), chunked.error(st))
+  }
+}
+
+fn split_loop(body, k, n, acc) {
+  if k > n { acc }
+  else {
+    let got = chunked.decode_all([str.substr(body, 0, k), str.substr(body, k, n - k)])
+        split_loop(body, k + 1, n, acc + quiet(str.concat("two-chunk split@", str.from_int(k)), got, "helloabc"))
+  }
+}
+
+fn bytes_of(s, i, n, acc) {
+  if i >= n { list.reverse(acc) }
+  else { bytes_of(s, i + 1, n, cons(str.substr(s, i, 1), acc)) }
+}
+
+fn finish_probe(chunk) {
+  match chunked.decode(chunk, chunked.state_new()) {
+    chunked.Decoded(parts, st) -> match chunked.finish(st) {
+      chunked.Decoded(tail, rest) -> Probe(str.join(list.append(parts, tail), ""),
+                                           flag(chunked.done(rest)), chunked.error(rest))
+    }
+  }
+}
+
+fn main() {
+  let b = body()
+  let p = probe(b)
+  let k1 = check("single chunk", payload_of(p), "helloabc")
+  let k2 = check("single chunk done", done_of(p), "true")
+  let k3 = check("single chunk no error", err_of(p), "")
+
+  let n = str.length(b)
+  let k4 = split_loop(b, 0, n, 0)
+
+  let one_byte = chunked.decode_all(bytes_of(b, 0, n, nil))
+  let k5 = check("byte-at-a-time", one_byte, "helloabc")
+
+  let hex = chunked.decode_all(["A\r\n0123456789\r\n0\r\n\r\n"])
+  let k6 = check("uppercase hex size", hex, "0123456789")
+
+  let bin = chunked.decode_all([binary_body()])
+  let k7 = check("binary payload bytes", bin, str.concat(str.concat("a", str.chr(0)), "\r\nb"))
+
+  let term = probe("0\r\nX-Trace: t1\r\n\r\nIGNORED")
+  let k8 = check("terminator payload", payload_of(term), "")
+  let k9 = check("terminator done", done_of(term), "true")
+  let k10 = check("terminator no error", err_of(term), "")
+  let after = match chunked.decode("0\r\n\r\n", chunked.state_new()) {
+    chunked.Decoded(_, st) -> match chunked.decode("JUNK", st) {
+      chunked.Decoded(parts, rest) ->
+        Probe(str.join(parts, ""), flag(chunked.done(rest)), chunked.error(rest))
+    }
+  }
+  let k11 = check("data after done ignored", payload_of(after), "")
+  let k12 = check("still done after extra bytes", done_of(after), "true")
+
+  let bad = probe("zz\r\nabc\r\n0\r\n\r\n")
+  let k13 = check("bad hex size: no payload", payload_of(bad), "")
+  let k14 = check("bad hex size: done", done_of(bad), "true")
+  let k15 = check("bad hex size: error reported", flag(err_of(bad) != ""), "true")
+  let badcrlf = probe("3\nabc\r\n0\r\n\r\n")
+  let k16 = check("bare LF in size line: error", flag(err_of(badcrlf) != ""), "true")
+  let badterm = probe("3\r\nabcXX0\r\n\r\n")
+  let k17 = check("bad data terminator: error", flag(err_of(badterm) != ""), "true")
+
+  let truncated = finish_probe("3\r\nab")
+  let k18 = check("truncated chunk keeps received bytes", payload_of(truncated), "ab")
+  let k19 = check("truncated chunk done", done_of(truncated), "true")
+  let k20 = check("truncated chunk error", flag(err_of(truncated) != ""), "true")
+  let notrail = finish_probe("0\r\nX: y\r\n")
+  let k21 = check("unterminated trailer error", flag(err_of(notrail) != ""), "true")
+  let fresh = match chunked.finish(chunked.state_new()) {
+    chunked.Decoded(parts, st) ->
+      Probe(str.join(parts, ""), flag(chunked.done(st)), chunked.error(st))
+  }
+  let k22 = check("finish on fresh state", payload_of(fresh), "")
+  let k23 = check("finish on fresh state errors", flag(err_of(fresh) != ""), "true")
+
+  let total = k1 + k2 + k3 + k4 + k5 + k6 + k7 + k8 + k9 + k10 +
+              k11 + k12 + k13 + k14 + k15 + k16 + k17 + k18 + k19 +
+              k20 + k21 + k22 + k23
+      if total == 23 + n { print("PASS") } else { 1 / 0 }
+}
