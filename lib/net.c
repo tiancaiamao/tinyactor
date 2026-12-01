@@ -67,8 +67,11 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+
 
 #define NET_CONNECT_DEFAULT_TIMEOUT_MS 10000
 
@@ -119,6 +122,24 @@ typedef struct NetReadWait {
     struct NetReadWait *next;
 } NetReadWait;
 
+/* accept_after 等待项：与 read_waits 同构，POLLIN 挂起时按 pid 记录
+ * deadline；poller 到点唤醒 actor，重入时返回 nil（终态超时）。 */
+typedef struct NetAcceptWait {
+    int pid;
+    int fd;
+    int64_t deadline_ms;
+    struct NetAcceptWait *next;
+} NetAcceptWait;
+
+/* write_timeout 等待项：与 read_waits 同构，POLLOUT 挂起时按 pid 记录
+ * deadline；poller 在 deadline 到点唤醒 actor，重入时返回 'timeout。 */
+typedef struct NetWriteWait {
+    int pid;
+    int fd;
+    int64_t deadline_ms;
+    struct NetWriteWait *next;
+} NetWriteWait;
+
 typedef struct NetState {
     VM *vm;
     pthread_mutex_t lock;
@@ -127,11 +148,14 @@ typedef struct NetState {
     int resolver_started;
     NetResolve *resolve_queue; /* queued DNS requests (FIFO) */
     NetResolve *resolve_tail;
-    NetResolve *in_flight; /* dequeued by the resolver, getaddrinfo running */
-    NetResolve *resolves;  /* done requests awaiting worker pickup */
-    NetConnect *connects;  /* in-progress non-blocking connects */
-    NetReadWait *read_waits; /* suspended reads with a deadline */
+    NetResolve *in_flight;     /* dequeued by the resolver, getaddrinfo running */
+    NetResolve *resolves;      /* done requests awaiting worker pickup */
+    NetConnect *connects;      /* in-progress non-blocking connects */
+    NetReadWait *read_waits;   /* suspended reads with a deadline */
+    NetAcceptWait *accept_waits; /* suspended accepts with a deadline */
+    NetWriteWait *write_waits; /* suspended writes with a deadline */
     struct NetState *next;
+
 } NetState;
 
 static NetState *g_net_states = NULL;
@@ -146,6 +170,35 @@ static void set_nonblocking(int fd) {
 static Val net_sym(VM *vm, const char *name) {
     int idx = vm_intern_symbol(vm, name);
     return val_symbol((uint32_t)idx);
+}
+
+/* ---- AF_UNIX helpers ----------------------------------------------------
+ * sun_path 的容量是平台常量（macOS 104，Linux 108）。超过就先报
+ * ENAMETOOLONG，避免静默截断成另一个路径——「路径即身份」不能截断。 */
+static int net_unix_addr(struct sockaddr_un *addr, const char *path) {
+    size_t len = strlen(path);
+    if (len == 0 || len >= sizeof(addr->sun_path)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    memset(addr, 0, sizeof(*addr));
+    addr->sun_family = AF_UNIX;
+    memcpy(addr->sun_path, path, len + 1);
+    return 0;
+}
+
+/* UDS 失败信号：符号用于 match，errno 仍写回 p->last_errno 供诊断。 */
+static Val net_unix_error(VM *vm, Proc *p, int err) {
+    p->last_errno = err;
+    switch (err) {
+    case ENAMETOOLONG: return net_sym(vm, "path_too_long");
+    case ENOENT:       return net_sym(vm, "no_dir");
+    case EACCES:
+    case EPERM:        return net_sym(vm, "denied");
+    case EADDRINUSE:   return net_sym(vm, "in_use");
+    case ECONNREFUSED: return net_sym(vm, "refused");
+    default:           return net_sym(vm, "error");
+    }
 }
 
 /* Look up (or lazily create) the per-VM NetState. Never freed — see the
@@ -643,11 +696,89 @@ static Val net_connect(VM *vm, Proc *p, Val *args, int nargs) {
                                     mono_now_ms() + timeout_ms, ns);
     }
 
-    /* Slow path: enqueue DNS resolution and wait on the wake pipe. */
+        /* Slow path: enqueue DNS resolution and wait on the wake pipe. */
     return net_connect_dns_enqueue(vm, p, host->data, port, timeout_ms, ns);
 }
 
+/* net_connect_unix(path[, ms]) -> fd | nil | error symbol
+ *
+ * 与 TCP connect 共用一个 connects 表（pid 键控）：EINPROGRESS 时挂 POLLOUT
+ * 并 yield，重入走 net_connect_finish 用 SO_ERROR 区分成功/'refused/'error。
+ * macOS/Linux 上本地 socket 多数立即成功；POLLOUT 作为 UDS 连接完成唤醒点
+ * 仍然有效（失败也置 POLLOUT，由 SO_ERROR 判决）。
+ */
+static Val net_connect_unix(VM *vm, Proc *p, Val *args, int nargs) {
+    NetState *ns = get_net_state(vm);
+    if (!ns)
+        return val_int(-1);
+    if (nargs < 1 || !val_is_string(args[0]))
+        return val_int(-1);
+
+    int64_t timeout_ms = NET_CONNECT_DEFAULT_TIMEOUT_MS;
+    if (nargs >= 2 && val_is_int(args[1])) {
+        int64_t t = val_get_int(args[1]);
+        if (t > 0)
+            timeout_ms = t;
+    }
+    atomic_store(&p->wait_deadline_ms, -1);
+
+    /* 与 TCP 完全同一套重入判定：进行中连接由 connects 表认领。 */
+    {
+        int handled = 0;
+        Val v = net_connect_finish(vm, p, ns, &handled);
+        if (handled)
+            return v;
+    }
+
+    HeapString *hs = val_get_string(args[0]);
+    struct sockaddr_un addr;
+    if (net_unix_addr(&addr, hs->data) < 0)
+        return net_unix_error(vm, p, errno);
+
+    struct stat st;
+    if (lstat(hs->data, &st) == 0) {
+        if (!S_ISSOCK(st.st_mode)) {
+            p->last_errno = EEXIST;
+            return net_sym(vm, "not_socket");
+        }
+    } else {
+        return net_unix_error(vm, p, errno); /* ENOENT -> 'no_dir, EACCES -> 'denied */
+    }
+
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0)
+        return net_unix_error(vm, p, errno);
+    set_nonblocking(fd);
+
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0)
+        return val_int(fd);
+
+    if (errno == EINPROGRESS || errno == EALREADY) {
+        NetConnect *e = malloc(sizeof(NetConnect));
+        if (!e) {
+            close(fd);
+            return net_sym(vm, "error");
+        }
+        e->pid = p->pid;
+        e->fd = fd;
+        e->deadline_ms = mono_now_ms() + timeout_ms;
+        pthread_mutex_lock(&ns->lock);
+        e->next = ns->connects;
+        ns->connects = e;
+        pthread_mutex_unlock(&ns->lock);
+        vm_watch_fd(vm, p, fd, POLLOUT);
+        atomic_store(&p->wait_deadline_ms, e->deadline_ms);
+        vm_yield(vm, p);
+        return val_nil();
+    }
+
+    int err = errno;
+    close(fd);
+    return net_unix_error(vm, p, err);
+}
+
 static Val net_close(VM *vm, Proc *p, Val *args, int nargs) {
+
     int fd = (int)val_get_int(args[0]);
     close(fd);
     return val_nil();
@@ -689,11 +820,77 @@ static Val net_listen(VM *vm, Proc *p, Val *args, int nargs) {
         return val_int(-1);
     }
 
+        set_nonblocking(fd);
+    return val_int(fd);
+}
+
+/* net_listen_unix(path) -> fd | error symbol
+ *
+ * 与原版 Go UnixSocket 同形制：清理 stale socket、bind、listen，最后 chmod
+ * 0600。差别是这里不盲删活 socket：先 connect 探测，连得上（或 backlog 满）
+ * 就报 'in_use；只有 ECONNREFUSED / ENOENT 才认定 stale 并 unlink。
+ */
+static Val net_listen_unix(VM *vm, Proc *p, Val *args, int nargs) {
+    if (nargs < 1 || !val_is_string(args[0]))
+        return val_int(-1);
+    HeapString *hs = val_get_string(args[0]);
+    struct sockaddr_un addr;
+    if (net_unix_addr(&addr, hs->data) < 0)
+        return net_unix_error(vm, p, errno);
+
+    struct stat st;
+    if (lstat(hs->data, &st) == 0) {
+        if (!S_ISSOCK(st.st_mode)) {
+            p->last_errno = EEXIST;
+            return net_sym(vm, "not_socket");
+        }
+        int probe = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (probe < 0)
+            return net_unix_error(vm, p, errno);
+        set_nonblocking(probe);
+        int rc = connect(probe, (struct sockaddr *)&addr, sizeof(addr));
+        int pe = errno;
+        close(probe);
+        if (rc == 0 || pe == EAGAIN || pe == EWOULDBLOCK || pe == EINPROGRESS) {
+            p->last_errno = EADDRINUSE;
+            return net_sym(vm, "in_use");
+        }
+        if (pe != ECONNREFUSED && pe != ENOENT)
+            return net_unix_error(vm, p, pe);
+        if (unlink(hs->data) < 0 && errno != ENOENT)
+            return net_unix_error(vm, p, errno);
+    } else if (errno != ENOENT) {
+        return net_unix_error(vm, p, errno);
+    }
+
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0)
+        return net_unix_error(vm, p, errno);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        int err = errno;
+        close(fd);
+        return net_unix_error(vm, p, err);
+    }
+    if (listen(fd, 512) < 0) {
+        int err = errno;
+        close(fd);
+        unlink(hs->data);
+        return net_unix_error(vm, p, err);
+    }
     set_nonblocking(fd);
+    /* umask 只影响 bind 创建时的默认位；chmod 把最终权限钉死在 0600。
+     * 不改进程 umask——那是全局状态，且会波及其它 actor 的文件操作。 */
+    if (chmod(hs->data, 0600) < 0) {
+        int err = errno;
+        close(fd);
+        unlink(hs->data);
+        return net_unix_error(vm, p, err);
+    }
     return val_int(fd);
 }
 
 static Val net_accept(VM *vm, Proc *p, Val *args, int nargs) {
+
     int server_fd = (int)val_get_int(args[0]);
 
     int client_fd = accept(server_fd, NULL, NULL);
@@ -704,6 +901,83 @@ static Val net_accept(VM *vm, Proc *p, Val *args, int nargs) {
             return val_nil();
         }
         p->last_errno = errno;
+        return val_int(-1);
+    }
+
+    set_nonblocking(client_fd);
+    return val_int(client_fd);
+}
+
+/* ============================================================
+ * net_accept_after(fd, ms) — accept 的带 deadline 变体。
+ * 与 read_timeout 同构：EAGAIN 挂 POLLIN 时设 p->wait_deadline_ms，
+ * poller 到点唤醒后整条 call 重执行，重入时 accept_waits 表判定超时
+ * 并返回 nil（与 net_accept 的「尚未就绪」同形，但这里是终态）。
+ * ms<=0 退化为无 deadline 的 net_accept；listener 已关 (EBADF) 返回
+ * 'eof，其余 syscall 错误返回 -1 并写 net.errno()。
+ * ============================================================ */
+static Val net_accept_after(VM *vm, Proc *p, Val *args, int nargs) {
+    if (nargs < 2)
+        return val_int(-1);
+    int server_fd = (int)val_get_int(args[0]);
+    int64_t timeout_ms = (int64_t)val_get_int(args[1]);
+    if (timeout_ms < 0)
+        timeout_ms = 0;
+    if (timeout_ms == 0)
+        return net_accept(vm, p, args, 1);
+
+    NetState *ns = get_net_state(vm);
+    if (!ns)
+        return val_int(-1);
+
+    /* 重入：摘除本 pid 的 entry；deadline 已过返回 nil。 */
+    {
+        pthread_mutex_lock(&ns->lock);
+        NetAcceptWait **pp = &ns->accept_waits;
+        int expired = 0;
+        int found = 0;
+        while (*pp) {
+            NetAcceptWait *e = *pp;
+            if (e->pid == p->pid) {
+                found = 1;
+                *pp = e->next;
+                if (mono_now_ms() > e->deadline_ms)
+                    expired = 1;
+                free(e);
+                break;
+            }
+            pp = &e->next;
+        }
+        pthread_mutex_unlock(&ns->lock);
+        if (found) {
+            atomic_store(&p->wait_deadline_ms, -1);
+            if (expired)
+                return val_nil();
+        }
+    }
+
+    int client_fd = accept(server_fd, NULL, NULL);
+    if (client_fd < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            NetAcceptWait *e = malloc(sizeof(NetAcceptWait));
+            if (!e)
+                return val_int(-1);
+            e->pid = p->pid;
+            e->fd = server_fd;
+            e->deadline_ms = mono_now_ms() + timeout_ms;
+            pthread_mutex_lock(&ns->lock);
+            e->next = ns->accept_waits;
+            ns->accept_waits = e;
+            pthread_mutex_unlock(&ns->lock);
+            vm_watch_fd(vm, p, server_fd, POLLIN);
+            atomic_store(&p->wait_deadline_ms, e->deadline_ms);
+            vm_wake_poller(vm);
+            vm_yield(vm, p);
+            return val_nil();
+        }
+        p->last_errno = errno;
+        if (errno == EBADF)
+            return sym_eof(vm);
         return val_int(-1);
     }
 
@@ -766,7 +1040,7 @@ static Val net_read_timeout(VM *vm, Proc *p, Val *args, int nargs) {
     if (timeout_ms < 0)
         timeout_ms = 0;
 
-        NetState *ns = get_net_state(vm);
+    NetState *ns = get_net_state(vm);
     if (!ns)
         return val_int(-1);
 
@@ -852,8 +1126,85 @@ static Val net_write(VM *vm, Proc *p, Val *args, int nargs) {
     return val_int((int64_t)n);
 }
 
+/* ============================================================
+ * net_write_timeout(fd, s, ms) — net_write 带 deadline 的变体。
+ * 与 read_timeout 同构：EAGAIN 挂 POLLOUT 时登记 write_waits，
+ * poller 到点唤醒后重入返回 'timeout；ms<=0 退化为无 deadline 的
+ * net_write 行为（保持既有调用方语义）。
+ * ============================================================ */
+static Val net_write_timeout(VM *vm, Proc *p, Val *args, int nargs) {
+    if (nargs < 3 || !val_is_string(args[1]))
+        return val_int(-1);
+    int fd = (int)val_get_int(args[0]);
+    int64_t timeout_ms = (int64_t)val_get_int(args[2]);
+    if (timeout_ms < 0)
+        timeout_ms = 0;
+    if (timeout_ms == 0)
+        return net_write(vm, p, args, 2);
+
+    NetState *ns = get_net_state(vm);
+    if (!ns)
+        return val_int(-1);
+
+    /* 重入：摘除本 pid 的 entry；deadline 已过返回 'timeout。 */
+    {
+        pthread_mutex_lock(&ns->lock);
+        NetWriteWait **pp = &ns->write_waits;
+        int expired = 0;
+        int found = 0;
+        while (*pp) {
+            NetWriteWait *e = *pp;
+            if (e->pid == p->pid) {
+                found = 1;
+                *pp = e->next;
+                if (mono_now_ms() > e->deadline_ms)
+                    expired = 1;
+                free(e);
+                break;
+            }
+            pp = &e->next;
+        }
+        pthread_mutex_unlock(&ns->lock);
+        if (found) {
+            atomic_store(&p->wait_deadline_ms, -1);
+            if (expired)
+                return net_sym(vm, "timeout");
+        }
+    }
+
+    HeapString *hs = val_get_string(args[1]);
+    ssize_t n = write(fd, hs->data, (size_t)hs->len);
+    if (n < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            NetWriteWait *e = malloc(sizeof(NetWriteWait));
+            if (!e)
+                return val_int(-1);
+            e->pid = p->pid;
+            e->fd = fd;
+            e->deadline_ms = mono_now_ms() + timeout_ms;
+            pthread_mutex_lock(&ns->lock);
+            e->next = ns->write_waits;
+            ns->write_waits = e;
+            pthread_mutex_unlock(&ns->lock);
+            vm_watch_fd(vm, p, fd, POLLOUT);
+            atomic_store(&p->wait_deadline_ms, e->deadline_ms);
+            vm_wake_poller(vm);
+            vm_yield(vm, p);
+            return val_nil();
+        }
+        p->last_errno = errno;
+        return val_int(-1);
+    }
+    return val_int((int64_t)n);
+}
+
 TaFunc net_funcs[] = {{"listen", net_listen, 1},
+                      {"listen_unix", net_listen_unix, 1},
+                      {"connect_unix", net_connect_unix, 1},
+                      {"connect_unix_timeout", net_connect_unix, 2},
                       {"accept", net_accept, 1},
+                      {"accept_after", net_accept_after, 2},
+
                       /* 可选 timeout 拆成两个名字：`external fn` 无法表达可选
                        * 参数，一个变参名会让声明与调用点二者必有一个说谎
                        * （见 lib/net.ta 头注释）。两个名字共用同一实现，
@@ -863,7 +1214,9 @@ TaFunc net_funcs[] = {{"listen", net_listen, 1},
                       {"read", net_read, -1}, /* -1 = variable args */
                       {"read_timeout", net_read_timeout, 3},
                       {"write", net_write, 2},
+                      {"write_timeout", net_write_timeout, 3},
                       {"close", net_close, 1},
+
                       {"errno", net_errno, 0},
                       {NULL, NULL, 0}};
 
@@ -882,5 +1235,5 @@ void vm_load_self(VM *vm) {
      * per-call equivalent (MSG_NOSIGNAL is Linux-only, SO_NOSIGPIPE does not
      * apply to pipes). */
     signal(SIGPIPE, SIG_IGN);
-    vm_register_module(vm, "net", net_funcs, 9);
+                vm_register_module(vm, "net", net_funcs, 14);
 }

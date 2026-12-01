@@ -8,10 +8,18 @@
 // the typed facade: nil→retry, 'eof→Option, -1→Err(IoErr(errno))).
 //
 //   listen(port)                    -> fd | -1 | nil   (bind/listen failure)
+//   listen_unix(path)               -> fd | 'path_too_long / 'no_dir /
+//                                      'denied / 'not_socket / 'in_use /
+//                                      'error (stale socket 自动清理)
 //   accept(fd)                      -> fd | -1 | nil   (nil = not ready yet)
+//   accept_after(fd, ms)             -> fd | nil | 'eof | -1
+//                                      (nil = deadline 到；ms<=0 退化为 accept)
 //   connect(host, port)             -> fd | nil | -1 | 'dns_error /
 //   connect_timeout(host, port, ms)    'refused / 'timeout / 'error
 //                                      (nil = non-blocking connect in flight)
+//   connect_unix(path)              -> fd | nil | 'path_too_long / 'no_dir /
+//   connect_unix_timeout(path, ms)     'denied / 'not_socket / 'refused /
+//                                      'timeout / 'error (nil = connect 进行中)
 //   read(fd, n)                     -> string | 'eof | -1 | nil
 //   write(fd, s)                    -> bytes written (single write(2), may
 //                                      be short: lib/tcp.ta write_all loops)
@@ -42,15 +50,23 @@
 // (typecheck.ta seed_env), so writing them bare erases the concrete param
 // types the promise already had: `net.listen("str")` / `net.close("not-an-fd")`
 // would typecheck and silently run (close picks up fd 0).
+external fn net.listen(port : Int) -> a
+external fn net.listen_unix(path : String) -> a
+external fn net.accept(fd : Int) -> a
+external fn net.accept_after(fd : Int, ms : Int) -> a
 external fn net.connect(host : String, port : Int) -> a
 external fn net.connect_timeout(host : String, port : Int, ms : Int) -> a
-external fn net.listen(port : Int) -> a
-external fn net.accept(fd : Int) -> a
+external fn net.connect_unix(path : String) -> a
+external fn net.connect_unix_timeout(path : String, ms : Int) -> a
 external fn net.read(fd : Int, n : Int) -> a
 // read_timeout：net.read 的带 deadline 变体（与 connect_timeout 同一
 // 「两个名字」约定）。ms 到点仍无数据 → 'timeout（poller 在 deadline
 // 唤醒 actor，整条 call 指令重执行后由 C 侧 read_waits 表判定）。
 external fn net.read_timeout(fd : Int, n : Int, ms : Int) -> a
 external fn net.write(fd : Int, s : String) -> a
+// write_timeout：net.write 的带 deadline 变体。EAGAIN 挂 POLLOUT 时
+// poller 在 deadline 唤醒 actor，重入返回 'timeout；ms<=0 退化为 no deadline。
+external fn net.write_timeout(fd : Int, s : String, ms : Int) -> a
 external fn net.close(fd : Int) -> a
+
 external fn net.errno() -> Int

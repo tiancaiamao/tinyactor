@@ -1,0 +1,52 @@
+// test/module/file-read-range.ta — file.read_range(path, offset, length):
+// 只读指定字节窗口，缺文件/负参数返回 nil；fs.read_range 把 nil 抬为 Err。
+// expect: PASS
+
+import "tinyactor:lib/file"
+import "tinyactor:lib/fs"
+import "tinyactor:lib/result"
+import "tinyactor:lib/str"
+import "tinyactor:lib/vm"
+
+fn check(label, ok) {
+  if ok {
+    print(str.concat("ok - ", label))
+  } else {
+    print(str.concat("FAIL - ", label))
+  }
+  if ok { 1 } else { 0 }
+}
+
+fn main() {
+  let root = str.concat("/tmp/ta_file_read_range_", str.from_int(vm.time_us()))
+  let path = str.concat(root, "/window.txt")
+  let _ = fs.mkdir_p(root)
+  let written = file.write(path, "0123456789")
+  let full = file.read(path)
+  let mid = file.read_range(path, 4, 5)
+  let head = file.read_range(path, 0, 3)
+  let tail = file.read_range(path, 7, 100)
+  let empty = file.read_range(path, 10, 5)
+  let zero = file.read_range(path, 2, 0)
+  let bad_offset = file.read_range(path, -1, 3)
+  let bad_length = file.read_range(path, 0, -1)
+  let missing = file.read_range(str.concat(root, "/nope"), 0, 3)
+  let lifted = fs.read_range(path, 4, 5)
+  let lifted_err = fs.read_range(str.concat(root, "/nope"), 0, 3)
+
+  let total = check("write ok", written == 1) +
+    check("whole file still readable", full == "0123456789") +
+    check("middle window", mid == "45678") +
+    check("head window", head == "012") +
+    check("clamp at eof", tail == "789") +
+    check("offset at eof", empty == "") +
+    check("zero length", zero == "") +
+    check("negative offset nil", null?(bad_offset)) +
+    check("negative length nil", null?(bad_length)) +
+    check("missing file nil", null?(missing)) +
+    check("fs.read_range Ok", match lifted { result.Ok(v) -> v == "45678"; _ -> false }) +
+    check("fs.read_range Err", result.is_err(lifted_err))
+  if total == 12 { print("PASS") } else {
+    print(str.concat("FAIL - ", str.concat(str.from_int(12 - total), " of 12 checks failed")))
+  }
+}

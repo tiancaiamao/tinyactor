@@ -1,0 +1,207 @@
+// test/basic/net-write-timeout.ta — 原始 net.write_timeout(fd, s, ms) 的直接测试。
+//
+// Checks:
+//   1. 对端不读：写满内核缓冲后返回 'timeout（deadline 内，poller 唤醒）
+//   2. ms<=0（含负数）：退化为 net.write，返回写入字节数
+//   3. 正常小写入：立即可用，返回码与 net.write 一致
+//
+// 端口随机（碰撞重试），不占固定端口。Expected: "ok - <label>" × 6，PASS。
+// expect: PASS
+
+import "tinyactor:lib/net"
+import "tinyactor:lib/option"
+import "tinyactor:lib/random"
+import "tinyactor:lib/result"
+import "tinyactor:lib/str"
+import "tinyactor:lib/time"
+
+fn check(label, ok) {
+  if ok {
+    print(str.concat("ok - ", label))
+    0
+  } else {
+    let _ = print(str.concat("FAIL - ", label))
+    1
+  }
+}
+
+fn wt(fd, s, ms) {
+  match net.write_timeout(fd, s, ms) {
+    nil -> wt(fd, s, ms)
+    x -> x
+  }
+}
+
+fn rd(fd, n) {
+  match net.read(fd, n) {
+    nil -> rd(fd, n)
+    x -> x
+  }
+}
+
+fn rd_exact(fd, n, acc) {
+  if str.length(acc) >= n {
+    str.substr(acc, 0, n)
+  } else {
+    match rd(fd, n - str.length(acc)) {
+      'eof -> acc
+      part when string?(part) -> rd_exact(fd, n, str.concat(acc, part))
+      _ -> acc
+    }
+  }
+}
+
+// 原始原语每次调用单独计时；反复写同一小块直到写满缓冲，
+// 断言的是「写不动时 primitive 给出 'timeout 信号」而不是 facade 的整段语义。
+fn wt_bounded(fd, chunk, deadline) {
+  let left = deadline - time.monotonic_ms()
+  if left <= 0 {
+    'timeout
+  } else {
+    match wt(fd, chunk, left) {
+      'timeout -> 'timeout
+      'error -> 'error
+      n when int?(n) -> wt_bounded(fd, chunk, deadline)
+      _ -> 'error
+    }
+  }
+}
+
+fn grow(s, target) {
+  if str.length(s) >= target {
+    str.substr(s, 0, target)
+  } else {
+    grow(str.concat(s, s), target)
+  }
+}
+
+fn connect_retry(host, port, tries) {
+  if tries == 0 {
+    -1
+  } else {
+    let c = net.connect(host, port)
+    match c {
+      cli when int?(cli) && cli > 0 -> cli
+      _ -> connect_retry(host, port, tries - 1)
+    }
+  }
+}
+
+fn accept_retry(s) {
+  let a = net.accept(s)
+  match a {
+    nil -> accept_retry(s)
+    x -> x
+  }
+}
+
+type Bound {
+  Bound(sock, port)
+}
+
+fn bind_random_port(tries) {
+  if tries == 0 {
+    option.None
+  } else {
+    let r = random.rand_int(20000)
+    let p = match r {
+      result.Ok(p) -> 20000 + p
+      _ -> -1
+    }
+    if p == -1 {
+      bind_random_port(tries - 1)
+    } else {
+      let s = net.listen(p)
+      if s == -1 {
+        bind_random_port(tries - 1)
+      } else {
+        option.Some(Bound(s, p))
+      }
+    }
+  }
+}
+
+// 对端 accept 后一字节不读；收到 'stop 立即关 fd 并回报，避免 actor 泄漏。
+fn no_read(conn, ticks, me) {
+  if ticks <= 0 {
+    net.close(conn)
+    send(me, 'no_read_done)
+    0
+  } else {
+    match recv_after(200) {
+      'stop -> {
+        net.close(conn)
+        send(me, 'no_read_done)
+        0
+      }
+      _ -> no_read(conn, ticks - 1, me)
+    }
+  }
+}
+
+fn wait_no_read_done() {
+  match recv_after(3000) {
+    'no_read_done -> true
+    _ -> false
+  }
+}
+
+fn main() {
+  let me = self()
+  let chunk = grow("0123456789", 65536) // 64KiB，反复写直到内核发送缓冲满
+  match bind_random_port(50) {
+    option.None -> print("FAIL - listen")
+    option.Some(b) -> {
+      match b {
+        Bound(lst, port) -> {
+          match connect_retry("localhost", port, 50) {
+            cli when int?(cli) && cli > 0 -> {
+              let srv = accept_retry(lst)
+              let nr = spawn(fn { no_read(srv, 20, me) })
+              let t0 = time.monotonic_ms()
+              let r = wt_bounded(cli, chunk, t0 + 300)
+              let dt = time.monotonic_ms() - t0
+              let f1 = check("write_timeout signals timeout on silent peer", r == 'timeout)
+              let f2 = check("write_timeout respects deadline", dt >= 250 && dt <= 1200)
+              send(nr, 'stop)
+              let f3 = check("no-read peer cleaned up", wait_no_read_done())
+              net.close(cli)
+              net.close(lst)
+              match bind_random_port(50) {
+                option.None -> print("FAIL - listen (second)")
+                option.Some(b2) -> {
+                  match b2 {
+                    Bound(lst2, port2) -> {
+                      match connect_retry("localhost", port2, 50) {
+                        cli2 when int?(cli2) && cli2 > 0 -> {
+                          let srv2 = accept_retry(lst2)
+                          let n0 = wt(cli2, "abc", 0)
+                          let nneg = wt(cli2, "de", -5)
+                          let tw = time.monotonic_ms()
+                          let nsmall = wt(cli2, "fghij", 2000)
+                          let dw = time.monotonic_ms() - tw
+                          let payload = rd_exact(srv2, 10, "")
+                          let f4 = check("ms<=0 degrades to write", n0 == 3 && nneg == 2)
+                          let f5 = check("normal small write returns write code immediately",
+                            nsmall == 5 && dw < 1000)
+                          let f6 = check("bytes arrive intact", payload == "abcdefghij")
+                          net.close(srv2)
+                          net.close(cli2)
+                          net.close(lst2)
+                          if (f1 + f2 + f3 + f4 + f5 + f6) == 0 { print("PASS") }
+                          else { print("FAIL") }
+                        }
+                        _ -> print("FAIL - connect (second)")
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            _ -> print("FAIL - connect")
+          }
+        }
+      }
+    }
+  }
+}

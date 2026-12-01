@@ -33,6 +33,36 @@ external fn file.remove(String) -> Int
 external fn file.rename(String, String) -> Int
 external fn file.cwd() -> String
 external fn file.stat(String) -> List(Int)
+external fn file.read_range(String, Int, Int) -> String
+external fn file.append(String, String) -> Int
+external fn file.write_sync(String, String) -> Int
+external fn file.lock(String) -> Int
+external fn file.try_lock(String) -> Int
+external fn file.unlock(Int) -> Int
+
+fn lift_code(code) {
+
+  if code == -1 { result.Err("io") } else { result.Ok(code) }
+}
+
+// append: O_APPEND 写一行并 fsync；write_sync: tmp + fsync + rename（首次落盘）。
+pub fn append(path, text) { lift_code(file.append(path, text)) }
+pub fn write_sync(path, text) { lift_code(file.write_sync(path, text)) }
+
+// lock/try_lock 返回 fd；-1 表示冲突或 IO 错误。unlock 必须是配对的 fd。
+pub fn lock(path) { lift_code(file.lock(path)) }
+pub fn try_lock(path) { lift_code(file.try_lock(path)) }
+pub fn unlock(fd) { lift_code(file.unlock(fd)) }
+
+// read_range: Err("io") 表示文件缺失/非法参数；Ok 的字符串可能比请求的
+
+// length 短（窗口跨过 EOF）。ai6 的 lazy 加载用它只读尾部窗口。
+pub fn read_range(path, offset, length) {
+  match file.read_range(path, offset, length) {
+    nil -> result.Err("io")
+    text -> result.Ok(text)
+  }
+}
 
 pub fn mkdir_p(path) {
   file.mkdir_p(path)

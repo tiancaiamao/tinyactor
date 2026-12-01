@@ -1,0 +1,67 @@
+// test/basic/adt-actor-send.ta — 3 字段 ADT 跨 actor send 后构造器身份保持
+//
+// 背景：真实 smoke 里 ToolEnd(id, ok, output) 在 agent 侧已发出，但 ACP server
+// 侧的 match 没有命中。本向量把同样的 ADT 形状（0/1/2/3 字段 + 一层包装）
+// 经两个 actor send 后逐项 match，锁定语言层行为：构造器身份不因跨 actor
+// 深拷贝而失配；若失配，下面的 no-match 计数会打印出来。
+//
+// expect: PASS
+
+import "tinyactor:lib/str"
+
+type Ev {
+  Start
+  Text(s : String)
+  ToolStart(id : String, name : String)
+  ToolEnd(id : String, ok : Bool, output : String)
+  TokenUsage(input : Int, output : Int)
+  End(reason : String)
+}
+type Wrapped { Wrapped(event : Ev) }
+
+fn tag(e) {
+  match e {
+    Start -> "Start"
+    Text(s) -> "Text"
+    ToolStart(i, n) -> "ToolStart"
+    ToolEnd(i, ok, out) -> "ToolEnd"
+    TokenUsage(a, b) -> "TokenUsage"
+    End(r) -> "End"
+  }
+}
+
+fn relay(n, dst) {
+  if n <= 0 { 0 } else {
+    let _ = send(dst, recv())
+    relay(n - 1, dst)
+  }
+}
+
+fn collect(n, got, bad) {
+  if n <= 0 {
+    if bad == 0 && got == "Start Text ToolStart ToolEnd ToolEnd TokenUsage End " {
+      print("PASS")
+    } else {
+      print(str.concat("FAIL got=", str.concat(got, str.concat(" bad=", str.from_int(bad)))))
+    }
+  } else {
+    let msg = recv()
+    match msg {
+      Wrapped(e) -> collect(n - 1, str.concat(got, str.concat(tag(e), " ")), bad)
+      _ -> collect(n - 1, got, bad + 1)
+    }
+  }
+}
+
+fn main() {
+  let sink = spawn(fn { collect(7, "", 0) })
+  let mid = spawn(fn { relay(7, sink) })
+  send(mid, Wrapped(Start))
+  send(mid, Wrapped(Text("hello")))
+  send(mid, Wrapped(ToolStart("id", "read")))
+  send(mid, Wrapped(ToolEnd("id", true, "before")))
+  send(mid, Wrapped(ToolEnd("id", true, "after")))
+  send(mid, Wrapped(TokenUsage(10, 20)))
+  send(mid, Wrapped(End("done")))
+  let _ = recv_after(1000)
+}

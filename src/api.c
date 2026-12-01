@@ -366,8 +366,16 @@ static Val cfunc_print(VM *vm, Proc *p, Val *args, int nargs) {
 }
 
 void vm_register(VM *vm, const char *name, TaCFunc fn, int nargs) {
-    if (vm->cfunc_count >= MAX_CFUNCS)
-        return;
+    /* 静默 return 会让「第 129 个 cfunc 没注册上」变成远处一句
+     * "provides no ..."：ai6 deps 测试恰好在懒加载 timer 之前用满 128，
+     * timer 的三原语只挤进两个。容量不足必须当场说清楚。 */
+    if (vm->cfunc_count >= MAX_CFUNCS) {
+        fprintf(stderr,
+                "tavm: C function registry full (%d) while registering '%s' — "
+                "raise MAX_CFUNCS in ta.h and rebuild all modules\n",
+                MAX_CFUNCS, name);
+        exit(1);
+    }
     char *dup = strdup(name);
     if (!dup)
         return;

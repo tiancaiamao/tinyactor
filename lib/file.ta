@@ -22,7 +22,18 @@
 //
 // No runtime lift lives here; this file is the signature layer only.
 
+// append/write_sync/lock/try_lock/unlock: 返回 1（成功）/ fd ≥ 0 / -1（失败）；
+// fs.ta 把 -1 抬为 Err("io")。append 内部 O_APPEND + fsync；write_sync 内部
+// tmp + fsync + rename；lock 用 flock(LOCK_EX)，try_lock 用 LOCK_EX|LOCK_NB。
 external fn file.mkdir_p(String) -> Int
+
+external fn file.read_range(String, Int, Int) -> String
+external fn file.append(String, String) -> Int
+external fn file.write_sync(String, String) -> Int
+external fn file.lock(String) -> Int
+external fn file.try_lock(String) -> Int
+external fn file.unlock(Int) -> Int
+
 // C signatures (lib/file.c): list_dir String -> List(String)|-1,
 // cwd -> String|-1, stat String -> List(Int)|-1 (fixed [size, mtime]).
 // Lifted to Result in lib/fs.ta; sentinel patterns carry no static
@@ -32,3 +43,6 @@ external fn file.remove(String) -> Int
 external fn file.rename(String, String) -> Int
 external fn file.cwd() -> String
 external fn file.stat(String) -> List(Int)
+
+// read_range: 字节窗口 [offset, offset+length)；缺文件/负参数返回 nil，
+// 越过 EOF 时截断为空串。
