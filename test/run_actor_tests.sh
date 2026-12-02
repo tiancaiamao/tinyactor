@@ -1,6 +1,12 @@
 #!/bin/bash
 # test/run_actor_tests.sh — run the actor/concurrency tests
 source "$(dirname "$0")/lib.sh"
+# 插桩构建下 8 actors × 60 轮 spawn/wait 比 plain 慢一个量级（本机 TSAN
+# 实测 72s，plain 1s）——60s 默认预算连一次都跑不完，重试只会把失败
+# 拖成 3×60s。与 run_module_tests.sh 同一口径：按构建配置加宽。
+case "${MOD_SUFFIX:-}" in
+  _*) TEST_TIMEOUT=$(( TEST_TIMEOUT < 300 ? 300 : TEST_TIMEOUT )) ;;
+esac
   # The 1M actor resource gate runs separately on Linux; it must not be part
 # of the ordinary actor suite or compete with the other test categories.
 SKIP_LIST="$SKIP_LIST million-actors-ready.ta"
