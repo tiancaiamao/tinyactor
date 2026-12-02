@@ -40,24 +40,30 @@ PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 # the limit, otherwise the command's own exit status.
 if ! command -v timeout >/dev/null 2>&1; then
   if command -v gtimeout >/dev/null 2>&1; then
-    timeout() { gtimeout "$@"; }
+        timeout() { gtimeout "$@"; }
   else
     timeout() {
       local secs=$1; shift
-      "$@" &
+      # 后台命令的默认 stdin 是 /dev/null；fd 0 是管道时（stdin-fd0 用例）
+      # 必须先存一份，否则被测进程一上来就读到 EOF。
+      exec 9<&0
+      "$@" <&9 &
       local pid=$!
       local waited=0
       while kill -0 "$pid" 2>/dev/null; do
         if [ "$waited" -ge "$secs" ]; then
           kill -TERM "$pid" 2>/dev/null
           wait "$pid" 2>/dev/null
+          exec 9<&-
           return 124
         fi
         sleep 1
         waited=$((waited + 1))
       done
       wait "$pid"
-      return $?
+      local status=$?
+      exec 9<&-
+      return $status
     }
   fi
 fi

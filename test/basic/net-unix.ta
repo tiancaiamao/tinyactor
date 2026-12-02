@@ -112,10 +112,11 @@ fn drain(fd, acc) {
   }
 }
 
-// stat -f 是 macOS，stat -c 是 Linux；两者都通过 sh 的 fallback 覆盖。
+// Linux 的 `stat -f %Lp` 会输出别的东西且可能成功，必须先试 Linux 的 -c；
+// macOS 的 stat 没有 -c，会失败后回落到 -f。
 fn stat_mode(path) {
   match process.run("/bin/sh", ["-c",
-    "stat -f %Lp \"$1\" 2>/dev/null || stat -c %a \"$1\"", "sh", path]) {
+    "stat -c %a \"$1\" 2>/dev/null || stat -f %Lp \"$1\"", "sh", path]) {
     result.Err(_) -> ""
     result.Ok(p) -> {
       process.close_stdin(p)
