@@ -553,8 +553,8 @@ static Val net_connect(VM *vm, Proc *p, Val *args, int nargs) {
     if (r) {
         if (now >= r->deadline_ms) {
             /* The DNS finished, but the overall deadline has already
-             * passed — treat the whole connect as timed out, matching the
-             * stage-3 '> deadline' rule. */
+             * passed — treat the whole connect as timed out, matching
+             * the stage-3 boundary (ta_deadline_passed). */
             struct addrinfo *ai = r->ai;
             int pipe_r = r->pipe_r, pipe_w = r->pipe_w;
             net_resolve_remove(ns, r);
