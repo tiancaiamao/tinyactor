@@ -835,8 +835,10 @@ ensure_tavm_driver() {
 # 的，换 CWD 会让编译器自己的 stdlib dylib 不可达；运行半程的 cwd 留在调用
 # 方（程序自己的 dylib 语义不变）。
 # emit_kl 非空时多写一份 .kl 文本（不参与编译，<out> 逐字节不变）。
-# env -u TA_ACTOR_HEAP：程序级 arena knob 只约束运行半程；编译宿主（driver）
-# 跑在默认 heap 下，与旧链 build 同语义。
+# env -u TA_ACTOR_HEAP, env -u TA_GC_STRESS：程序级 arena / GC stress knob
+# 只约束运行半程；编译宿主（driver）跑在默认 heap、不做每次分配回收，
+# 与旧链 build 同语义。TSAN 下编译半程若也 stress，单个测试编译从 <1s
+# 涨到 346s，900s 超时就是这么来的。
 build_tavm() {
     local src="$1" out="$2" emit_kl="${3:-}" cov="${4:-}"
     require_source "$src" || return 1
@@ -864,7 +866,7 @@ build_tavm() {
     else
         set --
     fi
-    (cd "$SCRIPT_DIR" && env -u TA_ACTOR_HEAP "$TAVM" -q "$TAVM_DRIVER_BC" \
+    (cd "$SCRIPT_DIR" && env -u TA_ACTOR_HEAP -u TA_GC_STRESS "$TAVM" -q "$TAVM_DRIVER_BC" \
         "$@" "$src" "$out" "$CACHE_DIR")
 }
 
@@ -878,7 +880,7 @@ build_from_kl() {
         return 1
     fi
     ensure_tavm_driver || return 1
-    (cd "$SCRIPT_DIR" && env -u TA_ACTOR_HEAP "$TAVM" -q "$TAVM_DRIVER_BC" --from-kl "$kl" "$out")
+    (cd "$SCRIPT_DIR" && env -u TA_ACTOR_HEAP -u TA_GC_STRESS "$TAVM" -q "$TAVM_DRIVER_BC" --from-kl "$kl" "$out")
 }
 
 # emit_kl_only <src.ta> <out.kl>：只写 .kl 文本（gcc -S 语义），不出字节码。
