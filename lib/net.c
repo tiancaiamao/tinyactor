@@ -100,44 +100,9 @@ typedef struct NetResolve {
     struct NetResolve *next;
 } NetResolve;
 
-typedef struct NetConnect {
-    int pid;
-    int fd;
-    int64_t deadline_ms; /* monotonic ms */
-    struct NetConnect *next;
-} NetConnect;
-
-/* read_timeout 等待项：pid 键控的重入检测（同 connects 表的模式）。
- * entry 只在「本 actor 正挂在这个 fd 的 POLLIN 上」期间存在：
- *   - 新调用（无 entry）：read 就绪则返回数据；EAGAIN 则登记 entry、
- *     设 wait_deadline_ms、挂起。
- *   - 重入（有 entry，fd 可读或 deadline 到）：先摘除 entry；deadline 已过
- *     返回 'timeout，否则重试 read（可能再次 EAGAIN → 重新登记挂起）。
- * 与 connects 表同樣不清理 actor 死亡残留（pid 复用窗口同 connects）。 */
-typedef struct NetReadWait {
-    int pid;
-    int fd;
-    int64_t deadline_ms; /* monotonic ms */
-    struct NetReadWait *next;
-} NetReadWait;
-
-/* accept_after 等待项：与 read_waits 同构，POLLIN 挂起时按 pid 记录
- * deadline；poller 到点唤醒 actor，重入时返回 nil（终态超时）。 */
-typedef struct NetAcceptWait {
-    int pid;
-    int fd;
-    int64_t deadline_ms;
-    struct NetAcceptWait *next;
-} NetAcceptWait;
-
-/* write_timeout 等待项：与 read_waits 同构，POLLOUT 挂起时按 pid 记录
- * deadline；poller 在 deadline 到点唤醒 actor，重入时返回 'timeout。 */
-typedef struct NetWriteWait {
-    int pid;
-    int fd;
-    int64_t deadline_ms;
-    struct NetWriteWait *next;
-} NetWriteWait;
+/* Deadline 等待项：TaWaitEntry（ta_inline.h）为 net/tls 共用。登记表
+ * 不清理 actor 死亡残留（pid 复用窗口同 connects）。
+ */
 
 typedef struct NetState {
     VM *vm;
@@ -147,12 +112,12 @@ typedef struct NetState {
     int resolver_started;
     NetResolve *resolve_queue; /* queued DNS requests (FIFO) */
     NetResolve *resolve_tail;
-    NetResolve *in_flight;       /* dequeued by the resolver, getaddrinfo running */
-    NetResolve *resolves;        /* done requests awaiting worker pickup */
-    NetConnect *connects;        /* in-progress non-blocking connects */
-    NetReadWait *read_waits;     /* suspended reads with a deadline */
-    NetAcceptWait *accept_waits; /* suspended accepts with a deadline */
-    NetWriteWait *write_waits;   /* suspended writes with a deadline */
+    NetResolve *in_flight;     /* dequeued by the resolver, getaddrinfo running */
+    NetResolve *resolves;      /* done requests awaiting worker pickup */
+    TaWaitEntry *connects;     /* in-progress non-blocking connects */
+    TaWaitEntry *read_waits;   /* suspended reads with a deadline */
+    TaWaitEntry *accept_waits; /* suspended accepts with a deadline */
+    TaWaitEntry *write_waits;  /* suspended writes with a deadline */
     struct NetState *next;
 
 } NetState;
@@ -366,12 +331,12 @@ static void net_resolve_unlink_queue(NetState *ns, NetResolve *r) {
 static Val net_connect_finish(VM *vm, Proc *p, NetState *ns, int *handled) {
     *handled = 0;
     pthread_mutex_lock(&ns->lock);
-    NetConnect **pp = &ns->connects;
+    TaWaitEntry **pp = &ns->connects;
     while (*pp) {
-        NetConnect *e = *pp;
+        TaWaitEntry *e = *pp;
         if (e->pid == p->pid) {
             *handled = 1;
-            if (mono_now_ms() >= e->deadline_ms) {
+            if (ta_deadline_passed(e->deadline_ms)) {
                 *pp = e->next;
                 pthread_mutex_unlock(&ns->lock);
                 close(e->fd);
@@ -448,7 +413,7 @@ static Val net_connect_sockaddr(VM *vm, Proc *p, const struct sockaddr *sa, sock
         return val_int(fd); /* connected immediately (loopback) */
 
     if (errno == EINPROGRESS || errno == EALREADY) {
-        NetConnect *e = malloc(sizeof(NetConnect));
+        TaWaitEntry *e = malloc(sizeof(TaWaitEntry));
         if (!e) {
             close(fd);
             return net_sym(vm, "error");
@@ -759,7 +724,7 @@ static Val net_connect_unix(VM *vm, Proc *p, Val *args, int nargs) {
         return val_int(fd);
 
     if (errno == EINPROGRESS || errno == EALREADY) {
-        NetConnect *e = malloc(sizeof(NetConnect));
+        TaWaitEntry *e = malloc(sizeof(TaWaitEntry));
         if (!e) {
             close(fd);
             return net_sym(vm, "error");
@@ -936,35 +901,20 @@ static Val net_accept_after(VM *vm, Proc *p, Val *args, int nargs) {
         return val_int(-1);
 
     /* 重入：摘除本 pid 的 entry；deadline 已过返回 nil。 */
-    {
-        pthread_mutex_lock(&ns->lock);
-        NetAcceptWait **pp = &ns->accept_waits;
-        int expired = 0;
-        int found = 0;
-        while (*pp) {
-            NetAcceptWait *e = *pp;
-            if (e->pid == p->pid) {
-                found = 1;
-                *pp = e->next;
-                if (mono_now_ms() >= e->deadline_ms)
-                    expired = 1;
-                free(e);
-                break;
-            }
-            pp = &e->next;
-        }
-        pthread_mutex_unlock(&ns->lock);
-        if (found) {
-            atomic_store(&p->wait_deadline_ms, -1);
-            if (expired)
-                return val_nil();
-        }
+    pthread_mutex_lock(&ns->lock);
+    int expired = 0;
+    int found = ta_wait_take(&ns->accept_waits, p->pid, &expired);
+    pthread_mutex_unlock(&ns->lock);
+    if (found) {
+        atomic_store(&p->wait_deadline_ms, -1);
+        if (expired)
+            return val_nil();
     }
 
     int client_fd = accept(server_fd, NULL, NULL);
     if (client_fd < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            NetAcceptWait *e = malloc(sizeof(NetAcceptWait));
+            TaWaitEntry *e = malloc(sizeof(TaWaitEntry));
             if (!e)
                 return val_int(-1);
             e->pid = p->pid;
@@ -1051,29 +1001,14 @@ static Val net_read_timeout(VM *vm, Proc *p, Val *args, int nargs) {
 
     /* 重入：摘除本 pid 的 entry；deadline 已过返回 'timeout，
      * 否则解锁落到下方 read（fd 已就绪或虚假唤醒）。 */
-    {
-        pthread_mutex_lock(&ns->lock);
-        NetReadWait **pp = &ns->read_waits;
-        int expired = 0;
-        int found = 0;
-        while (*pp) {
-            NetReadWait *e = *pp;
-            if (e->pid == p->pid) {
-                found = 1;
-                *pp = e->next;
-                if (mono_now_ms() >= e->deadline_ms)
-                    expired = 1;
-                free(e);
-                break;
-            }
-            pp = &e->next;
-        }
-        pthread_mutex_unlock(&ns->lock);
-        if (found) {
-            atomic_store(&p->wait_deadline_ms, -1);
-            if (expired)
-                return net_sym(vm, "timeout");
-        }
+    pthread_mutex_lock(&ns->lock);
+    int expired = 0;
+    int found = ta_wait_take(&ns->read_waits, p->pid, &expired);
+    pthread_mutex_unlock(&ns->lock);
+    if (found) {
+        atomic_store(&p->wait_deadline_ms, -1);
+        if (expired)
+            return net_sym(vm, "timeout");
     }
 
     char *buf = malloc((size_t)max_len);
@@ -1083,7 +1018,7 @@ static Val net_read_timeout(VM *vm, Proc *p, Val *args, int nargs) {
     if (n < 0) {
         free(buf);
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            NetReadWait *e = malloc(sizeof(NetReadWait));
+            TaWaitEntry *e = malloc(sizeof(TaWaitEntry));
             if (!e)
                 return val_int(-1);
             e->pid = p->pid;
@@ -1152,36 +1087,21 @@ static Val net_write_timeout(VM *vm, Proc *p, Val *args, int nargs) {
         return val_int(-1);
 
     /* 重入：摘除本 pid 的 entry；deadline 已过返回 'timeout。 */
-    {
-        pthread_mutex_lock(&ns->lock);
-        NetWriteWait **pp = &ns->write_waits;
-        int expired = 0;
-        int found = 0;
-        while (*pp) {
-            NetWriteWait *e = *pp;
-            if (e->pid == p->pid) {
-                found = 1;
-                *pp = e->next;
-                if (mono_now_ms() >= e->deadline_ms)
-                    expired = 1;
-                free(e);
-                break;
-            }
-            pp = &e->next;
-        }
-        pthread_mutex_unlock(&ns->lock);
-        if (found) {
-            atomic_store(&p->wait_deadline_ms, -1);
-            if (expired)
-                return net_sym(vm, "timeout");
-        }
+    pthread_mutex_lock(&ns->lock);
+    int expired = 0;
+    int found = ta_wait_take(&ns->write_waits, p->pid, &expired);
+    pthread_mutex_unlock(&ns->lock);
+    if (found) {
+        atomic_store(&p->wait_deadline_ms, -1);
+        if (expired)
+            return net_sym(vm, "timeout");
     }
 
     HeapString *hs = val_get_string(args[1]);
     ssize_t n = write(fd, hs->data, (size_t)hs->len);
     if (n < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            NetWriteWait *e = malloc(sizeof(NetWriteWait));
+            TaWaitEntry *e = malloc(sizeof(TaWaitEntry));
             if (!e)
                 return val_int(-1);
             e->pid = p->pid;
