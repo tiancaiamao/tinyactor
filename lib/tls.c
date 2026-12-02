@@ -367,14 +367,17 @@ static Val tls_raw_read_timeout(VM *vm, Proc *p, Val *args, int nargs) {
             timeout_ms = 60000;
     }
 
-    /* 重入：deadline 到点 → 'timeout；未到 → 继续读。 */
+    /* 重入：无论是否到点都清 deadline——否则下一次普通 I/O wait 会带着
+     * 过期的 deadline 被 poller 反复空转唤醒；到点才返回 'timeout。 */
     int expired = 0;
+    int found = 0;
     pthread_mutex_lock(&g_tls_read_lock);
     {
         TlsReadWait **pp = &g_tls_read_waits;
         while (*pp) {
             TlsReadWait *e = *pp;
             if (e->pid == p->pid) {
+                found = 1;
                 *pp = e->next;
                 if (mono_now_ms() > e->deadline_ms)
                     expired = 1;
@@ -385,9 +388,10 @@ static Val tls_raw_read_timeout(VM *vm, Proc *p, Val *args, int nargs) {
         }
     }
     pthread_mutex_unlock(&g_tls_read_lock);
-    if (expired) {
+    if (found) {
         atomic_store(&p->wait_deadline_ms, -1);
-        return tls_sym_timeout(vm);
+        if (expired)
+            return tls_sym_timeout(vm);
     }
 
     char *buf = malloc((size_t)max_len);
@@ -491,12 +495,14 @@ static Val tls_raw_write_timeout(VM *vm, Proc *p, Val *args, int nargs) {
     }
 
     int expired = 0;
+    int found = 0;
     pthread_mutex_lock(&g_tls_write_lock);
     {
         TlsWriteWait **pp = &g_tls_write_waits;
         while (*pp) {
             TlsWriteWait *e = *pp;
             if (e->pid == p->pid) {
+                found = 1;
                 *pp = e->next;
                 if (mono_now_ms() > e->deadline_ms)
                     expired = 1;
@@ -507,9 +513,10 @@ static Val tls_raw_write_timeout(VM *vm, Proc *p, Val *args, int nargs) {
         }
     }
     pthread_mutex_unlock(&g_tls_write_lock);
-    if (expired) {
+    if (found) {
         atomic_store(&p->wait_deadline_ms, -1);
-        return tls_sym_timeout(vm);
+        if (expired)
+            return tls_sym_timeout(vm);
     }
 
     HeapString *hs = val_get_string(args[1]);

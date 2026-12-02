@@ -96,7 +96,8 @@ run_tls_tests() {
     >"$outlog" 2>&1
   local rc=$?
 
-  if [ $rc -ne 0 ] || grep -q "FAIL" "$outlog" || ! grep -q "ok - real handshake echo" "$outlog"; then
+    if [ $rc -ne 0 ] || grep -q "FAIL" "$outlog" || ! grep -q "ok - real handshake echo" "$outlog" ||
+     ! grep -q "ok - write_timeout full large write" "$outlog"; then
     echo -e "${RED}FAIL${NC} (rc=$rc)"
     sed 's/^/    /' "$outlog"
     FAILED=$((FAILED + 1))
