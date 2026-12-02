@@ -72,7 +72,6 @@
 #include <time.h>
 #include <unistd.h>
 
-
 #define NET_CONNECT_DEFAULT_TIMEOUT_MS 10000
 
 /* ============================================================
@@ -148,12 +147,12 @@ typedef struct NetState {
     int resolver_started;
     NetResolve *resolve_queue; /* queued DNS requests (FIFO) */
     NetResolve *resolve_tail;
-    NetResolve *in_flight;     /* dequeued by the resolver, getaddrinfo running */
-    NetResolve *resolves;      /* done requests awaiting worker pickup */
-    NetConnect *connects;      /* in-progress non-blocking connects */
-    NetReadWait *read_waits;   /* suspended reads with a deadline */
+    NetResolve *in_flight;       /* dequeued by the resolver, getaddrinfo running */
+    NetResolve *resolves;        /* done requests awaiting worker pickup */
+    NetConnect *connects;        /* in-progress non-blocking connects */
+    NetReadWait *read_waits;     /* suspended reads with a deadline */
     NetAcceptWait *accept_waits; /* suspended accepts with a deadline */
-    NetWriteWait *write_waits; /* suspended writes with a deadline */
+    NetWriteWait *write_waits;   /* suspended writes with a deadline */
     struct NetState *next;
 
 } NetState;
@@ -191,13 +190,19 @@ static int net_unix_addr(struct sockaddr_un *addr, const char *path) {
 static Val net_unix_error(VM *vm, Proc *p, int err) {
     p->last_errno = err;
     switch (err) {
-    case ENAMETOOLONG: return net_sym(vm, "path_too_long");
-    case ENOENT:       return net_sym(vm, "no_dir");
+    case ENAMETOOLONG:
+        return net_sym(vm, "path_too_long");
+    case ENOENT:
+        return net_sym(vm, "no_dir");
     case EACCES:
-    case EPERM:        return net_sym(vm, "denied");
-    case EADDRINUSE:   return net_sym(vm, "in_use");
-    case ECONNREFUSED: return net_sym(vm, "refused");
-    default:           return net_sym(vm, "error");
+    case EPERM:
+        return net_sym(vm, "denied");
+    case EADDRINUSE:
+        return net_sym(vm, "in_use");
+    case ECONNREFUSED:
+        return net_sym(vm, "refused");
+    default:
+        return net_sym(vm, "error");
     }
 }
 
@@ -696,7 +701,7 @@ static Val net_connect(VM *vm, Proc *p, Val *args, int nargs) {
                                     mono_now_ms() + timeout_ms, ns);
     }
 
-        /* Slow path: enqueue DNS resolution and wait on the wake pipe. */
+    /* Slow path: enqueue DNS resolution and wait on the wake pipe. */
     return net_connect_dns_enqueue(vm, p, host->data, port, timeout_ms, ns);
 }
 
@@ -820,7 +825,7 @@ static Val net_listen(VM *vm, Proc *p, Val *args, int nargs) {
         return val_int(-1);
     }
 
-        set_nonblocking(fd);
+    set_nonblocking(fd);
     return val_int(fd);
 }
 
@@ -1235,5 +1240,5 @@ void vm_load_self(VM *vm) {
      * per-call equivalent (MSG_NOSIGNAL is Linux-only, SO_NOSIGPIPE does not
      * apply to pipes). */
     signal(SIGPIPE, SIG_IGN);
-                vm_register_module(vm, "net", net_funcs, 14);
+    vm_register_module(vm, "net", net_funcs, 14);
 }
