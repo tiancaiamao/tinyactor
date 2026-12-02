@@ -67,6 +67,8 @@ external fn process.raw_stdout_r(h) -> Int
 external fn process.raw_wait(h) -> Int
 external fn process.raw_close(h) -> Int
 external fn process.raw_close_stdin(h) -> Int
+external fn process.raw_pid(h) -> Int
+external fn process.raw_kill_tree(h, sig : Int) -> Int
 
 // raw_run returns the resource on success and Int -1 on failure (the
 // `a` return type keeps that duality honest); int? dispatches — there
@@ -112,5 +114,20 @@ pub fn close(p : Proc) {
 pub fn close_stdin(p : Proc) {
   match p {
     P(h) -> process.raw_close_stdin(h)
+  }
+}
+
+// 子进程位于独立进程组（pgid == pid）。pid 为该子进程 pid；
+// kill_tree 向整个进程组发信号（如 9 = SIGKILL），返回 0 成功 / -1 失败 / -2 非 owner。
+// wait/close 之后句柄释放，两者均返回 -1。
+pub fn pid(p : Proc) {
+  match p {
+    P(h) -> process.raw_pid(h)
+  }
+}
+
+pub fn kill_tree(p : Proc, sig : Int) {
+  match p {
+    P(h) -> process.raw_kill_tree(h, sig)
   }
 }

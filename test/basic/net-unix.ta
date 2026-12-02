@@ -1,0 +1,341 @@
+// test/basic/net-unix.ta — AF_UNIX socket 基础能力（listen_unix/connect_unix）。
+//
+// Checks:
+//   1. listen/connect/accept 往返 + socket 文件权限 0600（stat 检查）
+//   2. stale socket（无人监听的残留文件）能自动清理后重新 bind
+//   3. 活 socket 不被抢占：第二次 listen_unix 返回 'in_use
+//   4. 错误可区分：'path_too_long / 'no_dir / 'not_socket / 'denied
+//   5. UDS fd 与 write_timeout / read_timeout 组合：对端不读/不写时给 'timeout
+//
+// Expected: "ok - <label>" × 12，末行 PASS。
+// expect: PASS
+
+import "tinyactor:lib/fs"
+import "tinyactor:lib/net"
+import "tinyactor:lib/option"
+import "tinyactor:lib/process"
+import "tinyactor:lib/random"
+import "tinyactor:lib/result"
+import "tinyactor:lib/str"
+import "tinyactor:lib/time"
+
+fn check(label, ok) {
+  if ok {
+    print(str.concat("ok - ", label))
+    0
+  } else {
+    print(str.concat("FAIL - ", label))
+    1
+  }
+}
+
+fn rand_path(tag) {
+  let n = match random.rand_int(1000000000) {
+    result.Ok(v) -> v
+    result.Err(_) -> 0
+  }
+  str.concat(str.concat("/tmp/tuds-", tag), str.concat("-", str.concat(str.from_int(n), ".sock")))
+}
+
+fn repeat(s, n) {
+  if n <= 0 {
+    ""
+  } else if n == 1 {
+    s
+  } else {
+    let half = repeat(s, n / 2)
+    if n % 2 == 0 {
+      str.concat(half, half)
+    } else {
+      str.concat(str.concat(half, half), s)
+    }
+  }
+}
+
+fn retry_connect(path, tries) {
+  if tries <= 0 {
+    -1
+  } else {
+    match net.connect_unix(path) {
+      fd when int?(fd) && fd >= 0 -> fd
+      _ -> retry_connect(path, tries - 1)
+    }
+  }
+}
+
+fn retry_accept(fd, tries) {
+  if tries <= 0 {
+    -1
+  } else {
+    match net.accept(fd) {
+      c when int?(c) && c >= 0 -> c
+      _ -> retry_accept(fd, tries - 1)
+    }
+  }
+}
+
+fn read_some(fd, n) {
+  match net.read(fd, n) {
+    nil -> read_some(fd, n)
+    x -> x
+  }
+}
+
+fn read_exact(fd, n, acc) {
+  if str.length(acc) >= n {
+    str.substr(acc, 0, n)
+  } else {
+    match read_some(fd, n - str.length(acc)) {
+      'eof -> acc
+      part when string?(part) -> read_exact(fd, n, str.concat(acc, part))
+      _ -> acc
+    }
+  }
+}
+
+fn write_some(fd, s, n) {
+  match net.write(fd, str.substr(s, n, str.length(s) - n)) {
+    nil -> write_some(fd, s, n)
+    k when int?(k) && k > 0 -> {
+      if n + k >= str.length(s) { 1 } else { write_some(fd, s, n + k) }
+    }
+    _ -> 0
+  }
+}
+
+fn drain(fd, acc) {
+  match net.read(fd, 4096) {
+    nil -> drain(fd, acc)
+    'eof -> acc
+    -1 -> acc
+    d -> drain(fd, str.concat(acc, d))
+  }
+}
+
+// Linux 的 `stat -f %Lp` 会输出别的东西且可能成功，必须先试 Linux 的 -c；
+// macOS 的 stat 没有 -c，会失败后回落到 -f。
+fn stat_mode(path) {
+  match process.run("/bin/sh", ["-c",
+    "stat -c %a \"$1\" 2>/dev/null || stat -f %Lp \"$1\"", "sh", path]) {
+    result.Err(_) -> ""
+    result.Ok(p) -> {
+      process.close_stdin(p)
+      let out = str.trim(drain(process.stdout_r(p), ""))
+      let _ = process.wait(p)
+      out
+    }
+  }
+}
+
+fn sh_ok(script) {
+  match process.run("/bin/sh", ["-c", script, "sh"]) {
+    result.Err(_) -> 0
+    result.Ok(p) -> {
+      process.close_stdin(p)
+      let _ = drain(process.stdout_r(p), "")
+      let code = process.wait(p)
+      if code == 0 { 1 } else { 0 }
+    }
+  }
+}
+
+// 对端 accept 后一字节不读；收到 'stop 立刻关 fd，避免 actor 泄漏。
+fn quiet_peer(fd, me) {
+  match recv_after(200) {
+    'stop -> {
+      net.close(fd)
+      send(me, 'quiet_done)
+      0
+    }
+    _ -> quiet_peer(fd, me)
+  }
+}
+
+fn wait_quiet() {
+  match recv_after(3000) {
+    'quiet_done -> true
+    _ -> false
+  }
+}
+
+fn grow(s, target) {
+  if str.length(s) >= target {
+    str.substr(s, 0, target)
+  } else {
+    grow(str.concat(s, s), target)
+  }
+}
+
+fn wt_bounded(fd, chunk, deadline) {
+  let left = deadline - time.monotonic_ms()
+  if left <= 0 {
+    'timeout
+  } else {
+    match net.write_timeout(fd, chunk, left) {
+      'timeout -> 'timeout
+      'error -> 'error
+      n when int?(n) && n > 0 -> wt_bounded(fd, chunk, deadline)
+      nil -> wt_bounded(fd, chunk, deadline)
+      _ -> 'error
+    }
+  }
+}
+
+fn rt(fd, n, ms) {
+  match net.read_timeout(fd, n, ms) {
+    nil -> rt(fd, n, ms)
+    x -> x
+  }
+}
+
+fn close_all(fds) {
+  match fds {
+    nil -> 0
+    _ -> {
+      net.close(car(fds))
+      close_all(cdr(fds))
+    }
+  }
+}
+
+fn case_roundtrip() {
+  let p = rand_path("rt")
+  match net.listen_unix(p) {
+    lst when int?(lst) && lst >= 0 -> {
+      let mode = stat_mode(p)
+      let cli = retry_connect(p, 20)
+      let srv = retry_accept(lst, 20)
+      let w1 = write_some(cli, "ping", 0)
+      let got = read_exact(srv, 4, "")
+      let w2 = write_some(srv, "pong", 0)
+      let back = read_exact(cli, 4, "")
+      let f_mode = check("socket mode is 0600", mode == "600")
+      let f_rt = check("listen/connect/accept roundtrip",
+        w1 == 1 && w2 == 1 && got == "ping" && back == "pong")
+      close_all([cli, srv, lst])
+      let _ = fs.remove(p)
+      f_mode + f_rt
+    }
+    _ -> check("listen/connect/accept roundtrip", false)
+  }
+}
+
+fn case_stale() {
+  let p = rand_path("stale")
+  match net.listen_unix(p) {
+        old when int?(old) && old >= 0 -> {
+      net.close(old) // 只关 fd，故意留下 socket 文件
+      match net.listen_unix(p) {
+        lst2 when int?(lst2) && lst2 >= 0 -> {
+          let cli = retry_connect(p, 20)
+          let srv = retry_accept(lst2, 20)
+          let ok = cli >= 0 && srv >= 0
+          close_all([cli, srv, lst2])
+          let _ = fs.remove(p)
+          check("stale socket rebound", ok)
+        }
+        _ -> {
+          let _ = fs.remove(p)
+          check("stale socket rebound", false)
+        }
+      }
+    }
+    _ -> {
+      let _ = fs.remove(p)
+      check("stale socket rebound", false)
+    }
+  }
+}
+
+fn case_live() {
+  let p = rand_path("live")
+  match net.listen_unix(p) {
+    live when int?(live) && live >= 0 -> {
+      let second = net.listen_unix(p)
+      let f_live = check("live socket is not stolen", second == 'in_use)
+      let cli = retry_connect(p, 20)
+      let f_reachable = check("live socket still reachable", cli >= 0)
+      if cli >= 0 { net.close(cli) } else { nil }
+      net.close(live)
+      let _ = fs.remove(p)
+      f_live + f_reachable
+    }
+    _ -> check("live socket is not stolen", false)
+  }
+}
+
+fn case_errors() {
+  let long = str.concat("/tmp/", repeat("a", 120))
+  let f_long = check("path too long is distinguishable", net.listen_unix(long) == 'path_too_long)
+  let missing = str.concat(str.concat("/tmp/tuds-no-dir-", str.from_int(time.monotonic_ms())), "/s.sock")
+  let f_missing = check("missing directory is distinguishable", net.listen_unix(missing) == 'no_dir)
+
+  let p = rand_path("regular")
+  let f_regular = match fs.write_sync(p, "") {
+    result.Ok(_) -> check("regular file is distinguishable", net.listen_unix(p) == 'not_socket)
+    result.Err(_) -> check("regular file is distinguishable", false)
+  }
+  let _ = fs.remove(p)
+
+  let dir = str.concat("/tmp/tuds-denied-", str.from_int(time.monotonic_ms()))
+  let made = sh_ok(str.concat("mkdir -m 000 ", dir))
+  let f_denied = if made == 1 {
+    let r = net.listen_unix(str.concat(dir, "/s.sock"))
+    let ok = r == 'denied
+    let _ = sh_ok(str.concat("chmod 700 ", dir))
+    let _ = sh_ok(str.concat("rmdir ", dir))
+    check("permission denied is distinguishable", ok)
+  } else {
+    check("permission denied is distinguishable", false)
+  }
+  f_long + f_missing + f_regular + f_denied
+}
+
+fn case_write_timeout() {
+  let me = self()
+  let p = rand_path("wt")
+  match net.listen_unix(p) {
+    lst when int?(lst) && lst >= 0 -> {
+      let cli = retry_connect(p, 20)
+      let srv = retry_accept(lst, 20)
+      let quiet = spawn(fn { quiet_peer(srv, me) })
+      let chunk = grow("0123456789", 65536)
+      let t0 = time.monotonic_ms()
+      let r = wt_bounded(cli, chunk, t0 + 400)
+      let dt = time.monotonic_ms() - t0
+      let f_wt = check("write_timeout works on UDS fd", r == 'timeout && dt >= 300 && dt < 2000)
+      send(quiet, 'stop)
+      let f_cleanup = check("quiet peer cleaned up", wait_quiet())
+      close_all([cli, lst])
+      let _ = fs.remove(p)
+      f_wt + f_cleanup
+    }
+    _ -> check("write_timeout works on UDS fd", false)
+  }
+}
+
+fn case_read_timeout() {
+  let p = rand_path("rd")
+  match net.listen_unix(p) {
+    lst when int?(lst) && lst >= 0 -> {
+      let cli = retry_connect(p, 20)
+      let r = rt(cli, 16, 200)
+      let f = check("read_timeout works on UDS fd", r == 'timeout)
+      close_all([cli, lst])
+      let _ = fs.remove(p)
+      f
+    }
+    _ -> check("read_timeout works on UDS fd", false)
+  }
+}
+
+fn main() {
+  let failures = case_roundtrip() + case_stale() + case_live() + case_errors() +
+    case_write_timeout() + case_read_timeout()
+  if failures == 0 {
+    print("PASS")
+  } else {
+    print("FAIL")
+  }
+  0
+}

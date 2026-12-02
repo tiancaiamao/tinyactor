@@ -1,0 +1,68 @@
+// test/fixtures/stdin-fd0.ta — non-blocking stdin (fd 0) acceptance.
+//
+// Driven by test/run_stdin_tests.sh, which feeds fd 0 from a pipe:
+//   - 0.6s of silence first: a heartbeat actor must keep printing while main
+//     is suspended in os.stdin_read. This is the core F0-2 assertion — a
+//     blocking read(0, ...) would freeze the VM's only OS thread, so no
+//     heartbeat could appear before the request is read.
+//   - one NDJSON request line, then the writer closes: read returns that
+//     line, followed by the 'eof signal.
+// The harness counts HEARTBEAT lines preceding the REQUEST marker in stdout.
+// Not in a run_category directory because it needs a timed pipe on fd 0.
+// expect: PASS
+
+import "tinyactor:lib/os"
+import "tinyactor:lib/str"
+import "tinyactor:lib/time"
+
+// time.sleep rides the same poller as stdin: it stops only when the OS
+// thread is genuinely blocked.
+fn heartbeat(n) {
+  if n > 0 {
+    let _ = time.sleep(20)
+    print("HEARTBEAT")
+    heartbeat(n - 1)
+  } else {
+    0
+  }
+}
+
+// nil = actor suspended and resumed by the poller; 'eof is mapped to a
+// sentinel string so this function has one honest return type (String).
+fn read_line() {
+  match os.stdin_read(4096) {
+    nil -> read_line()
+    'eof -> "EOF"
+    s -> s
+  }
+}
+
+// Consume everything until the writer closes; 1 means 'eof was observed.
+fn read_eof() {
+  match os.stdin_read(4096) {
+    nil -> read_eof()
+    'eof -> 1
+    s -> read_eof()
+  }
+}
+
+fn main() {
+        spawn(fn { heartbeat(40) })
+  let is_pipe = os.stdin_isatty() == false
+  print("READY")
+
+  let line = read_line()
+  print(str.concat("REQUEST ", line))
+  let eof = read_eof()
+
+  let ok_line = str.index_of(line, "\"jsonrpc\":\"2.0\"") >= 0
+  let ok_eof = eof == 1
+
+  print(str.concat("line ok: ", str.from_int(if ok_line { 1 } else { 0 })))
+  print(str.concat("eof ok: ", str.from_int(if ok_eof { 1 } else { 0 })))
+  if ok_line && ok_eof && is_pipe {
+    print("PASS")
+  } else {
+    print("FAIL")
+  }
+}

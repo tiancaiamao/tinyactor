@@ -237,6 +237,10 @@ static Val process_raw_run(VM *vm, Proc *p, Val *args, int nargs) {
         close(out_pipe[1]);
         fcntl(0, F_SETFL, 0);
         fcntl(1, F_SETFL, 0);
+        /* New process group (pgid == pid) so the parent can signal the
+         * whole tree with kill(-pid, sig). Parent repeats setpgid to
+         * close the fork/exec race; both failures are harmless here. */
+        setpgid(0, 0);
         execv(cmd, av);
         _exit(127);
     }
@@ -247,6 +251,7 @@ static Val process_raw_run(VM *vm, Proc *p, Val *args, int nargs) {
      * + reset its own fds). */
     close(in_pipe[0]);
     close(out_pipe[1]);
+    (void)setpgid(pid, pid); /* race-proof the child's setpgid(0,0) */
     fcntl(in_pipe[1], F_SETFL, fcntl(in_pipe[1], F_GETFL) | O_NONBLOCK);
     fcntl(out_pipe[0], F_SETFL, fcntl(out_pipe[0], F_GETFL) | O_NONBLOCK);
 
@@ -353,13 +358,37 @@ static Val process_raw_close_stdin(VM *vm, Proc *p, Val *args, int nargs) {
     return val_int(1);
 }
 
+/* Expose the child pid and signal its whole (already isolated) process
+ * group. No new state: both read the same ChildState the existing
+ * wait/close paths own, so -1 / -2 keep their established meanings. */
+static Val process_raw_pid(VM *vm, Proc *p, Val *args, int nargs) {
+    HeapResource *r;
+    int st = ta_resource_open(args[0], p, &r, -1);
+    if (st < 0)
+        return val_int(st);
+    return val_int(((ChildState *)r->res->ptr)->pid);
+}
+
+static Val process_raw_kill_tree(VM *vm, Proc *p, Val *args, int nargs) {
+    HeapResource *r;
+    int st = ta_resource_open(args[0], p, &r, -1);
+    if (st < 0)
+        return val_int(st);
+    pid_t pid = ((ChildState *)r->res->ptr)->pid;
+    if (pid <= 0 || !val_is_int(args[1]))
+        return val_int(-1);
+    return val_int(kill(-pid, val_get_int(args[1])) == 0 ? 0 : -1);
+}
+
 static TaFunc process_funcs[] = {{"raw_run", process_raw_run, 2},
                                  {"raw_stdin_w", process_raw_stdin_w, 1},
                                  {"raw_stdout_r", process_raw_stdout_r, 1},
                                  {"raw_wait", process_raw_wait, 1},
                                  {"raw_close", process_raw_close, 1},
                                  {"raw_close_stdin", process_raw_close_stdin, 1},
+                                 {"raw_pid", process_raw_pid, 1},
+                                 {"raw_kill_tree", process_raw_kill_tree, 2},
                                  {NULL, NULL, 0}};
 
 /* Dynamic module entry: dlsym("vm_load_self") after dlopen (main.c link_unit). */
-void vm_load_self(VM *vm) { vm_register_module(vm, "process", process_funcs, 6); }
+void vm_load_self(VM *vm) { vm_register_module(vm, "process", process_funcs, 8); }

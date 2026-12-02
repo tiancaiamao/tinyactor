@@ -89,6 +89,7 @@ import "tinyactor:lib/tcp"
 import "tinyactor:lib/str"
 import "tinyactor:lib/option"
 import "tinyactor:lib/result"
+import "tinyactor:lib/time"
 
 // Raw tls C ABI (dotted primitives registered by the lazy dylib at load,
 // Open return type `a`: each returns one of several atomic signals (nil /
@@ -102,7 +103,11 @@ import "tinyactor:lib/result"
 external fn tls.raw_wrap(fd : Int, host : String) -> a
 external fn tls.raw_hs(h) -> a
 external fn tls.raw_read(h, n : Int) -> a
+external fn tls.raw_read_timeout(h, n : Int, ms : Int) -> a
 external fn tls.raw_write(h, s : String) -> a
+// raw_write_timeout：带 deadline 的 SSL_write；WANT_READ/WANT_WRITE 挂起
+// 到点后重入返回 'timeout。
+external fn tls.raw_write_timeout(h, s : String, ms : Int) -> a
 external fn tls.raw_close(h, keep_fd : Int) -> a
 
 pub type TlsConn {
@@ -179,12 +184,64 @@ fn read_h(h : Resource, n : Int) -> result.Result(option.Option(String), tcp.Net
   }
 }
 
+// read_timeout：read 的带 deadline 变体（与 connect_timeout 同一「两个名字」
+// 约定）。deadline 到点仍无数据 → Err(ConnErr('timeout))——ConnErr 的
+// reason 是无类型 payload，不新增构造器，既有穷举匹配不受波及。
+pub fn read_timeout(c : TlsConn, n : Int, timeout_ms : Int) -> result.Result(option.Option(String), tcp.NetErr) {
+  match c {
+    Tls(h) -> read_timeout_h(h, n, timeout_ms)
+  }
+}
+
+fn read_timeout_h(h : Resource, n : Int, timeout_ms : Int) -> result.Result(option.Option(String), tcp.NetErr) {
+  match tls.raw_read_timeout(h, n, timeout_ms) {
+    nil -> read_timeout_h(h, n, timeout_ms)
+    'eof -> result.Ok(option.None)
+    'timeout -> result.Err(tcp.ConnErr('timeout))
+    -1 -> result.Err(tcp.IoErr(net.errno()))
+    -2 -> result.Err(tcp.IoErr(net.errno()))
+    data -> result.Ok(option.Some(data))
+  }
+}
+
 // write: full-write — retries suspension and partial writes until every
 // byte of s is out, then returns the total. Byte counting follows the
 // v1 string convention (codepoint == byte, ASCII scope).
 pub fn write(c : TlsConn, s : String) -> result.Result(Int, tcp.NetErr) {
   match c {
     Tls(h) -> write_all(h, s, 0)
+  }
+}
+
+// write_timeout：整段写有 deadline（含多次部分写），超时返回
+// Err(ConnErr('timeout))；ms<=0 退化为无 deadline 的 write。
+pub fn write_timeout(c : TlsConn, s : String, ms : Int) -> result.Result(Int, tcp.NetErr) {
+  if ms <= 0 {
+    write(c, s)
+  } else {
+    match c {
+      Tls(h) -> write_deadline(h, s, 0, time.monotonic_ms() + ms)
+    }
+  }
+}
+
+fn write_deadline(h : Resource, s : String, total : Int, deadline : Int) -> result.Result(Int, tcp.NetErr) {
+  let now = time.monotonic_ms()
+  if now >= deadline {
+    result.Err(tcp.ConnErr('timeout))
+  } else {
+    match tls.raw_write_timeout(h, s, deadline - now) {
+      nil -> write_deadline(h, s, total, deadline)
+      'timeout -> result.Err(tcp.ConnErr('timeout))
+      -1 -> result.Err(tcp.IoErr(net.errno()))
+      -2 -> result.Err(tcp.IoErr(net.errno()))
+      n ->
+      if n >= str.length(s) {
+        result.Ok(total + n)
+      } else {
+        write_deadline(h, str.substr(s, n, str.length(s) - n), total + n, deadline)
+      }
+    }
   }
 }
 

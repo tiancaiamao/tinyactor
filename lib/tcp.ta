@@ -68,6 +68,7 @@ import "tinyactor:lib/net"
 import "tinyactor:lib/str"
 import "tinyactor:lib/option"
 import "tinyactor:lib/result"
+import "tinyactor:lib/time"
 
 // Raw net C ABI (docs/c-module.md §4). The other six primitives are
 // declared in lib/net.ta (visible through the import above); connect is the
@@ -136,6 +137,20 @@ fn accept_fd(fd) -> result.Result(TcpConn, NetErr) {
   }
 }
 
+// accept_after: 带 deadline 的 accept。nil（deadline 到）/'eof（listener
+// 已关）都映射为 Ok(None)，-1 → Err(IoErr(errno))，fd → Ok(Some(Conn))。
+// ms<=0 退化为 accept（无 deadline），与 read_timeout/write_timeout 一致。
+pub fn accept_after(lst : TcpConn, ms : Int) -> result.Result(option.Option(TcpConn), NetErr) {
+  match lst {
+    Conn(fd) -> match net.accept_after(fd, ms) {
+      nil -> result.Ok(option.None)
+      'eof -> result.Ok(option.None)
+      -1 -> result.Err(IoErr(net.errno()))
+      cfd -> result.Ok(option.Some(Conn(cfd)))
+    }
+  }
+}
+
 // read: at most n bytes. Ok(None) ONLY on eof (peer closed); an empty
 // read never happens otherwise (no-ready is the nil retry arm).
 pub fn read(c : TcpConn, n : Int) -> result.Result(option.Option(String), NetErr) {
@@ -153,12 +168,62 @@ fn read_fd(fd, n) -> result.Result(option.Option(String), NetErr) {
   }
 }
 
+// read_timeout：read 的带 deadline 变体（与 connect_timeout 同一「两个名字」
+// 约定）。deadline 到点仍无数据 → Err(ConnErr('timeout))——复用 connect
+// 的既有 reason 形状，不新增 NetErr 构造器，既有穷举匹配不受波及。
+pub fn read_timeout(c : TcpConn, n : Int, timeout_ms : Int) -> result.Result(option.Option(String), NetErr) {
+  match c {
+    Conn(fd) -> read_timeout_fd(fd, n, timeout_ms)
+  }
+}
+
+fn read_timeout_fd(fd, n, timeout_ms) -> result.Result(option.Option(String), NetErr) {
+  match net.read_timeout(fd, n, timeout_ms) {
+    nil -> read_timeout_fd(fd, n, timeout_ms)
+    'eof -> result.Ok(option.None)
+    'timeout -> result.Err(ConnErr('timeout))
+    -1 -> result.Err(IoErr(net.errno()))
+    data -> result.Ok(option.Some(data))
+  }
+}
+
 // write: full-write — retries suspension and partial writes until every
 // byte of s is out, then returns the total. Byte counting follows the v1
 // string convention (see header caveat).
 pub fn write(c : TcpConn, s : String) -> result.Result(Int, NetErr) {
   match c {
     Conn(fd) -> write_all(fd, s, 0)
+  }
+}
+
+// write_timeout：整段写有 deadline（含多次部分写），超时返回
+// Err(ConnErr('timeout))；ms<=0 退化为无 deadline 的 write。
+// 与 ai6 的「请求体写出计入总时限」契约配套。
+pub fn write_timeout(c : TcpConn, s : String, ms : Int) -> result.Result(Int, NetErr) {
+  if ms <= 0 {
+    write(c, s)
+  } else {
+    match c {
+      Conn(fd) -> write_deadline(fd, s, 0, time.monotonic_ms() + ms)
+    }
+  }
+}
+
+fn write_deadline(fd, s, total, deadline) -> result.Result(Int, NetErr) {
+  let now = time.monotonic_ms()
+  if now >= deadline {
+    result.Err(ConnErr('timeout))
+  } else {
+    match net.write_timeout(fd, s, deadline - now) {
+      nil -> write_deadline(fd, s, total, deadline)
+      'timeout -> result.Err(ConnErr('timeout))
+      -1 -> result.Err(IoErr(net.errno()))
+      n -> if n >= str.length(s) {
+        result.Ok(total + n)
+      } else {
+        write_deadline(fd, str.substr(s, n, str.length(s) - n), total + n, deadline)
+      }
+    }
   }
 }
 

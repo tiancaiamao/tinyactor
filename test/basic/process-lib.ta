@@ -141,6 +141,45 @@ fn case_argv() {
   }
 }
 
+fn case_process_group() {
+  match process.run("/bin/sh", ["-c",
+    "if kill -0 -$$ 2>/dev/null; then echo leader; else echo follower; fi"]) {
+    result.Ok(p) -> {
+      process.close_stdin(p)
+      let out = drain(process.stdout_r(p), "")
+      let code = process.wait(p)
+      check("process group: child is its own group leader",
+        str.eq(out, "leader\n") && code == 0)
+    }
+    result.Err(e) -> {
+      print(str.concat("FAIL - process group: unexpected Err ", e))
+      0
+    }
+  }
+}
+
+// 8. kill_tree: SIGKILL the whole process group; a spawned grandchild
+//    must not survive to write its marker after the shell is killed.
+fn case_kill_tree() {
+  match process.run("/bin/sh", ["-c", "sleep 3; echo escaped"]) {
+    result.Ok(p) -> {
+      let pid = process.pid(p)
+      let c1 = check("kill_tree: pid exposed and positive", pid > 0)
+      let sent = process.kill_tree(p, 9)
+      let c2 = check("kill_tree: signal accepted", sent == 0)
+      let out = drain(process.stdout_r(p), "")
+      let c3 = check("kill_tree: grandchild did not emit marker", str.eq(out, ""))
+      let code = process.wait(p)
+      let c4 = check("kill_tree: wait sees abnormal exit", code == -1)
+      if c1 + c2 + c3 + c4 == 4 { 1 } else { 0 }
+    }
+    result.Err(e) -> {
+      print(str.concat("FAIL - kill_tree: unexpected Err ", e))
+      0
+    }
+  }
+}
+
 fn main() {
   let c1 = case_sh()
   let c2 = case_exit3()
@@ -148,11 +187,13 @@ fn main() {
   let c4 = case_bad_cmd()
   let c5 = case_argv()
   let c6 = case_stale()
-  let total = c1 + c2 + c3 + c4 + c5 + c6
-  if total == 6 {
+  let c7 = case_process_group()
+  let c8 = case_kill_tree()
+  let total = c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8
+  if total == 8 {
     print("PASS")
   } else {
-    print(str.concat("FAIL - ", str.concat(str.from_int(6 - total), " of 6 cases failed")))
+    print(str.concat("FAIL - ", str.concat(str.from_int(8 - total), " of 8 cases failed")))
   }
 }
 

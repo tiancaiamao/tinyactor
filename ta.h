@@ -33,7 +33,7 @@
  * 的产物由不同工具在不同时间生成（cc 编 .so，TA 编译器出 .tabc），陈旧与否
  * 也不同步，所以不共用一个计数器：加一条 opcode 会同时撞两把（指令集变了，
  * 图像编码也变了），改一个模块可见的结构体只撞这把。 */
-#define TA_ABI_VERSION 3
+#define TA_ABI_VERSION 4
 
 __attribute__((weak)) int ta_abi_version(void) { return TA_ABI_VERSION; }
 
@@ -533,7 +533,7 @@ enum {
     LOP_COUNT
 };
 
-#define MAX_CFUNCS 128
+#define MAX_CFUNCS 512
 
 /* Stringify a sanitizer tag macro (TA_MOD_TAG=tsan → "tsan") for use in
  * module paths: sanitizer builds load lib/http_tsan.dylib etc. */

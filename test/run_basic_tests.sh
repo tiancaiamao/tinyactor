@@ -6,5 +6,8 @@ run_category "Basic" "$SCRIPT_DIR/basic"
 # in-TA server, so run_tls_tests.sh supplies one via openssl s_server.
 source "$(dirname "$0")/run_tls_tests.sh"
 run_tls_tests
+# stdin (fd 0) needs a timed pipe writer; run_stdin_tests.sh supplies one.
+source "$(dirname "$0")/run_stdin_tests.sh"
+run_stdin_tests
 print_summary
 exit $([ $FAILED -eq 0 ])

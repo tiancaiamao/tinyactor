@@ -1,0 +1,133 @@
+// test/basic/net-accept-after.ta — net.accept_after(fd, ms) 与 tcp.accept_after。
+//
+// Checks:
+//   1. 无连接 + 250ms deadline → nil（raw 原语的超时信号）
+//   2. 超时确实有界（不存在连接时不会被永久挂起）
+//   3. deadline 内有连接 → 返回 client fd
+//   4. facade 无连接 → Ok(None)
+//   5. facade 有连接 → Ok(Some(Conn(fd)))
+//
+// 端口随机（碰撞重试），不占固定端口。Expected: "ok - <label>" × 7，PASS。
+// expect: PASS
+
+import "tinyactor:lib/net"
+import "tinyactor:lib/tcp"
+import "tinyactor:lib/option"
+import "tinyactor:lib/random"
+import "tinyactor:lib/result"
+import "tinyactor:lib/str"
+import "tinyactor:lib/time"
+
+type Bound {
+  Bound(fd, port)
+}
+
+fn check(label, ok) {
+  if ok {
+    print(str.concat("ok - ", label))
+    0
+  } else {
+    print(str.concat("FAIL - ", label))
+    1
+  }
+}
+
+fn bind_random_port(tries) {
+  if tries == 0 {
+    option.None
+  } else {
+    let p = match random.rand_int(20000) {
+      result.Ok(r) -> 20000 + r
+      result.Err(_) -> -1
+    }
+    if p == -1 {
+      bind_random_port(tries - 1)
+    } else {
+      let fd = net.listen(p)
+      if fd == -1 {
+        bind_random_port(tries - 1)
+      } else {
+        option.Some(Bound(fd, p))
+      }
+    }
+  }
+}
+
+fn connect(port) {
+  let c = net.connect("127.0.0.1", port)
+  if int?(c) && c > 0 { c } else { -1 }
+}
+
+fn main() {
+  match bind_random_port(50) {
+    option.None -> print("FAIL - listen")
+    option.Some(b) -> {
+      match b {
+        Bound(lst, port) -> {
+          let t0 = time.monotonic_ms()
+          let r1 = net.accept_after(lst, 250)
+          let f1 = check("raw timeout returns nil", r1 == nil)
+          let f2 = check("raw timeout is bounded", time.monotonic_ms() - t0 < 2000)
+
+          let cli = connect(port)
+          if cli == -1 {
+            let f3 = check("connect for accept", false)
+            let f4 = check("raw connect returns fd", false)
+            let f5 = check("facade timeout returns Ok(None)", false)
+            let f6 = check("facade timeout is bounded", false)
+            let f7 = check("facade connect returns Conn fd", false)
+            let _ = net.close(lst)
+            print(str.concat("FAILURES: ", str.from_int(f1 + f2 + f3 + f4 + f5 + f6 + f7)))
+          } else {
+            let r2 = net.accept_after(lst, 2000)
+            let f3 = check("raw connect returns fd", int?(r2) && r2 > 0)
+            let _ = if int?(r2) && r2 > 0 { net.close(r2) } else { 0 }
+            let _ = net.close(cli)
+            let _ = net.close(lst)
+
+            match bind_random_port(50) {
+              option.None -> print("FAIL - listen for facade")
+              option.Some(b2) -> {
+                match b2 {
+                  Bound(lst2, port2) -> {
+                    let t1 = time.monotonic_ms()
+                    let r3 = tcp.accept_after(tcp.Conn(lst2), 200)
+                    let f4 = match r3 {
+                      result.Ok(option.None) -> check("facade timeout returns Ok(None)", true)
+                      _ -> check("facade timeout returns Ok(None)", false)
+                    }
+                    let f5 = check("facade timeout is bounded", time.monotonic_ms() - t1 < 2000)
+                    let cli2 = connect(port2)
+                    if cli2 == -1 {
+                      let f6 = check("facade connect returns Conn fd", false)
+                      let f7 = 0
+                      let _ = net.close(lst2)
+                      print(str.concat("FAILURES: ", str.from_int(f1 + f2 + f3 + f4 + f5 + f6 + f7)))
+                    } else {
+                      let r4 = tcp.accept_after(tcp.Conn(lst2), 2000)
+                      let f6 = match r4 {
+                        result.Ok(option.Some(tcp.Conn(fd))) -> {
+                          let _ = net.close(fd)
+                          check("facade connect returns Conn fd", fd > 0)
+                        }
+                        _ -> check("facade connect returns Conn fd", false)
+                      }
+                                            let f7 = check("facade close client", net.close(cli2) == nil)
+                      let _ = net.close(lst2)
+                      let fails = f1 + f2 + f3 + f4 + f5 + f6 + f7
+                      if fails == 0 {
+                        print("PASS")
+                      } else {
+                        print(str.concat("FAILURES: ", str.from_int(fails)))
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

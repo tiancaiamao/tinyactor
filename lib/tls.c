@@ -105,6 +105,27 @@ typedef struct {
 static SSL_CTX *g_tls_ctx = NULL;
 static pthread_once_t g_tls_ctx_once = PTHREAD_ONCE_INIT;
 
+/* raw_read_timeout 的挂起登记表（按 pid 键，net.c read_waits 同构）：
+ * WANT_READ/WANT_WRITE 挂起时记绝对 deadline；deadline 到点 poller 唤醒
+ * actor，整条 call 重执行，重入时查表判定超时或继续 SSL_read。 */
+typedef struct TlsReadWait {
+    int pid;
+    int64_t deadline_ms;
+    struct TlsReadWait *next;
+} TlsReadWait;
+static TlsReadWait *g_tls_read_waits = NULL;
+static pthread_mutex_t g_tls_read_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* raw_write_timeout 的挂起登记表（按 pid 键，与 read 同构）：
+ * WANT_READ/WANT_WRITE 挂起时记绝对 deadline；到点重入返回 'timeout。 */
+typedef struct TlsWriteWait {
+    int pid;
+    int64_t deadline_ms;
+    struct TlsWriteWait *next;
+} TlsWriteWait;
+static TlsWriteWait *g_tls_write_waits = NULL;
+static pthread_mutex_t g_tls_write_lock = PTHREAD_MUTEX_INITIALIZER;
+
 static void tls_ctx_create(void) {
     OPENSSL_init_ssl(0, NULL);
     g_tls_ctx = SSL_CTX_new(TLS_client_method());
@@ -169,6 +190,11 @@ static void tls_record_error(Proc *p, int err) {
 
 static Val tls_sym_eof(VM *vm) {
     int idx = vm_intern_symbol(vm, "eof");
+    return val_symbol((uint32_t)idx);
+}
+
+static Val tls_sym_timeout(VM *vm) {
+    int idx = vm_intern_symbol(vm, "timeout");
     return val_symbol((uint32_t)idx);
 }
 
@@ -315,6 +341,101 @@ static Val tls_raw_read(VM *vm, Proc *p, Val *args, int nargs) {
     return val_int(-1);
 }
 
+/* raw_read_timeout(h, n, ms) -> string | 'eof | 'timeout | nil | -1 | -2。
+ * tls_raw_read 的带 deadline 变体（net.read_timeout 的同构约定）：挂起
+ * 挂在 g_tls_read_waits；重入时 deadline 已过 → 'timeout，否则继续
+ * SSL_read。 */
+static Val tls_raw_read_timeout(VM *vm, Proc *p, Val *args, int nargs) {
+    HeapResource *r;
+    int code = ta_resource_open(args[0], p, &r, -1);
+    if (code < 0) {
+        tls_open_errno(p, code);
+        return val_int(code);
+    }
+    TlsState *st = (TlsState *)r->res->ptr;
+    int max_len = 4096;
+    if (val_is_int(args[1]))
+        max_len = (int)val_get_int(args[1]);
+    if (max_len <= 0)
+        max_len = 4096;
+    if (max_len > 65536)
+        max_len = 65536;
+    int timeout_ms = 60000;
+    if (nargs >= 3 && val_is_int(args[2])) {
+        timeout_ms = (int)val_get_int(args[2]);
+        if (timeout_ms <= 0)
+            timeout_ms = 60000;
+    }
+
+    /* 重入：无论是否到点都清 deadline——否则下一次普通 I/O wait 会带着
+     * 过期的 deadline 被 poller 反复空转唤醒；到点才返回 'timeout。 */
+    int expired = 0;
+    int found = 0;
+    pthread_mutex_lock(&g_tls_read_lock);
+    {
+        TlsReadWait **pp = &g_tls_read_waits;
+        while (*pp) {
+            TlsReadWait *e = *pp;
+            if (e->pid == p->pid) {
+                found = 1;
+                *pp = e->next;
+                if (mono_now_ms() > e->deadline_ms)
+                    expired = 1;
+                free(e);
+                break;
+            }
+            pp = &e->next;
+        }
+    }
+    pthread_mutex_unlock(&g_tls_read_lock);
+    if (found) {
+        atomic_store(&p->wait_deadline_ms, -1);
+        if (expired)
+            return tls_sym_timeout(vm);
+    }
+
+    char *buf = malloc((size_t)max_len);
+    if (!buf) {
+        p->last_errno = ENOMEM;
+        return val_int(-1);
+    }
+    int n = SSL_read(st->ssl, buf, max_len);
+    if (n > 0) {
+        Val result = val_string(p, buf, n);
+        free(buf);
+        return result;
+    }
+    free(buf);
+
+    int err = SSL_get_error(st->ssl, n);
+    if (err == SSL_ERROR_ZERO_RETURN)
+        return tls_sym_eof(vm); /* clean close_notify from the peer */
+    if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+        /* 挂起 + 登记 deadline（WANT_WRITE 同样可能长阻塞，一并计时） */
+        TlsReadWait *e = malloc(sizeof(TlsReadWait));
+        if (!e) {
+            p->last_errno = ENOMEM;
+            return val_int(-1);
+        }
+        e->pid = p->pid;
+        e->deadline_ms = mono_now_ms() + timeout_ms;
+        pthread_mutex_lock(&g_tls_read_lock);
+        e->next = g_tls_read_waits;
+        g_tls_read_waits = e;
+        pthread_mutex_unlock(&g_tls_read_lock);
+        if (err == SSL_ERROR_WANT_READ)
+            vm_watch_fd(vm, p, st->fd, POLLIN);
+        else
+            vm_watch_fd(vm, p, st->fd, POLLOUT);
+        atomic_store(&p->wait_deadline_ms, e->deadline_ms);
+        vm_wake_poller(vm);
+        vm_yield(vm, p);
+        return val_nil();
+    }
+    tls_record_error(p, err);
+    return val_int(-1);
+}
+
 /* raw_write(h, str) -> bytes | nil | -1 | -2. One SSL_write step;
  * partial writes return the count and the TA layer loops (tcp.write_all
  * shape). */
@@ -351,6 +472,84 @@ static Val tls_raw_write(VM *vm, Proc *p, Val *args, int nargs) {
     return val_int(-1);
 }
 
+/* raw_write_timeout(h, s, ms) — tls_raw_write 的带 deadline 变体。
+ * SSL_write 因 WANT_READ/WANT_WRITE 挂起时登记 deadline；poller 到点
+ * 唤醒后重入返回 'timeout，否则继续 SSL_write。ms<=0 退化为 raw_write。 */
+static Val tls_raw_write_timeout(VM *vm, Proc *p, Val *args, int nargs) {
+    if (nargs < 3 || !val_is_int(args[2]))
+        return val_int(-1);
+    int64_t timeout_ms = (int64_t)val_get_int(args[2]);
+    if (timeout_ms <= 0)
+        return tls_raw_write(vm, p, args, 2);
+
+    HeapResource *r;
+    int code = ta_resource_open(args[0], p, &r, -1);
+    if (code < 0) {
+        tls_open_errno(p, code);
+        return val_int(code);
+    }
+    TlsState *st = (TlsState *)r->res->ptr;
+    if (!val_is_string(args[1])) {
+        p->last_errno = EINVAL;
+        return val_int(-1);
+    }
+
+    int expired = 0;
+    int found = 0;
+    pthread_mutex_lock(&g_tls_write_lock);
+    {
+        TlsWriteWait **pp = &g_tls_write_waits;
+        while (*pp) {
+            TlsWriteWait *e = *pp;
+            if (e->pid == p->pid) {
+                found = 1;
+                *pp = e->next;
+                if (mono_now_ms() > e->deadline_ms)
+                    expired = 1;
+                free(e);
+                break;
+            }
+            pp = &e->next;
+        }
+    }
+    pthread_mutex_unlock(&g_tls_write_lock);
+    if (found) {
+        atomic_store(&p->wait_deadline_ms, -1);
+        if (expired)
+            return tls_sym_timeout(vm);
+    }
+
+    HeapString *hs = val_get_string(args[1]);
+    int n = SSL_write(st->ssl, hs->data, (int)hs->len);
+    if (n > 0)
+        return val_int(n);
+
+    int err = SSL_get_error(st->ssl, n);
+    if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+        TlsWriteWait *e = malloc(sizeof(TlsWriteWait));
+        if (!e) {
+            p->last_errno = ENOMEM;
+            return val_int(-1);
+        }
+        e->pid = p->pid;
+        e->deadline_ms = mono_now_ms() + timeout_ms;
+        pthread_mutex_lock(&g_tls_write_lock);
+        e->next = g_tls_write_waits;
+        g_tls_write_waits = e;
+        pthread_mutex_unlock(&g_tls_write_lock);
+        if (err == SSL_ERROR_WANT_READ)
+            vm_watch_fd(vm, p, st->fd, POLLIN);
+        else
+            vm_watch_fd(vm, p, st->fd, POLLOUT);
+        atomic_store(&p->wait_deadline_ms, e->deadline_ms);
+        vm_wake_poller(vm);
+        vm_yield(vm, p);
+        return val_nil();
+    }
+    tls_record_error(p, err);
+    return val_int(-1);
+}
+
 /* raw_close(h, keep_fd): release the resource — which runs tls_dtor
  * (best-effort SSL_shutdown + SSL_free + close(fd) + free(state)).
  * keep_fd != 0 hands the fd back first (s->fd = -1) so the dtor leaves
@@ -379,9 +578,11 @@ static Val tls_raw_close(VM *vm, Proc *p, Val *args, int nargs) {
     return val_int(keep_fd ? fd : 1);
 }
 
-static TaFunc tls_funcs[] = {{"raw_wrap", tls_raw_wrap, 2},   {"raw_hs", tls_raw_hs, 1},
-                             {"raw_read", tls_raw_read, 2},   {"raw_write", tls_raw_write, 2},
-                             {"raw_close", tls_raw_close, 2}, {NULL, NULL, 0}};
+static TaFunc tls_funcs[] = {
+    {"raw_wrap", tls_raw_wrap, 2},   {"raw_hs", tls_raw_hs, 1},
+    {"raw_read", tls_raw_read, 2},   {"raw_read_timeout", tls_raw_read_timeout, 3},
+    {"raw_write", tls_raw_write, 2}, {"raw_write_timeout", tls_raw_write_timeout, 3},
+    {"raw_close", tls_raw_close, 2}, {NULL, NULL, 0}};
 
 /* Lazy module entry: the loader dlsym's "vm_load_self" after dlopen
  * (main.c find_cfunc_autoload). os.c registration pattern: dotted names,

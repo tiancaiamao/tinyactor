@@ -271,6 +271,116 @@ fn handshake_round(host, port) {
   }
 }
 
+// scenario_read_timeout：真实端点上的 tls.read_timeout 判定。s_server
+// -rev 在我们发送之前不回任何数据：先对一个沉默连接 read_timeout 300ms
+// → 应得 Err(ConnErr('timeout))；再 write 一行后 read_timeout 5000ms
+// → 应拿到回显数据。无 TA_TLS_TEST 时同 handshake 一样跳过。
+fn scenario_read_timeout() {
+  match os.getenv("TA_TLS_TEST") {
+    option.None -> {
+      print("ok - read_timeout scenario skipped (set TA_TLS_TEST=host:port)")
+      0
+    }
+    option.Some(spec) -> {
+      let hp = parse_host_port(spec)
+      match hp {
+        HostPort(host, port) ->
+          if port < 0 {
+            print("FAIL - TA_TLS_TEST needs host:port")
+            1
+          } else {
+            read_timeout_round(host, port)
+          }
+      }
+    }
+  }
+}
+
+fn read_timeout_round(host, port) {
+  match tls.connect(host, port, 5000) {
+    result.Err(e) -> {
+      print(str.concat("FAIL - read_timeout connect: ", str.sym_to_str(err_sym(e))))
+      1
+    }
+    result.Ok(c) -> {
+      // 沉默连接：deadline 到点 → Err(ConnErr('timeout))
+      let f1 = match tls.read_timeout(c, 64, 300) {
+        result.Err(tcp.ConnErr('timeout)) -> {
+          print("ok - read_timeout deadline")
+          0
+        }
+        _ -> {
+          print("FAIL - read_timeout deadline")
+          1
+        }
+      }
+      // 写一行后 5s 内应拿到 -rev 回显
+      let _ = tls.write(c, "ping\n")
+      let f2 = match tls.read_timeout(c, 4096, 5000) {
+        result.Ok(option.Some("gnip\n")) -> {
+          print("ok - read_timeout data")
+          0
+        }
+        _ -> {
+          print("FAIL - read_timeout data")
+          1
+        }
+      }
+      let _ = tls.close(c)
+      f1 + f2
+    }
+  }
+}
+
+// scenario_write_timeout：真实端点上的 tls.write_timeout。大写入让
+// SSL_write 返回 WANT_WRITE → 挂起重入，覆盖 raw_write_timeout 的
+// 重成功路径（deadline 必须在此清掉）。无 TA_TLS_TEST 时跳过。
+fn scenario_write_timeout() {
+  match os.getenv("TA_TLS_TEST") {
+    option.None -> {
+      print("ok - write_timeout scenario skipped (set TA_TLS_TEST=host:port)")
+      0
+    }
+    option.Some(spec) -> {
+      let hp = parse_host_port(spec)
+      match hp {
+        HostPort(host, port) ->
+          if port < 0 {
+            print("FAIL - TA_TLS_TEST needs host:port")
+            1
+          } else {
+            write_timeout_round(host, port)
+          }
+      }
+    }
+  }
+}
+
+fn write_timeout_round(host, port) {
+  match tls.connect(host, port, 5000) {
+    result.Err(e) -> {
+      print(str.concat("FAIL - write_timeout connect: ", str.sym_to_str(err_sym(e))))
+      1
+    }
+    result.Ok(c) -> {
+      // 256 KiB 一次性 SSL_write 必然撞上 WANT_WRITE（socket 发送缓冲
+      // 远小于此），第一次 raw_write_timeout 挂起，POLLOUT 唤醒后重入
+      // 才写完——正是残留 deadline 的那条路径。
+      let big = str.concat(str.pad_start("", 262144, 120), "\n")
+      let f1 = match tls.write_timeout(c, big, 5000) {
+        result.Ok(n) -> check("write_timeout full large write", n == str.length(big))
+        _ -> check("write_timeout full large write", false)
+      }
+      let f2 = match tls.write_timeout(c, "wt\n", 5000) {
+        result.Ok(3) -> check("write_timeout small write", true)
+        _ -> check("write_timeout small write", false)
+      }
+      let _ = tls.close(c)
+      f1 + f2
+    }
+  }
+}
+
 // err_sym: dig the symbol out of a ConnErr for the failure message.
 fn err_sym(e) {
   match e {
@@ -282,7 +392,7 @@ fn err_sym(e) {
 fn main() {
   let total =
     scenario_stale() + scenario_wrap_garbage() + scenario_connect_garbage() +
-    scenario_handshake()
+        scenario_handshake() + scenario_read_timeout() + scenario_write_timeout()
   if total == 0 {
     print("PASS")
   } else {

@@ -1,0 +1,264 @@
+// test/basic/tcp-write-timeout.ta — tcp.write_timeout(c, s, ms) 的直接测试。
+//
+// Checks:
+//   1. 对端不读：整段写在 deadline 内返回 Err(ConnErr('timeout))
+//   2. 绝对 deadline：对端慢速但持续读（64KiB/5ms），写侧反复 partial write；
+//      绝对 deadline 在 ~200ms 超时，reset 变异会拖到秒级且推进 MiB 级字节，
+//      阈值 150..500ms + 128KiB..2MiB 才能区分两者
+//   3. ms<=0（含负数）：退化为 tcp.write，返回码一致
+//   4. 正常小写入：立即成功，且字节完整到达对端
+//
+// 端口随机（碰撞重试），不占固定端口。Expected: "ok - <label>" × 8，PASS。
+// expect: PASS
+
+import "tinyactor:lib/tcp"
+import "tinyactor:lib/option"
+import "tinyactor:lib/random"
+import "tinyactor:lib/result"
+import "tinyactor:lib/str"
+import "tinyactor:lib/time"
+
+fn check(label, ok) {
+  if ok {
+    print(str.concat("ok - ", label))
+    0
+  } else {
+    let _ = print(str.concat("FAIL - ", label))
+    1
+  }
+}
+
+fn is_timeout(r) {
+  match r {
+    result.Err(tcp.ConnErr('timeout)) -> true
+    _ -> false
+  }
+}
+
+fn ok_int(r, n) {
+  match r {
+    result.Ok(v) -> v == n
+    _ -> false
+  }
+}
+
+fn grow(s, target) {
+  if str.length(s) >= target {
+    str.substr(s, 0, target)
+  } else {
+    grow(str.concat(s, s), target)
+  }
+}
+
+fn connect_retry(host, port, tries) {
+  if tries == 0 {
+    result.Err(tcp.ConnErr('refused))
+  } else {
+    match tcp.connect(host, port, 1000) {
+      result.Err(_) -> connect_retry(host, port, tries - 1)
+      x -> x
+    }
+  }
+}
+
+type Bound {
+  Bound(ok, port, lst)
+}
+
+fn bind_random_port(tries) {
+  if tries == 0 {
+    Bound(0, -1, tcp.Conn(0))
+  } else {
+    let p = match random.rand_int(20000) {
+      result.Ok(r) -> 20000 + r
+      result.Err(_) -> -1
+    }
+    if p < 0 {
+      bind_random_port(tries - 1)
+    } else {
+      match tcp.listen(p) {
+        result.Ok(lst) -> Bound(1, p, lst)
+        result.Err(_) -> bind_random_port(tries - 1)
+      }
+    }
+  }
+}
+
+// 对端只 accept、不读；收到 'stop 后关闭并回报。
+fn no_read(conn, ticks, me) {
+  if ticks <= 0 {
+    let _ = tcp.close(conn)
+    send(me, 'no_read_done)
+    0
+  } else {
+    match recv_after(200) {
+      'stop -> {
+        let _ = tcp.close(conn)
+        send(me, 'no_read_done)
+        0
+      }
+      _ -> no_read(conn, ticks - 1, me)
+    }
+  }
+}
+
+type ReaderProgress { ReaderProgress(bytes : Int) }
+
+// 慢速但持续读：每次 64KiB + 5ms sleep，足以让写侧多次 partial write；
+// 退出时同时回报 'reader_done 与累计字节数，后者用于证明真的推进过多轮。
+fn slow_reader(conn, ticks, me, acc) {
+  if ticks <= 0 {
+    let _ = tcp.close(conn)
+    send(me, 'reader_done)
+    send(me, ReaderProgress(acc))
+    0
+  } else {
+    match recv_after(10) {
+      'stop -> {
+        let _ = tcp.close(conn)
+        send(me, 'reader_done)
+        send(me, ReaderProgress(acc))
+        0
+      }
+      _ -> {
+        match tcp.read_timeout(conn, 65536, 100) {
+          result.Ok(option.Some(part)) -> {
+            let _ = time.sleep(5)
+            slow_reader(conn, ticks - 1, me, acc + str.length(part))
+          }
+          _ -> {
+            let _ = time.sleep(5)
+            slow_reader(conn, ticks - 1, me, acc)
+          }
+        }
+      }
+    }
+  }
+}
+
+fn wait_done(sym) {
+  match recv_after(3000) {
+    x when x == sym -> true
+    _ -> false
+  }
+}
+
+fn wait_reader_progress() {
+  match recv_after(3000) {
+    ReaderProgress(n) -> n
+    _ -> -1
+  }
+}
+
+fn read_exact(conn, n, acc) {
+  if str.length(acc) >= n {
+    str.substr(acc, 0, n)
+  } else {
+    match tcp.read_timeout(conn, n - str.length(acc), 1000) {
+      result.Ok(option.Some(part)) -> read_exact(conn, n, str.concat(acc, part))
+      _ -> acc
+    }
+  }
+}
+
+fn accept_result(lst) {
+  let c = tcp.accept(lst)
+  match c {
+    result.Err(_) -> accept_result(lst)
+    x -> x
+  }
+}
+
+fn main() {
+  let me = self()
+  let big = grow("0123456789", 8388608) // 8MiB：慢速 reader 下要区分 reset 变异
+  match bind_random_port(50) {
+    Bound(0, _, _) -> print("FAIL - listen")
+    Bound(1, port, lst) -> {
+      match connect_retry("localhost", port, 50) {
+        result.Err(_) -> print("FAIL - connect")
+        result.Ok(cli) -> {
+          match accept_result(lst) {
+            result.Err(_) -> print("FAIL - accept")
+            result.Ok(srv) -> {
+              let nr = spawn(fn { no_read(srv, 20, me) })
+              let t0 = time.monotonic_ms()
+              let r = tcp.write_timeout(cli, big, 300)
+              let dt = time.monotonic_ms() - t0
+              let f1 = check("no-read peer returns ConnErr(timeout)", is_timeout(r))
+              let f2 = check("no-read timeout respects deadline", dt >= 250 && dt <= 1200)
+              send(nr, 'stop)
+              let f3 = check("no-read peer cleaned up", wait_done('no_read_done))
+              let _ = tcp.close(cli)
+              let _ = tcp.close(lst)
+              match bind_random_port(50) {
+                Bound(0, _, _) -> print("FAIL - listen (slow)")
+                Bound(1, port2, lst2) -> {
+                  match connect_retry("localhost", port2, 50) {
+                    result.Err(_) -> print("FAIL - connect (slow)")
+                    result.Ok(cli2) -> {
+                      match accept_result(lst2) {
+                        result.Err(_) -> print("FAIL - accept (slow)")
+                        result.Ok(srv2) -> {
+                          let rd = spawn(fn { slow_reader(srv2, 2000, me, 0) })
+                          let t1 = time.monotonic_ms()
+                          let r2 = tcp.write_timeout(cli2, big, 200)
+                          let dt2 = time.monotonic_ms() - t1
+                          send(rd, 'stop)
+                          let f6 = check("slow reader cleaned up", wait_done('reader_done))
+                          let progressed = wait_reader_progress()
+                          let f4 = check("slow reader returns ConnErr(timeout)", is_timeout(r2))
+                          let f5 = check("deadline is absolute across partial writes",
+                            dt2 >= 150 && dt2 <= 500 && progressed >= 131072 && progressed <= 2097152)
+                          let _ = tcp.close(cli2)
+                          let _ = tcp.close(lst2)
+                          match bind_random_port(50) {
+                            Bound(0, _, _) -> print("FAIL - listen (small)")
+                            Bound(1, port3, lst3) -> {
+                              match connect_retry("localhost", port3, 50) {
+                                result.Err(_) -> print("FAIL - connect (small)")
+                                result.Ok(cli3) -> {
+                                  match accept_result(lst3) {
+                                    result.Err(_) -> print("FAIL - accept (small)")
+                                    result.Ok(srv3) -> {
+                                      let nw = tcp.write(cli3, "abc")
+                                      let n0 = tcp.write_timeout(cli3, "de", 0)
+                                      let nneg = tcp.write_timeout(cli3, "fg", -5)
+                                      let tw = time.monotonic_ms()
+                                      let nsmall = tcp.write_timeout(cli3, "hij", 2000)
+                                      let dw = time.monotonic_ms() - tw
+                                      let payload = read_exact(srv3, 10, "")
+                                      let f7 = check("ms<=0 degrades to write",
+                                        ok_int(nw, 3) && ok_int(n0, 2) && ok_int(nneg, 2))
+                                      let f8 = check("normal small write is immediate and intact",
+                                        ok_int(nsmall, 3) && dw < 1000 && payload == "abcdefghij")
+                                      let _ = tcp.close(srv3)
+                                      let _ = tcp.close(cli3)
+                                      let _ = tcp.close(lst3)
+                                      if (f1 + f2 + f3 + f4 + f5 + f6 + f7 + f8) == 0 {
+                                        print("PASS")
+                                      } else {
+                                        print("FAIL")
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                            _ -> print("FAIL - bind (small)")
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+                _ -> print("FAIL - bind (slow)")
+              }
+            }
+          }
+        }
+      }
+    }
+    _ -> print("FAIL - bind")
+  }
+}

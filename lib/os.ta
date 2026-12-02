@@ -1,4 +1,5 @@
-// os module: process environment, command-line args, exit, hostname.
+// os module: process environment, command-line args, exit, hostname,
+// non-blocking stdin (fd 0).
 //
 // C implementation: lib/os.c — a lazy dylib (lib/os.dylib), loaded on
 // first reference to an os.raw_* symbol (buffer-module convention). The
@@ -18,6 +19,14 @@
 //   hostname()   -> Result(string)  Err("hostname") when gethostname fails
 //   exit(code)   -> never returns   terminates the whole VM process; a
 //                                   non-int argument exits with code 1
+//   stdin_read(n) -> String | 'eof | nil  read at most n bytes from fd 0;
+//                                   nil = actor suspended, retry the call;
+//                                   'eof = pipe closed / input exhausted;
+//                                   -1 = hard error (errno on the calling actor)
+//   stdin_isatty() -> Bool          true when fd 0 is an interactive TTY
+//
+// C always puts fd 0 into O_NONBLOCK before reading, so a blocking pipe
+// handed in by an editor cannot stall the VM's only OS thread.
 import "tinyactor:lib/option"
 import "tinyactor:lib/result"
 
@@ -31,6 +40,10 @@ external fn os.raw_hostname() -> String
 // exit never returns: keep `-> a` (forall a. a = bottom-like) so it
 // typechecks in any position; TA has no bottom type.
 external fn os.raw_exit(code : Int) -> a
+// stdin: String on data, 'eof on closed pipe, -1 hard error, nil = suspended
+// (the union is not expressible as an arrow type, hence `a`).
+external fn os.raw_stdin_read(n : Int) -> a
+external fn os.raw_stdin_isatty() -> Bool
 
 // getenv: nil (absence) -> None, string -> Some.
 pub fn getenv(name) {
@@ -58,4 +71,14 @@ pub fn hostname() {
 // exit: never returns; the result type is 'a so it typechecks anywhere.
 pub fn exit(code) {
   os.raw_exit(code)
+}
+
+// stdin_read: the nil/'eof/-1 signals pass through unchanged. Callers retry
+// on nil (the actor was woken by fd 0 readiness); there is no blocking read.
+pub fn stdin_read(n) {
+  os.raw_stdin_read(n)
+}
+
+pub fn stdin_isatty() {
+  os.raw_stdin_isatty()
 }

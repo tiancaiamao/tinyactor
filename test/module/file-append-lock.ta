@@ -1,0 +1,57 @@
+// test/module/file-append-lock.ta — file 追加写 / fsync / flock 原语：
+// append 不截断旧内容；write_sync 走临时文件 rename；lock/try_lock/unlock 互斥。
+// expect: PASS
+
+import "tinyactor:lib/file"
+import "tinyactor:lib/fs"
+import "tinyactor:lib/result"
+import "tinyactor:lib/str"
+import "tinyactor:lib/vm"
+
+fn check(label, ok) {
+  if ok {
+    print(str.concat("ok - ", label))
+  } else {
+    print(str.concat("FAIL - ", label))
+  }
+  if ok { 1 } else { 0 }
+}
+
+fn main() {
+  let root = str.concat("/tmp/ta_file_append_lock_", str.from_int(vm.time_us()))
+  let path = str.concat(root, "/wal.jsonl")
+  let lock = str.concat(path, ".lock")
+  let tmp = str.concat(path, ".tmp")
+  let _ = fs.mkdir_p(root)
+
+  let a = file.append(path, "one\n")
+  let b = file.append(path, "two\n")
+  let full = file.read(path)
+  let lifted = fs.append(path, "three\n")
+
+  let synced = file.write_sync(path, "one\n")
+  let after_sync = file.read(path)
+  let tmp_left = file.exists(tmp)
+
+  let fd1 = file.lock(lock)
+  let fd2 = file.try_lock(lock)
+  let fd3 = file.try_lock(lock)
+  let _ = file.unlock(fd1)
+  let fd4 = file.try_lock(lock)
+  let _ = file.unlock(fd4)
+
+  let total = check("append first", a == 1) +
+    check("append keeps old bytes", b == 1) +
+    check("append order", full == "one\ntwo\n") +
+    check("fs.append Ok", match lifted { result.Ok(v) -> v == 1; _ -> false }) +
+    check("write_sync ok", synced == 1) +
+    check("write_sync replaces", after_sync == "one\n") +
+    check("tmp renamed away", tmp_left == 0) +
+    check("lock acquired", fd1 >= 0) +
+    check("second writer blocked", fd2 == -1) +
+    check("blocked writer has no fd", fd3 == -1) +
+    check("lock released", fd4 >= 0)
+  if total == 11 { print("PASS") } else {
+    print(str.concat("FAIL - ", str.concat(str.from_int(11 - total), " of 11 checks failed")))
+  }
+}
