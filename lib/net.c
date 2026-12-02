@@ -371,7 +371,7 @@ static Val net_connect_finish(VM *vm, Proc *p, NetState *ns, int *handled) {
         NetConnect *e = *pp;
         if (e->pid == p->pid) {
             *handled = 1;
-            if (mono_now_ms() > e->deadline_ms) {
+            if (mono_now_ms() >= e->deadline_ms) {
                 *pp = e->next;
                 pthread_mutex_unlock(&ns->lock);
                 close(e->fd);
@@ -586,7 +586,7 @@ static Val net_connect(VM *vm, Proc *p, Val *args, int nargs) {
     NetResolve *r = net_resolve_find(ns, pid); /* done list */
     int64_t now = mono_now_ms();
     if (r) {
-        if (now > r->deadline_ms) {
+        if (now >= r->deadline_ms) {
             /* The DNS finished, but the overall deadline has already
              * passed — treat the whole connect as timed out, matching the
              * stage-3 '> deadline' rule. */
@@ -946,7 +946,7 @@ static Val net_accept_after(VM *vm, Proc *p, Val *args, int nargs) {
             if (e->pid == p->pid) {
                 found = 1;
                 *pp = e->next;
-                if (mono_now_ms() > e->deadline_ms)
+                if (mono_now_ms() >= e->deadline_ms)
                     expired = 1;
                 free(e);
                 break;
@@ -1061,7 +1061,7 @@ static Val net_read_timeout(VM *vm, Proc *p, Val *args, int nargs) {
             if (e->pid == p->pid) {
                 found = 1;
                 *pp = e->next;
-                if (mono_now_ms() > e->deadline_ms)
+                if (mono_now_ms() >= e->deadline_ms)
                     expired = 1;
                 free(e);
                 break;
@@ -1162,7 +1162,7 @@ static Val net_write_timeout(VM *vm, Proc *p, Val *args, int nargs) {
             if (e->pid == p->pid) {
                 found = 1;
                 *pp = e->next;
-                if (mono_now_ms() > e->deadline_ms)
+                if (mono_now_ms() >= e->deadline_ms)
                     expired = 1;
                 free(e);
                 break;

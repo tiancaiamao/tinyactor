@@ -379,7 +379,7 @@ static Val tls_raw_read_timeout(VM *vm, Proc *p, Val *args, int nargs) {
             if (e->pid == p->pid) {
                 found = 1;
                 *pp = e->next;
-                if (mono_now_ms() > e->deadline_ms)
+                if (mono_now_ms() >= e->deadline_ms)
                     expired = 1;
                 free(e);
                 break;
@@ -504,7 +504,7 @@ static Val tls_raw_write_timeout(VM *vm, Proc *p, Val *args, int nargs) {
             if (e->pid == p->pid) {
                 found = 1;
                 *pp = e->next;
-                if (mono_now_ms() > e->deadline_ms)
+                if (mono_now_ms() >= e->deadline_ms)
                     expired = 1;
                 free(e);
                 break;
