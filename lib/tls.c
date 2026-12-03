@@ -105,25 +105,14 @@ typedef struct {
 static SSL_CTX *g_tls_ctx = NULL;
 static pthread_once_t g_tls_ctx_once = PTHREAD_ONCE_INIT;
 
-/* raw_read_timeout 的挂起登记表（按 pid 键，net.c read_waits 同构）：
- * WANT_READ/WANT_WRITE 挂起时记绝对 deadline；deadline 到点 poller 唤醒
- * actor，整条 call 重执行，重入时查表判定超时或继续 SSL_read。 */
-typedef struct TlsReadWait {
-    int pid;
-    int64_t deadline_ms;
-    struct TlsReadWait *next;
-} TlsReadWait;
-static TlsReadWait *g_tls_read_waits = NULL;
+/* raw_read_timeout 的挂起登记表：WANT_READ/WANT_WRITE 挂起时记绝对
+ * deadline；deadline 到点 poller 唤醒 actor，整条 call 重执行，重入时
+ * 用 ta_wait_take（ta_inline.h，net.c 同款）判定超时或继续 SSL_read。 */
+static TaWaitEntry *g_tls_read_waits = NULL;
 static pthread_mutex_t g_tls_read_lock = PTHREAD_MUTEX_INITIALIZER;
 
-/* raw_write_timeout 的挂起登记表（按 pid 键，与 read 同构）：
- * WANT_READ/WANT_WRITE 挂起时记绝对 deadline；到点重入返回 'timeout。 */
-typedef struct TlsWriteWait {
-    int pid;
-    int64_t deadline_ms;
-    struct TlsWriteWait *next;
-} TlsWriteWait;
-static TlsWriteWait *g_tls_write_waits = NULL;
+/* raw_write_timeout 的挂起登记表：与 read 同款机制。 */
+static TaWaitEntry *g_tls_write_waits = NULL;
 static pthread_mutex_t g_tls_write_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void tls_ctx_create(void) {
@@ -369,24 +358,9 @@ static Val tls_raw_read_timeout(VM *vm, Proc *p, Val *args, int nargs) {
 
     /* 重入：无论是否到点都清 deadline——否则下一次普通 I/O wait 会带着
      * 过期的 deadline 被 poller 反复空转唤醒；到点才返回 'timeout。 */
-    int expired = 0;
-    int found = 0;
     pthread_mutex_lock(&g_tls_read_lock);
-    {
-        TlsReadWait **pp = &g_tls_read_waits;
-        while (*pp) {
-            TlsReadWait *e = *pp;
-            if (e->pid == p->pid) {
-                found = 1;
-                *pp = e->next;
-                if (mono_now_ms() > e->deadline_ms)
-                    expired = 1;
-                free(e);
-                break;
-            }
-            pp = &e->next;
-        }
-    }
+    int expired = 0;
+    int found = ta_wait_take(&g_tls_read_waits, p->pid, &expired);
     pthread_mutex_unlock(&g_tls_read_lock);
     if (found) {
         atomic_store(&p->wait_deadline_ms, -1);
@@ -412,12 +386,13 @@ static Val tls_raw_read_timeout(VM *vm, Proc *p, Val *args, int nargs) {
         return tls_sym_eof(vm); /* clean close_notify from the peer */
     if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
         /* 挂起 + 登记 deadline（WANT_WRITE 同样可能长阻塞，一并计时） */
-        TlsReadWait *e = malloc(sizeof(TlsReadWait));
+        TaWaitEntry *e = malloc(sizeof(TaWaitEntry));
         if (!e) {
             p->last_errno = ENOMEM;
             return val_int(-1);
         }
         e->pid = p->pid;
+        e->fd = -1;
         e->deadline_ms = mono_now_ms() + timeout_ms;
         pthread_mutex_lock(&g_tls_read_lock);
         e->next = g_tls_read_waits;
@@ -494,24 +469,9 @@ static Val tls_raw_write_timeout(VM *vm, Proc *p, Val *args, int nargs) {
         return val_int(-1);
     }
 
-    int expired = 0;
-    int found = 0;
     pthread_mutex_lock(&g_tls_write_lock);
-    {
-        TlsWriteWait **pp = &g_tls_write_waits;
-        while (*pp) {
-            TlsWriteWait *e = *pp;
-            if (e->pid == p->pid) {
-                found = 1;
-                *pp = e->next;
-                if (mono_now_ms() > e->deadline_ms)
-                    expired = 1;
-                free(e);
-                break;
-            }
-            pp = &e->next;
-        }
-    }
+    int expired = 0;
+    int found = ta_wait_take(&g_tls_write_waits, p->pid, &expired);
     pthread_mutex_unlock(&g_tls_write_lock);
     if (found) {
         atomic_store(&p->wait_deadline_ms, -1);
@@ -526,12 +486,13 @@ static Val tls_raw_write_timeout(VM *vm, Proc *p, Val *args, int nargs) {
 
     int err = SSL_get_error(st->ssl, n);
     if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
-        TlsWriteWait *e = malloc(sizeof(TlsWriteWait));
+        TaWaitEntry *e = malloc(sizeof(TaWaitEntry));
         if (!e) {
             p->last_errno = ENOMEM;
             return val_int(-1);
         }
         e->pid = p->pid;
+        e->fd = -1;
         e->deadline_ms = mono_now_ms() + timeout_ms;
         pthread_mutex_lock(&g_tls_write_lock);
         e->next = g_tls_write_waits;

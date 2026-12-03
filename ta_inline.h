@@ -992,4 +992,38 @@ static inline int64_t mono_now_ms(void) {
     return (int64_t)ts.tv_sec * 1000 + (int64_t)ts.tv_nsec / 1000000;
 }
 
+/* ---- deadline 等待的重入判定（io poller 与模块侧的唯一边界）----
+ * vm_watch_fd 挂起的 deadline 等待，poller 按 now >= deadline 唤醒；
+ * 模块侧重入时判「是否已过期」必须用同一条边界。poll 的唤醒精度恰好
+ * 落在 deadline 那一毫秒：严格 > 会把正常的到点唤醒误判成虚假唤醒，
+ * fall-through 后按陈旧的完整 timeout 重注册 —— deadline 每轮整周期
+ * 后移，唤醒实质丢失（曾致 net-unix 测试偶发 dt=800k ms）。 */
+
+static inline int ta_deadline_passed(int64_t deadline_ms) { return mono_now_ms() >= deadline_ms; }
+
+/* 按 pid 键控的 deadline 等待项（net / tls 的挂起登记表同构）：
+ * poller 到点唤醒后整条调用重执行，重入时用 ta_wait_take 摘除本 pid
+ * 的 entry 并判过期。 */
+
+typedef struct TaWaitEntry {
+    int pid;
+    int fd;
+    int64_t deadline_ms; /* monotonic ms */
+    struct TaWaitEntry *next;
+} TaWaitEntry;
+
+/* 从链表摘除 pid 的 entry（找到则 free）；*expired 按上述边界判定。 */
+static inline int ta_wait_take(TaWaitEntry **head, int pid, int *expired) {
+    for (TaWaitEntry **pp = head; *pp; pp = &(*pp)->next) {
+        if ((*pp)->pid == pid) {
+            TaWaitEntry *e = *pp;
+            *pp = e->next;
+            *expired = ta_deadline_passed(e->deadline_ms);
+            free(e);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 #endif /* TA_INLINE_H */
