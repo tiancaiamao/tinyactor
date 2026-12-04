@@ -1,0 +1,63 @@
+// test/basic/pair-lib.ta — lib/pair.ta: Pair construction, fst/snd,
+// cross-module constructor matching, and heterogeneous components.
+//
+// Each check prints "ok - <label>" or a "FAIL - <label>" detail line and
+// returns 1/0; PASS is printed only when every check passed (same
+// contract as cmp-lib.ta / csv-lib.ta). The harness greps the output for
+// the `// expect:` pattern below.
+//
+// Expected: "ok - <label>" for every check, then PASS.
+// expect: PASS
+
+import "tinyactor:lib/pair"
+import "tinyactor:lib/str"
+
+fn check(label, got, want) {
+  let pass = got == want
+  if pass {
+    print(str.concat("ok - ", label))
+  } else {
+    print(str.concat("FAIL - ", str.concat(label, ": wrong value")))
+  }
+  if pass { 1 } else { 0 }
+}
+
+// Cross-module constructor pattern reads both fields without fst/snd.
+fn render(p : pair.Pair(String, Int)) -> String {
+  match p {
+    pair.Pair(name, n) -> str.concat(name, str.from_int(n))
+  }
+}
+
+fn main() {
+  let p = pair.Pair(1, 2)
+  let from_match = match p {
+    pair.Pair(x, y) -> x
+  }
+  let from_match2 = match p {
+    pair.Pair(x, y) -> y
+  }
+  let ok1 = check("fst", pair.fst(p), 1)
+  let ok2 = check("snd", pair.snd(p), 2)
+  let ok3 = check("match first", from_match, 1)
+  let ok4 = check("match second", from_match2, 2)
+
+  // String + Int in one Pair: both accessors keep their own component type.
+  let mixed = pair.Pair("count=", 42)
+  let ok5 = check("fst string", pair.fst(mixed), "count=")
+  let ok6 = check("snd int", pair.snd(mixed), 42)
+  let ok7 = check("cross-module match", render(mixed), "count=42")
+
+  // Components are themselves generic: a Pair can hold another Pair.
+  let nested = pair.Pair(pair.Pair("x", true), 9)
+  let ok8 = check("nested fst.snd", pair.fst(pair.fst(nested)), "x")
+  let ok9 = check("nested fst fst", pair.snd(pair.fst(nested)), true)
+  let ok10 = check("nested snd", pair.snd(nested), 9)
+
+  let total = ok1 + ok2 + ok3 + ok4 + ok5 + ok6 + ok7 + ok8 + ok9 + ok10
+  if total == 10 {
+    print("PASS")
+  } else {
+    print(str.concat("FAIL - ", str.concat(str.from_int(10 - total), " of 10 checks failed")))
+  }
+}
