@@ -1,0 +1,13 @@
+// Test: matching on a Bool with only one literal arm is non-exhaustive —
+// `true`/`false` are values of Bool, and a match must handle both (issue
+// #544: Bool now behaves like a variant type with the `true`/`false` ctors).
+// expect: non-exhaustive match: missing false
+fn f(b : Bool) -> Int {
+  match b {
+    true -> 1
+  }
+}
+
+fn main() {
+  print(str.from_int(f(true)))
+}

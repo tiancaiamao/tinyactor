@@ -192,7 +192,13 @@ type TcError {
   // got N, want M（TcArity）与 has no field 'x'（TcLabelUnknown）叠加。
   TcLabelNotDeclared(ctx : List(Symbol), ctor : Symbol, labels : List(Symbol))
   TcNonExh(ctx : List(Symbol), tname : Symbol, missing : List(Symbol))
-  TcNonExhPartial(ctx : List(Symbol), tname : Symbol, partial : List(Symbol))
+  // partial 之外带 lits：穷尽性证明里字面上缺的 Bool 字面量取值（issue #544，
+  // true/false 自 #521 起按值比较而非绑定）。给得出就附进文案，给不出为空表。
+  TcNonExhPartial(ctx : List(Symbol), tname : Symbol, partial : List(Symbol), lits : List(Symbol))
+  // 已知 Int/String scrutinee 只有字面量臂、没有通配/绑定兜底（issue #544）：
+  // 字面量取值域不可枚举，只能整类报未穷尽（Bool 的两个取值可枚举，走变体
+  // 路径报 missing false）。
+  TcNonExhLit(ctx : List(Symbol), tname : Symbol)
   TcUnknownCtor(ctx : List(Symbol), tname : Symbol, name : Symbol)
   // 模式臂的顶层构造子有声明，但属于另一个 ADT（典型：模块 B 重声明 A 的
   // ADT 当"再导出"，tag 是 B 的、值是 A 的）。必须编译期报错：lower 只会
@@ -967,6 +973,23 @@ fn narrow_var(cond : form.Form) -> option.Option(Symbol) {
 // Each language keyword gets a dedicated inference helper. infer_compound is
 // a flat else-if dispatch over the head symbol; every helper returns Inferred.
 
+// form_is_const_atom — is this form a literal constant (int / string / float /
+// true / false / nil), as opposed to a variable reference (CSym)? Used to skip
+// exhaustiveness checking for a literal scrutinee: `match 1 { 1 -> ... }` has
+// one statically known value, so the arm naming that value is the whole story
+// (issue #544).
+fn form_is_const_atom(f : form.Form) -> Int {
+  match f {
+    form.FAtom(ast.CNil) -> 1
+    form.FAtom(ast.CTrue) -> 1
+    form.FAtom(ast.CFalse) -> 1
+    form.FAtom(ast.CInt(_)) -> 1
+    form.FAtom(ast.CStr(_)) -> 1
+    form.FAtom(ast.CFloat(_)) -> 1
+    _ -> 0
+  }
+}
+
 // EnvC — 「环境 + 下一个计数器」：扩一层变量（if 分支、let、模式）时带出去
 // 的两样。
 type EnvC { EnvC(env : List(EnvEntry), counter : Int) }
@@ -995,8 +1018,10 @@ fn infer_match(rest : List(form.Form), env : List(EnvEntry), s : Subst, counter 
   let s_a = arms_ref_s(ra)
   let c_a = arms_ref_c(ra)
   // Exhaustiveness check (issue #118): record a compile error when the arms
-  // miss an ADT variant.
-  let s_w = check_exhaustive(scrut_name, arms, env, ctx, s_a)
+  // miss an ADT variant. A literal scrutinee (`match 1 { 1 -> ... }`) is
+  // skipped: its value is statically known, so the arm naming that value is
+  // the whole story and no coverage demand applies (issue #544).
+  let s_w = if form_is_const_atom(scrut) == 1 { s_a } else { check_exhaustive(scrut_name, arms, env, ctx, s_a) }
   // All arms agree on a type (infer_match_arms unified them); report it
   // instead of a fresh tvar, so the match's result type survives (#219).
   // No arms at all: nothing to report — fall back to a fresh tvar.
@@ -2268,7 +2293,9 @@ fn extend_pat_env(env : List(EnvEntry), names : List(Symbol), counter : Int, lev
 
 // collect_pat_vars(pat) -> list of binding symbols in a match/receive pattern
 // Literals (int, string, nil/true/false atoms), the wildcard _, and quoted
-// patterns bind nothing; a bare symbol is a binding; a constructor pattern
+// patterns bind nothing; a bare symbol is a binding — except true/false,
+// which lower as Bool constants (issue #521) and stopped binding here so
+// exhaustiveness reads patterns the same way lowering does (issue #544); a constructor pattern
 // (Ctor p1 p2 ...) recurses into its subpatterns.
 //
 // A pair pattern's HEAD symbol (bare `cons` of a list pattern, or the
@@ -2282,11 +2309,14 @@ fn extend_pat_env(env : List(EnvEntry), names : List(Symbol), counter : Int, lev
 // Same for the leaf cases: an Uppercase bare symbol is a nullary
 // constructor (Leaf, Ok, ...) — it names a binding that already exists in
 // the whole-program env. A lowercase bare symbol is a catch-all binder and
-// the only leaf that binds.
+// the only leaf that binds — true/false excepted: they are Bool literals
+// (issue #521/#544).
 fn collect_pat_vars(pat : form.Form) -> List(Symbol) {
   match pat {
     form.FAtom(ast.CSym(name)) -> {
       if name == '_ {
+        nil
+      } else if name == 'true || name == 'false {
         nil
       } else if is_uppercase_sym(name) == 1 {
         nil
@@ -3196,14 +3226,17 @@ fn is_uppercase_sym(s) {
 
 // match_arm_ctor(pat : form.Form) -> 'covered | 'none | ctor-name-symbol
 //   'covered: wildcard `_` or lowercase binding — the match is exhaustive
-//   'none:    pattern covering no ADT variant (literal, nil, list/cons)
-//   symbol:   the arm pattern's top-level ADT constructor
+//   'none:    pattern covering no ADT variant (nil, list/cons)
+//   symbol:   the arm's top-level ADT constructor, or the Bool literal
+//             true/false naming one of Bool's two values (issue #544)
 fn match_arm_ctor(pat : form.Form) -> Symbol {
   match pat {
     form.FAtom(ast.CSym(name)) -> {
-      // A bare symbol arm: an uppercase name is a constructor, a lowercase
-      // one is a binding and covers everything.
-      if is_uppercase_sym(name) == 1 { name } else { 'covered }
+      // A bare symbol arm: an uppercase name is a constructor; true/false
+      // name Bool's two values (literals since #521, not binders — #544);
+      // any other lowercase name is a binding and covers everything.
+      if name == 'true || name == 'false { name }
+      else if is_uppercase_sym(name) == 1 { name } else { 'covered }
     }
     form.FAtom(_) -> {
       // The empty bracket pattern [] desugars to nil, so nil is a shape of
@@ -3269,20 +3302,88 @@ fn cons_chain_pinned(pat : form.Form) -> Int {
 // genuinely exhaustive yet unprovable here, so it asks for an explicit `_ ->`
 // arm — the Gleam convention for deliberately partial matches.
 
-// variant_is_covered(pat : form.Form, env) -> 1 if a constructor arm matches
-// its whole variant. pat is (tuple (quote Name) p1 ... pN) — the field
-// patterns sit flat after the tag.
-fn variant_is_covered(pat : form.Form, env) -> Int {
-  payload_covers(cdr(cdr(form.items(pat))), env)
+// variant_is_covered(pat : form.Form, env, arms) -> 1 if a constructor arm
+// matches its whole variant. pat is (tuple (quote Name) p1 ... pN) — the
+// field patterns sit flat after the tag.
+fn variant_is_covered(pat : form.Form, env, arms : List(form.Form)) -> Int {
+  payload_covers(cdr(cdr(form.items(pat))), env, 0, pat, arms)
 }
 
-// payload_covers(pats : List(form.Form), env) -> 1 if every field pattern
-// covers its own field type.
-fn payload_covers(pats : List(form.Form), env) -> Int {
+// payload_covers(pats, env, i, pat, arms) -> 1 if every field pattern covers
+// its own field type; i is the field's position (for the Bool completion).
+fn payload_covers(pats : List(form.Form), env, i : Int, pat : form.Form, arms : List(form.Form)) -> Int {
   if null?(pats) {
     1
+  } else if bool_lit_completed(car(pats), i, pat, arms, env) == 1 {
+    payload_covers(cdr(pats), env, i + 1, pat, arms)
   } else if arg_covers_type(car(pats), env) == 1 {
-    payload_covers(cdr(pats), env)
+    payload_covers(cdr(pats), env, i + 1, pat, arms)
+  } else {
+    0
+  }
+}
+
+// bool_lit_completed(lit, i, pat, arms, env) -> 1 when lit is the Bool
+// literal true/false at field i and some SIBLING arm of the same variant
+// pins the complementary literal at i while covering its other fields
+// outright (issue #544). The two arms then partition the Bool axis —
+// St(true, _) / St(false, _) cover St together — and the soundness holds
+// because the sibling must cover everything except that one field.
+fn bool_lit_completed(lit : form.Form, i : Int, pat : form.Form, arms : List(form.Form), env) -> Int {
+  match lit {
+    form.FAtom(ast.CSym(name)) -> {
+      if name == 'true {
+        sibling_pins_complement('false, i, match_arm_ctor(pat), arms, env)
+      } else if name == 'false {
+        sibling_pins_complement('true, i, match_arm_ctor(pat), arms, env)
+      } else {
+        0
+      }
+    }
+    form.FAtom(_) -> 0
+    form.FList(_) -> 0
+  }
+}
+
+// sibling_pins_complement(want, i, v, arms, env) -> 1 when some arm naming
+// variant v pins the Bool literal `want` at field i and covers all its other
+// fields outright.
+fn sibling_pins_complement(want : Symbol, i : Int, v : Symbol, arms : List(form.Form), env) -> Int {
+  if null?(arms) {
+    0
+  } else {
+    let pat = form.nth(form.items(car(arms)), 0)
+    if match_arm_ctor(pat) == v && field_is(pat, i, want) == 1 && other_fields_cover(pat, i, env) == 1 {
+      1
+    } else {
+      sibling_pins_complement(want, i, v, cdr(arms), env)
+    }
+  }
+}
+
+// field_is(pat, i, want) -> 1 when pat's field i is exactly the Bool literal
+// `want`. pat is (tuple (quote Name) f0 ... fN).
+fn field_is(pat : form.Form, i : Int, want : Symbol) -> Int {
+  match form.nth(form.items(pat), 2 + i) {
+    form.FAtom(ast.CSym(name)) -> if name == want { 1 } else { 0 }
+    form.FAtom(_) -> 0
+    form.FList(_) -> 0
+  }
+}
+
+// other_fields_cover(pat, skip, env) -> 1 when every field of pat except
+// position `skip` covers its field type (the plain arg_covers_type test).
+fn other_fields_cover(pat : form.Form, skip : Int, env) -> Int {
+  other_fields_cover_list(cdr(cdr(form.items(pat))), env, 0, skip)
+}
+
+fn other_fields_cover_list(pats : List(form.Form), env, i : Int, skip : Int) -> Int {
+  if null?(pats) {
+    1
+  } else if i == skip {
+    other_fields_cover_list(cdr(pats), env, i + 1, skip)
+  } else if arg_covers_type(car(pats), env) == 1 {
+    other_fields_cover_list(cdr(pats), env, i + 1, skip)
   } else {
     0
   }
@@ -3296,14 +3397,20 @@ fn payload_covers(pats : List(form.Form), env) -> Int {
 fn arg_covers_type(pat : form.Form, env) -> Int {
   match pat {
     form.FAtom(ast.CSym(name)) -> {
-      if is_uppercase_sym(name) == 1 { 0 } else { 1 }
+      // true/false name one of Bool's two values — like a constructor that
+      // shares its type with siblings, they pin a sub-case and never cover
+      // the whole field (issue #544).
+      if name == 'true || name == 'false { 0 }
+      else if is_uppercase_sym(name) == 1 { 0 } else { 1 }
     }
     form.FAtom(_) -> 0
     form.FList(items) -> {
       if is_ctor_pat(pat) == 1 {
         let c = match_arm_ctor(pat)
         if ctor_is_only_shape(c, env) == 1 {
-          payload_covers(cdr(cdr(items)), env)
+          // No sibling arms here (a single-shape type admits no Bool
+          // completion) — arms=nil keeps the Bool literal field unproven.
+          payload_covers(cdr(cdr(items)), env, 0, pat, nil)
         } else {
           0
         }
@@ -3415,6 +3522,12 @@ fn cov_partial(c : Cov) -> List(Symbol) { match c { CovAll -> nil CovSome(_, par
 // Shapes that are not constructor applications (nil literal, list spine) are
 // whole covers of the shape they name — bare_cons_shape decided which.
 fn arm_ctor_coverage(arms : List(form.Form), env : List(EnvEntry)) -> Cov {
+  arm_ctor_coverage_from(arms, arms, env)
+}
+
+// The `all` list is the undivided arm list: the Bool-literal completion in
+// arm_covers_whole has to see sibling arms on BOTH sides of the current one.
+fn arm_ctor_coverage_from(arms : List(form.Form), all : List(form.Form), env : List(EnvEntry)) -> Cov {
   if null?(arms) {
     CovSome(nil, nil)
   } else {
@@ -3423,18 +3536,18 @@ fn arm_ctor_coverage(arms : List(form.Form), env : List(EnvEntry)) -> Cov {
     if c == 'covered {
       CovAll
     } else if c == 'none {
-      arm_ctor_coverage(cdr(arms), env)
+      arm_ctor_coverage_from(cdr(arms), all, env)
     } else {
-      add_arm_cover(arm_ctor_coverage(cdr(arms), env), c, arm_covers_whole(pat, env))
+      add_arm_cover(arm_ctor_coverage_from(cdr(arms), all, env), c, arm_covers_whole(pat, env, all))
     }
   }
 }
 
-// arm_covers_whole(pat, env) -> 这条 arm 是否盖住了它点名的整个变体。
+// arm_covers_whole(pat, env, arms) -> 这条 arm 是否盖住了它点名的整个变体。
 // 只有构造子应用 ((tuple (quote C) f...)) 能「只钉住子形状」；绑定、字面量、
 // nil / list spine 都按整体盖住算。
-fn arm_covers_whole(pat : form.Form, env : List(EnvEntry)) -> Bool {
-  if is_ctor_pat(pat) == 1 { variant_is_covered(pat, env) == 1 } else { true }
+fn arm_covers_whole(pat : form.Form, env : List(EnvEntry), arms : List(form.Form)) -> Bool {
+  if is_ctor_pat(pat) == 1 { variant_is_covered(pat, env, arms) == 1 } else { true }
 }
 
 // add_arm_cover(rest, c, whole) — 把一条 arm 盖住的变体 c 记进累积结果：
@@ -3755,7 +3868,15 @@ fn foreign_ctor(arms : List(form.Form), tname : Symbol, variants : List(Symbol),
 fn check_exhaustive(scrut_name : Symbol, arms : List(form.Form), env : List(EnvEntry), ctx : List(Symbol), s : Subst) -> Subst {
   let tname = if null?(scrut_name) { adt_name_from_arms(arms, env) } else { scrut_name }
   let variants = if null?(tname) { nil } else { type_variants(tname, env) }
-  if null?(variants) {
+  let cov = arm_ctor_coverage(arms, env)
+  if lit_only_base_type(tname) == 1 {
+    // Int/String：字面量取值域不可枚举，没有通配/绑定兜底臂就整类报未穷尽
+    // （issue #544）。
+    match cov {
+      CovAll -> s
+      CovSome(_, _) -> add_error(s, TcNonExhLit(ctx, tname))
+    }
+  } else if null?(variants) {
     s
   } else {
     let unk = unknown_ctor(arms, variants, env)
@@ -3766,7 +3887,7 @@ fn check_exhaustive(scrut_name : Symbol, arms : List(form.Form), env : List(EnvE
       if null?(foreign) == false {
         add_error(s, TcForeignCtor(ctx, tname, foreign, ctor_adt_name(foreign, env)))
       } else {
-        check_variants_covered(arm_ctor_coverage(arms, env), variants, tname, ctx, s)
+        check_variants_covered(cov, variants, tname, ctx, s, arms)
       }
     }
   }
@@ -3775,7 +3896,7 @@ fn check_exhaustive(scrut_name : Symbol, arms : List(form.Form), env : List(EnvE
 // check_variants_covered(cov, variants, tname, ctx, s) -> s
 // 覆盖结果对声明变体表的两种缺口：一个变体没有任何 arm（non-exhaustive），
 // 或者每个变体都有 arm、但只有嵌套形状被盖住（无法证明穷尽，issue #396）。
-fn check_variants_covered(cov : Cov, variants : List(Symbol), tname : Symbol, ctx : List(Symbol), s : Subst) -> Subst {
+fn check_variants_covered(cov : Cov, variants : List(Symbol), tname : Symbol, ctx : List(Symbol), s : Subst, arms : List(form.Form)) -> Subst {
   match cov {
     CovAll -> s
     CovSome(full, partial) -> {
@@ -3785,9 +3906,64 @@ fn check_variants_covered(cov : Cov, variants : List(Symbol), tname : Symbol, ct
         add_error(s, TcNonExh(ctx, tname, absent))
       } else {
         let unproven = missing_variants(variants, full)
-        if null?(unproven) { s } else { add_error(s, TcNonExhPartial(ctx, tname, unproven)) }
+        if null?(unproven) { s } else { add_error(s, TcNonExhPartial(ctx, tname, unproven, uncovered_bool_lits(arms, unproven))) }
       }
     }
+  }
+}
+
+// lit_only_base_type(tname) -> 1 for the base literal types whose value space
+// no set of literal arms can enumerate. Bool is not here: its two values act
+// as the type's variants (builtin_variants) and get a precise missing-false
+// report through the variant path (issue #544).
+fn lit_only_base_type(tname : Symbol) -> Int {
+  if tname == 'Int { 1 } else if tname == 'String { 1 } else { 0 }
+}
+
+// uncovered_bool_lits(arms, unproven) -> the Bool literals no arm of the
+// unproven variants mentions (issue #544). St(true, _) names true, so false
+// is reportable; nothing to say when both (or neither) appear — empty list.
+fn uncovered_bool_lits(arms : List(form.Form), unproven : List(Symbol)) -> List(Symbol) {
+  minus_syms(cons('true, cons('false, nil)), arm_bool_lits(arms, unproven))
+}
+
+// arm_bool_lits(arms, variants) -> bool literals in the patterns of arms
+// naming one of these variants.
+fn arm_bool_lits(arms : List(form.Form), variants : List(Symbol)) -> List(Symbol) {
+  if null?(arms) {
+    nil
+  } else {
+    let pat = form.nth(form.items(car(arms)), 0)
+    let rest = arm_bool_lits(cdr(arms), variants)
+    if sym_in_list(match_arm_ctor(pat), variants) == 1 {
+      list.append(pat_bool_lits(pat), rest)
+    } else {
+      rest
+    }
+  }
+}
+
+// pat_bool_lits(pat) -> the true/false atoms a pattern mentions. Quoted
+// symbols are symbol literals, not Bools — skipped like in collect_pat_vars.
+fn pat_bool_lits(pat : form.Form) -> List(Symbol) {
+  match pat {
+    form.FAtom(ast.CSym(name)) -> if name == 'true || name == 'false { cons(name, nil) } else { nil }
+    form.FAtom(_) -> nil
+    form.FList(items) -> {
+      if form.is_sym(form.nth(items, 0), 'quote) {
+        nil
+      } else {
+        pat_bool_lits_list(items)
+      }
+    }
+  }
+}
+
+fn pat_bool_lits_list(items : List(form.Form)) -> List(Symbol) {
+  if null?(items) {
+    nil
+  } else {
+    list.append(pat_bool_lits(car(items)), pat_bool_lits_list(cdr(items)))
   }
 }
 
@@ -3797,9 +3973,13 @@ fn check_variants_covered(cov : Cov, variants : List(Symbol), tname : Symbol, ct
 // 'nil (the [] pattern / a bare nil) and 'cons (cons(h, t) or any bracket
 // pattern with cons at the head). Without this, a match over a list that
 // covers neither shape silently yields nil at runtime: the arms just fall
-// through.
+// through. Bool joins it (issue #544): its two literal values act as the
+// type's variants (true/false are constants since #521, not binders), so a
+// lone `true` arm reports "missing false" through the variant path.
 fn builtin_variants(tname) {
-  if tname == 'List { cons('nil, cons('cons, nil)) } else { nil }
+  if tname == 'List { cons('nil, cons('cons, nil)) }
+  else if tname == 'Bool { cons('true, cons('false, nil)) }
+  else { nil }
 }
 
 // arrow_params(t) -> list of parameter types of an arrow type
@@ -4852,7 +5032,8 @@ pub fn tc_ctx(e : TcError) -> List(Symbol) {
     TcLabelNoFields(ctx, _) -> ctx
     TcLabelNotDeclared(ctx, _, _) -> ctx
     TcNonExh(ctx, _, _) -> ctx
-    TcNonExhPartial(ctx, _, _) -> ctx
+    TcNonExhPartial(ctx, _, _, _) -> ctx
+    TcNonExhLit(ctx, _) -> ctx
     TcUnknownCtor(ctx, _, _) -> ctx
     TcForeignCtor(ctx, _, _, _) -> ctx
     TcFieldType(ctx, _, _) -> ctx

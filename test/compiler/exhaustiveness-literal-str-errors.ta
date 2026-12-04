@@ -1,0 +1,13 @@
+// Test: String literal arms alone cannot exhaust String — same rule as Int,
+// the value space is not enumerable, so a `_` arm is required (issue #544).
+// expect: non-exhaustive match: literal arms cannot exhaust String
+fn f(s : String) -> Int {
+  match s {
+    "a" -> 1
+    "b" -> 2
+  }
+}
+
+fn main() {
+  print(str.from_int(f("a")))
+}

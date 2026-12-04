@@ -1,0 +1,16 @@
+// Test: a Bool literal inside a constructor pattern is a value test, not a
+// binder — `St(true, _)` alone must not claim to cover St (issue #544: the
+// literal used to be treated as a binder, so the arm "covered" the variant
+// and `St(false, _)` values fell through to nil at runtime).
+// expect: cannot prove exhaustive match: nested patterns cover only part of St (no arm matches false)
+type St { St(ok : Bool, n : Int) }
+
+fn f(s : St) -> Int {
+  match s {
+    St(true, _) -> 1
+  }
+}
+
+fn main() {
+  print(str.from_int(f(St(true, 5))))
+}
