@@ -211,7 +211,24 @@ fn cases() {
     ["concat binds tighter than ==", "a <> b == c",         "((= (str.concat a b) c))"],
     ["concat operand is a call",   "a <> f(b)",             "((str.concat a (f b)))"],
     ["concat in call args",        "f(a <> b, c)",          "((f (str.concat a b) c))"],
-    ["no unary minus",             "-a",                    "(- a)"],
+        ["no unary minus",             "-a",                    "(- a)"],
+
+        // -- unary `!` ----------------------------------------------------------
+    // One-way parse-time desugar to the stdlib call bool.not(e) (lib/bool.ta):
+    // same AST as writing bool.not(e), no new node, no opcode. Highest
+    // precedence (prefix level); `!=` is scanned first so it stays binary.
+    // The qualified target is load-bearing: imports expose only qualified
+    // names (docs/modules.md §5), so the file using `!e` must
+    // import "tinyactor:lib/bool".
+    ["unary not",                  "!a",                    "((bool.not a))"],
+    ["sugar target is a plain call AST", "bool.not(a)",     "((bool.not a))"],
+    ["double not",                 "!!a",                   "((bool.not (bool.not a)))"],
+    ["not binds tighter than &&",  "!a && b",               "((and (bool.not a) b))"],
+    ["not binds tighter than ==",  "!a == b",               "((= (bool.not a) b))"],
+    ["not operand is a call",      "!f(x)",                 "((bool.not (f x)))"],
+    ["not in call args",           "f(!a, b)",              "((f (bool.not a) b))"],
+    ["!= is scanned before !",     "a != b",                "((!= a b))"],
+    ["identifier may contain !",   "a!b",                   "(a!b)"],
 
     // -- comparison ---------------------------------------------------------
     ["less",                       "a < b",                 "((< a b))"],

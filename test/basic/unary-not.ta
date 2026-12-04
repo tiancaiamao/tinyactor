@@ -1,0 +1,50 @@
+// test/basic/unary-not.ta — unary `!` desugars to the stdlib call bool.not(e).
+// Covers: !true / !false truth table, double negation, precedence
+// (!a && b reads (!a) && b — verified over the full a/b truth combination),
+// != staying binary next to prefix !, use in if conditions.
+// Requires `import "tinyactor:lib/bool"`: `not` is a library function, the
+// compiler only desugars the syntax, it does not inject the import.
+// Expected output: truth values ending with "PASS"
+
+import "tinyactor:lib/bool"
+
+fn main() {
+  // truth table
+  print(!true)   // false
+  print(!false)  // true
+
+  // double negation
+  print(!!true)   // true
+  print(!!false)  // false
+
+  // precedence: !a && b must read (!a) && b — all four combinations
+  let a0 = false
+  let a1 = true
+  let b0 = false
+  let b1 = true
+  print(!a0 && b0)  // (not false) && false = false
+  print(!a0 && b1)  // (not false) && true  = true
+  print(!a1 && b0)  // (not true)  && false = false
+  print(!a1 && b1)  // (not true)  && true  = false
+
+  // `!=` is scanned before prefix `!`: comparison, not (!= b)
+  print(1 != 2)       // true
+  print(!a1 != b1)    // (!true) != true = false != true = true
+
+  // operand may be a call / expression
+  print(!(1 == 2))    // true
+  print(!null?(nil))  // false
+
+  // used in an if condition
+  if !a1 {
+    print("IF-BAD")
+  } else {
+    print("IF-OK")
+  }
+
+  // identifier containing `!` in the middle is unaffected
+  let a!b = 42
+  print(a!b)  // 42
+
+  print("PASS")
+}

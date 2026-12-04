@@ -408,7 +408,22 @@ fn parse_operand(toks, pos) -> Step {
   let val = tval(toks, pos)
 
   if typ == 'op {
-    if val == "|" {
+    if val == "!" {
+      // Unary boolean negation, ONLY at expression start (this is the prefix
+      // level of the expression grammar). Desugars to a plain call of the
+      // stdlib not (lib/bool.ta): !e -> (bool.not e) — the exact AST writing
+      // bool.not(e) produces, so no new node, no opcode, and typecheck goes
+      // through not : Bool -> Bool (non-Bool operand is a regular type
+      // error). The QUALIFIED spelling is load-bearing: imports expose only
+      // qualified names (docs/modules.md §5), so a bare `(not e)` could
+      // never resolve in the caller's file even with the import present.
+      // Using `!e` therefore requires `import "tinyactor:lib/bool"` — the
+      // parser neither injects the import nor promises a builtin (issue
+      // #536). `!=` never reaches here (two-char token, tokenizer picks it
+      // first).
+      let r = parse_operand_chain(toks, pos + 1)
+      Step(form.lst([form.sym(str.to_sym("bool.not")), step_v(r)]), step_p(r))
+    } else if val == "|" {
       // The rest separator is pattern-only (parse_bracket_rest). Left to the
       // generic operator-as-symbol path below it would silently become a call
       // argument — `print(a | b)` would read as three arguments.

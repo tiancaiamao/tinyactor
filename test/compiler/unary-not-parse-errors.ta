@@ -1,0 +1,12 @@
+// test/compiler/unary-not-parse-errors.ta — NEGATIVE test: `!` is a prefix
+// only at expression start. In pattern position (never an expression-start
+// slot) it must be rejected loudly, not silently degrade to a wildcard arm.
+// Expected: rejected with a parse error mentioning the invalid pattern.
+
+fn main() {
+  match 1 {
+    ! -> 0
+    n -> n
+  }
+}
+// expect: invalid pattern

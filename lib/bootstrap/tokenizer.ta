@@ -686,10 +686,15 @@ fn read_token(src, i, ws_before) -> Scanned {
         if str.char_at(src, i + 1) == '=' {
           Scanned(TOp("!=", i), i + 2, 0)
         } else {
-          Scanned(TUnknown(i), i + 1, 0)
+          // Standalone `!` — unary boolean negation at expression start;
+          // the parser desugars it to a plain call of stdlib not (lib/bool.ta).
+          // A `!` glued inside an identifier (a!b) never reaches this branch:
+          // is_ident_char includes '!' as a continuation, so read_ident
+          // consumes it as part of the name.
+          Scanned(TOp("!", i), i + 1, 0)
         }
       } else {
-        Scanned(TUnknown(i), i + 1, 0)
+        Scanned(TOp("!", i), i + 1, 0)
       }
     }
     '*' -> Scanned(TOp("*", i), i + 1, 0)
