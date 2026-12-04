@@ -1,0 +1,75 @@
+// test/basic/str-parse-int.ta — str.parse_int: strict decimal parsing.
+//
+// Valid signed decimal input becomes Ok(int); anything invalid (empty,
+// stray characters, int48 overflow) becomes Err(the original string), so
+// callers can tell it apart from Ok(0). str.to_int itself still answers 0
+// on failure. strconv.str_to_int(base 10) forwards here, so the decimal
+// rules have a single implementation.
+//
+// Expected: one "ok - ..." line per case, then PASS.
+// expect: PASS
+
+import "tinyactor:lib/str"
+import "tinyactor:lib/result"
+
+fn check_ok(label, s, want) {
+  match str.parse_int(s) {
+    result.Ok(v) -> {
+      if v == want {
+        print(str.concat("ok - ", label))
+        0
+      } else {
+        print(str.concat("FAIL - ", label))
+        1
+      }
+    }
+    result.Err(_) -> {
+      print(str.concat("FAIL - ", label))
+      1
+    }
+  }
+}
+
+fn check_err(label, s) {
+  match str.parse_int(s) {
+    result.Err(msg) -> {
+      if msg == s {
+        print(str.concat("ok - ", label))
+        0
+      } else {
+        print(str.concat("FAIL - ", label))
+        1
+      }
+    }
+    result.Ok(_) -> {
+      print(str.concat("FAIL - ", label))
+      1
+    }
+  }
+}
+
+fn main() {
+  let f1 = check_ok("plain positive", "42", 42)
+  let f2 = check_ok("leading plus", "+7", 7)
+  let f3 = check_ok("negative", "-42", -42)
+  let f4 = check_ok("zero is Ok, not Err", "0", 0)
+  let f5 = check_ok("leading zeros", "007", 7)
+  let f6 = check_ok("int48 max", "140737488355327", 140737488355327)
+  let f7 = check_ok("int48 min", "-140737488355328", 0 - 140737488355327 - 1)
+  let f8 = check_err("empty", "")
+  let f9 = check_err("non digits", "abc")
+  let f10 = check_err("trailing junk", "12a")
+  let f11 = check_err("lone sign", "+")
+  let f12 = check_err("whitespace is not trimmed", " 42")
+  let f13 = check_err("positive overflow", "140737488355328")
+  let f14 = check_err("negative overflow", "-140737488355329")
+  let f15 = check_err("far overflow", "999999999999999999")
+  let failures = f1 + f2 + f3 + f4 + f5 + f6 + f7 + f8
+  let failures = failures + f9 + f10 + f11 + f12 + f13 + f14 + f15
+
+  if failures == 0 {
+    print("PASS")
+  } else {
+    print(str.concat("FAILURES: ", str.from_int(failures)))
+  }
+}

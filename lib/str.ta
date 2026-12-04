@@ -7,6 +7,10 @@
 // because the dylib loads lazily — after compile-time import resolution
 // — `import str` loads this TA layer.
 //
+// `str.parse_int` is the one pure-TA function here: strict decimal parsing
+// with Err(s) instead of str.to_int's silent 0. It owns the decimal validity
+// and int48 overflow rules; strconv.str_to_int(base 10) forwards to it.
+//
 // Two tiers, deliberately split:
 //   * Low-level primitives (char_at, chr, length, substr, concat, to_int,
 //     from_int, eq, index_of, to_sym, sym_to_str): compiler-promised
@@ -21,6 +25,77 @@
 //     precise as a bare HM signature can be. Where a value has no TA
 //     type (C opaque handles, pair cells) or a parameter is legitimately
 //     multi-typed (from_float widens Int|Float), that slot stays a tvar.
+
+import "tinyactor:lib/result"
+
+// parse_int(s) -> Result(Int, String): strict signed decimal integer.
+// Valid input (optional '+' / '-', then at least one digit) -> Ok(n);
+// empty input, stray characters and int48 overflow -> Err(s), the original
+// string. `str.to_int` keeps its "0 on failure" behavior untouched.
+// The conversion delegates to str.to_int; because that primitive wraps into
+// int48, the value is round-tripped through str.from_int and compared with
+// the normalized input — a mismatch means the literal was out of range.
+pub fn parse_int(s : String) -> result.Result(Int, String) {
+  if is_dec_int(s, 0) {
+    let v = str.to_int(s)
+    if str.from_int(v) == norm_dec(s) {
+      result.Ok(v)
+    } else {
+      result.Err(s)
+    }
+  } else {
+    result.Err(s)
+  }
+}
+
+// is_dec_int: does s[i..] hold an optional sign (only at position 0)
+// followed by at least one decimal digit and nothing else?
+fn is_dec_int(s, i) {
+  if i == 0 && (str.char_at(s, 0) == 43 || str.char_at(s, 0) == 45) {
+    // 43 '+', 45 '-': a lone sign sees no digits and fails below.
+    is_dec_int(s, 1)
+  } else {
+    is_digits(s, i, false)
+  }
+}
+
+// norm_dec: canonical decimal rendering of an already shape-valid dec
+// int string — leading '+' dropped, leading zeros collapsed ("-007" is
+// "-7", "-0" is "0"). Used only for the out-of-range round-trip check.
+fn norm_dec(s) {
+  let c = str.char_at(s, 0)
+  let neg = c == 45
+  let digits = strip_zeros(if neg || c == 43 { str.substr(s, 1, str.length(s)) } else { s })
+  if neg && digits != "0" {
+    str.concat("-", digits)
+  } else {
+    digits
+  }
+}
+
+// strip_zeros: drop leading zeros, keeping at least one digit.
+fn strip_zeros(s : String) -> String {
+  if str.length(s) > 1 && str.char_at(s, 0) == '0' {
+    strip_zeros(str.substr(s, 1, str.length(s)))
+  } else {
+    s
+  }
+}
+
+// is_digits: decimal digits from i to the end; seen records whether at
+// least one digit was consumed (end-of-string is success only then).
+fn is_digits(s : String, i : Int, seen : Bool) -> Bool {
+  let c = str.char_at(s, i)
+  if c == -1 {
+    seen
+  } else {
+    if c >= '0' && c <= '9' {
+      is_digits(s, i + 1, true)
+    } else {
+      false
+    }
+  }
+}
 
 external fn str.split(s : String, sep : String) -> List(String)
 // pairs returns a list of (key . value) pair cells; TA has no Pair type
