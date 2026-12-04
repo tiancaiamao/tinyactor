@@ -1131,13 +1131,14 @@ fn fields_bind(fields : List(form.Form), t : ast.Expr, i : Int, body : ast.Expr)
 
 // 原子模式：字面量发 eq?，变量 / _ 恒真
 fn test_atom(pat : form.Form, t : ast.Expr) -> ast.Expr {
-  if is_literal(pat) {
-    call2('eq?, t, lit(pat))
-  } else {
-    // 变量 / _ 恒真：必须发 true 而不是 t 本身。发 t 会让"值即判定"，
-    // cdr 位置绑到 nil 时（nil 即 falsy）整条模式反而判否——嵌套 pair
-    // 模式必踩。（match 7 (x ...)) 顶层能过是巧合，值恰好非 nil。
-    ast.EConst(ast.CTrue)
+  match pat_literal(pat) {
+    option.Some(c) -> call2('eq?, t, ast.EConst(c))
+    option.None -> {
+      // 变量 / _ 恒真：必须发 true 而不是 t 本身。发 t 会让"值即判定"，
+      // cdr 位置绑到 nil 时（nil 即 falsy）整条模式反而判否——嵌套 pair
+      // 模式必踩。（match 7 (x ...)) 顶层能过是巧合，值恰好非 nil。
+      ast.EConst(ast.CTrue)
+    }
   }
 }
 
@@ -1195,18 +1196,30 @@ fn quoted_list_bind(items : List(form.Form), t : ast.Expr, body : ast.Expr) -> a
 
 // 原子模式的绑定：字面量不绑定（只判定），_ 不绑定，符号绑为 t
 fn bind_arm(pat : form.Form, t : ast.Expr, body : ast.Expr) -> ast.Expr {
-  match pat {
-    form.FAtom(ast.CSym(s)) -> if str.sym_to_str(s) == "_" { body } else { ast.ELet(s, t, body) }
-    _ -> body
+  match pat_literal(pat) {
+    option.Some(_) -> body
+    option.None -> match pat {
+      form.FAtom(ast.CSym(s)) -> if str.sym_to_str(s) == "_" { body } else { ast.ELet(s, t, body) }
+      _ -> body
+    }
   }
 }
 
-// 字面量 = 非符号的原子（int / true / false / nil）。符号恒作绑定名。
-fn is_literal(pat : form.Form) -> Bool {
+// 模式里的字面量：非符号原子（int / string / nil / CTrue / CFalse）之外，
+// parser 的 pattern 分支还把 `true` / `false` 读成符号——表达式侧它们却是
+// CTrue / CFalse。这里把两种表示收敛成同一个常量：两种字面量模式都走
+// test_atom 的 eq?，且都不在 bind_arm 里绑成变量（曾让 `St(true, _)`
+// 恒真、把 false 的值也收进 true 分支）。其它符号仍是绑定名，带引号的
+// `'true` 也仍是符号字面量（走 quoted_test，不经此处）。
+fn pat_literal(pat : form.Form) -> option.Option(ast.Const) {
   match pat {
-    form.FAtom(ast.CSym(_)) -> false
-    form.FAtom(_) -> true
-    form.FList(_) -> false
+    form.FAtom(ast.CSym(s)) -> {
+      if s == 'true { option.Some(ast.CTrue) }
+      else if s == 'false { option.Some(ast.CFalse) }
+      else { option.None }
+    }
+    form.FAtom(c) -> option.Some(c)
+    form.FList(_) -> option.None
   }
 }
 
