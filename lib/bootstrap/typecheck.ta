@@ -3763,7 +3763,10 @@ fn annot_to_type(param_types : List(form.Form), ret_type : form.Form, counter : 
   let cr2 = collect_annot_params(cons(ret_type, nil), pmap_binds(cr1), pmap_ids(cr1), pmap_counter(cr1))
   let param_map = pmap_binds(cr2)
   let ret_r = if form.is_nil_form(ret_type) {
-    fresh(pmap_counter(cr2), 0)
+    // Missing return annotation: a placeholder to be solved by the body,
+    // not a monomorphic type. Level 1 makes generalize_l at the function's
+    // level 0 capture it, exactly like an implicit `a` annotation.
+    fresh(pmap_counter(cr2), 1)
   } else {
     Fresh(parse_type_annot(ret_type, param_map), pmap_counter(cr2))
   }

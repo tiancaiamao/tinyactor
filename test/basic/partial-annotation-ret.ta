@@ -1,0 +1,25 @@
+// 正例：只标参数、不标返回的函数，返回类型保持泛型（#538）。
+// 三个变体各自被期待 Int / String 的调用点使用；未注解返回不能被首个调用点钉住。
+// expect: 1
+
+fn die_annotated(stage : String) { 1 / 0 }
+fn die_inferred(stage) { 1 / 0 }
+fn die_var(stage : String) -> a { 1 / 0 }
+
+fn annotated_int(x : Int) -> Int { if x > 0 { x } else { die_annotated("neg") } }
+fn annotated_str(s : String) -> String { if str.length(s) > 0 { s } else { die_annotated("empty") } }
+
+fn inferred_int(x : Int) -> Int { if x > 0 { x } else { die_inferred("neg") } }
+fn inferred_str(s : String) -> String { if str.length(s) > 0 { s } else { die_inferred("empty") } }
+
+fn var_int(x : Int) -> Int { if x > 0 { x } else { die_var("neg") } }
+fn var_str(s : String) -> String { if str.length(s) > 0 { s } else { die_var("empty") } }
+
+fn main() {
+  print(str.from_int(annotated_int(1)))
+  print(annotated_str("ok"))
+  print(str.from_int(inferred_int(2)))
+  print(inferred_str("yes"))
+  print(str.from_int(var_int(3)))
+  print(var_str("done"))
+}
