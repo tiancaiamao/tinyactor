@@ -2818,33 +2818,11 @@ fn poly_field_map(fields : List(form.Form), param_map : List(ParamBind), counter
 }
 
 // resolve_field_type(field : form.Form, param_map : List(ParamBind)) -> Ty
-// field is a symbol (type param or concrete type name) or a pair
-// (Name args...) -> t_app. Uppercase bare symbols are concrete base types.
+// Fields now carry the same type form as function annotations (parser:
+// parse_type_after_colon), so one reader serves both: bare symbol, quoted
+// type param, compound `(Name arg ...)`, or curried `(arrow from to)`.
 fn resolve_field_type(field : form.Form, param_map : List(ParamBind)) -> Ty {
-  if form.is_sym_form(field) {
-    let sym = form.sym_at(field)
-    match param_find(param_map, sym) {
-      option.Some(b) -> pb_ty(b)
-      option.None -> t_base(sym)
-    }
-  } else {
-    // Field is either a plain type application (Name arg1 ...), a
-    // parser-built cons chain (cons (quote Name) (cons arg1 ...)), or a
-    // by-name reference to a non-generic ADT ((quote Name)).
-    match ctor_form(field) {
-      option.Some(cf) -> {
-        t_app(form.sym_at(car(cf)), resolve_field_list(cdr(cf), param_map))
-      }
-      option.None -> {
-        let items = form.items(field)
-        if form.is_sym(form.nth(items, 0), 'quote) {
-          t_base(form.sym_at(form.nth(items, 1)))
-        } else {
-          t_app(form.sym_at(form.nth(items, 0)), resolve_field_list(cdr(items), param_map))
-        }
-      }
-    }
-  }
+  parse_type_annot(field, param_map)
 }
 
 // collect_variants(variants, type_name, type_params, env, counter) -> EnvC

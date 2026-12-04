@@ -1,0 +1,15 @@
+// An ADT field can hold a function: the field type uses the same arrow form
+// as a function parameter's annotation (issue #522).
+// expect: PASS
+
+type Holder { Holder(f : fn(Int) -> Int) }
+
+fn call_holder(h : Holder, x : Int) -> Int {
+  match h { Holder(g) -> g(x) }
+}
+
+fn main() {
+  let h = Holder(fn(x) { x + 1 })
+  print(call_holder(h, 1))
+  print("PASS")
+}

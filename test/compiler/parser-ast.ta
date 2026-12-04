@@ -484,13 +484,23 @@ fn cases() {
     ["type mixed variants",        "type Foo { A; B(x) }",  "((type Foo nil (quote A) (B (nil x))))"],
     ["type n-ary variant",         "type Foo { B(x, y) }",  "((type Foo nil (B (nil x) (nil y))))"],
         ["type with params",           "type MyList(a) { Nil; Cons(a, MyList(a)) }",
-                                   "((type MyList (a) (quote Nil) (Cons (nil a) (nil (tuple (quote MyList) a)))))"],
+                                   "((type MyList (a) (quote Nil) (Cons (nil a) (nil (MyList a)))))"],
     ["type labelled fields",       "type Foo { B(x : Int, y : String) }",
-                                   "((type Foo nil (B (x (quote Int)) (y (quote String)))))"],
+                                   "((type Foo nil (B (x Int) (y String))))"],
     ["type labelled compound field", "type Foo { B(x : List(Int)) }",
-                                   "((type Foo nil (B (x (tuple (quote List) (quote Int))))))"],
+                                   "((type Foo nil (B (x (List Int)))))"],
     ["type fields mixed labelled and bare", "type Foo { B(x : Int, String) }",
-                                   "((type Foo nil (B (x (quote Int)) (nil (quote String)))))"],
+                                   "((type Foo nil (B (x Int) (nil String))))"],
+    // A field's type is an annotation, not an expression: fn(...) and arrows
+    // produce exactly the same curried form as a function parameter's type.
+    ["type arrow field",           "type D { D(Int -> Int) }",
+                                   "((type D nil (D (nil (arrow Int Int)))))"],
+    ["type fn field",              "type D { D(f : fn(Int) -> Int) }",
+                                   "((type D nil (D (f (arrow Int Int)))))"],
+    ["type multi-param fn field",  "type D { D(f : fn(String, Int) -> Int) }",
+                                   "((type D nil (D (f (arrow String (arrow Int Int))))))"],
+    ["type nested fn field",       "type D { D(f : fn(Int) -> fn(Int) -> Int) }",
+                                   "((type D nil (D (f (arrow Int (arrow Int Int))))))"],
     ["pub type",                   "pub type Foo { A }",    "((type Foo nil (quote A)))"],
 
             // -- compile-time constants --------------------------------------------

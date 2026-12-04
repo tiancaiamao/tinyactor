@@ -1,0 +1,1 @@
+((type Curried nil (Curried (f (arrow Int (arrow Int Int))))) (type-sig call_curried (Curried) Int) (define (call_curried c) (match c ((tuple (quote Curried) g) ((g 3) 4)))) (define (main) (let c (tuple (quote Curried) (lambda (x) (lambda (y) (* x y) nil) nil)) (begin (print (call_curried c)) (print "PASS")))))

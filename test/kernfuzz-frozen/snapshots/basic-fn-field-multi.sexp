@@ -1,0 +1,1 @@
+((type Sized nil (Sized (f (arrow String (arrow Int Int))))) (type-sig measure (String Int) Int) (define (measure s n) (+ (str.length s) n)) (type-sig call_sized (Sized) Int) (define (call_sized b) (match b ((tuple (quote Sized) g) (g "abc" 2)))) (define (main) (begin (print (call_sized (tuple (quote Sized) measure))) (print "PASS"))))
