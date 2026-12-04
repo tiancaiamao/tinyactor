@@ -1789,11 +1789,13 @@ fn parse_variant(toks, pos) -> Step {
 // does not (`R(int, int)`). The label is what makes `R(num: 1, den: 2)`
 // (construction by name) and `R(..r, num: 3)` (update) expressible — one
 // declaration, one label→slot table, no separate "record" type form.
-// Without the `name :`
-// recognition the expression parser sees `x : int` as three fields (`x`,
-// nil for the ':', `int`) and the declaration silently grows a malformed
-// ('app nil) field type — field count and field types both wrong (issue
-// #208 crash, #229 arity).
+// A field's type is parsed by the SAME path as a function parameter's type,
+// so `x : fn(Int) -> Int` and `g : fn(Int) -> Int` produce the same curried
+// arrow form; parsing it as an expression made `fn(...)` a lambda and split
+// `Int -> Int` into unrelated tokens (issue #522). Reading `name : type` as
+// a label + type also fixes the earlier expression-path bug where `x : Int`
+// became three fields and the malformed nil type crashed field resolution
+// (issues #208, #229).
 fn parse_variant_fields(toks, pos, acc : List(form.Form)) -> Steps {
   if is_type(toks, pos, 'rparen) == 1 {
     Steps(reverse_list(acc), pos + 1)
@@ -1811,7 +1813,7 @@ fn parse_variant_fields(toks, pos, acc : List(form.Form)) -> Steps {
     }
     let fp = if has_label == 1 { pos + 2 } else { pos }
     let label = if has_label == 1 { form.sym(str.to_sym(tval(toks, pos))) } else { form.FAtom(ast.CNil) }
-    let r = parse_expr(toks, fp)
+    let r = parse_type_after_colon(toks, fp)
     let arg = form.lst([label, step_v(r)])
     let p2 = if is_type(toks, step_p(r), 'comma) == 1 { step_p(r) + 1 } else { step_p(r) }
     parse_variant_fields(toks, p2, cons(arg, acc))

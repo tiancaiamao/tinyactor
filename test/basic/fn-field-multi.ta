@@ -1,0 +1,16 @@
+// Multi-parameter arrow in an ADT field — fn(String, Int) -> Int is the
+// same curried type as String -> Int -> Int (issue #522).
+// expect: PASS
+
+type Sized { Sized(f : fn(String, Int) -> Int) }
+
+fn measure(s : String, n : Int) -> Int { str.length(s) + n }
+
+fn call_sized(b : Sized) -> Int {
+  match b { Sized(g) -> g("abc", 2) }
+}
+
+fn main() {
+  print(call_sized(Sized(measure)))
+  print("PASS")
+}

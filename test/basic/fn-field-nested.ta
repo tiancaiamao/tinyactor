@@ -1,0 +1,15 @@
+// A nested arrow field: fn(Int) -> fn(Int) -> Int, the type of a curried
+// two-argument closure (issue #522).
+// expect: PASS
+
+type Curried { Curried(f : fn(Int) -> fn(Int) -> Int) }
+
+fn call_curried(c : Curried) -> Int {
+  match c { Curried(g) -> g(3)(4) }
+}
+
+fn main() {
+  let c = Curried(fn(x) { fn(y) { x * y } })
+  print(call_curried(c))
+  print("PASS")
+}
