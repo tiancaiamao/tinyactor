@@ -1,0 +1,9 @@
+// test/basic/unary-not-bare-errors.ta — NEGATIVE test: `!` desugars to a
+// plain call of the stdlib not (lib/bool.ta). Without importing bool the
+// call is an undefined function at typecheck time — the compiler must not
+// inject the import or promise a builtin (issue #526 / #536).
+// Expected: rejected by typecheck ("type error" in output, exit != 0).
+
+fn main() {
+  print(!true)
+}

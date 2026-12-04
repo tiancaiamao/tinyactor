@@ -1,0 +1,11 @@
+// test/basic/unary-not-errors.ta — NEGATIVE test: `!` typechecks through
+// bool.not : Bool -> Bool. Non-Bool operands (Int / String) are regular
+// type errors — the sugar adds no special case of its own.
+// Expected: rejected by typecheck ("type error" in output, exit != 0).
+
+import "tinyactor:lib/bool"
+
+fn main() {
+  print(!1)     // int operand
+  print(!"x")   // string operand
+}
