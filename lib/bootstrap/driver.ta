@@ -892,9 +892,14 @@ fn name_unwritable(name) {
   }
 }
 
+// last_segment(name)：树内路径的最后一段。必须先去掉 `<树名>:` 再按 '/'
+// 切——单段路径没有 '/'，否则整条带冒号的名字会被当成末段，mangle 结果
+// 与默认别名都带冒号（issue #540）。
 fn last_segment(name) {
-  let idx = find_last_slash(name, str.length(name) - 1)
-  if idx < 0 { name } else { str.substr(name, idx + 1, str.length(name) - idx - 1) }
+  let ci = str.index_of(name, ":")
+  let path = if ci < 0 { name } else { str.substr(name, ci + 1, str.length(name) - ci - 1) }
+  let idx = find_last_slash(path, str.length(path) - 1)
+  if idx < 0 { path } else { str.substr(path, idx + 1, str.length(path) - idx - 1) }
 }
 
 // ============================================================

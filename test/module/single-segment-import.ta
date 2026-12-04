@@ -1,0 +1,24 @@
+// single-segment-import.ta — import "<树名>:<单段路径>"（issue #540）：
+// 默认别名取路径末段（one），限定名 one.get / one.Box / one.Box(...) 都要
+// 能用；多段路径（lib/greet）由别的用例覆盖。
+// expect: PASS
+
+import "example.org/hello:one"
+
+fn unwrap(b : one.Box) -> Int {
+  match b {
+    one.Box(v) -> v
+  }
+}
+
+fn main() {
+  let b = one.Box(41)
+  let v = one.get(b)
+  print(v)
+  if v == 41 && unwrap(b) == 41 {
+    print("PASS single-segment-import")
+  } else {
+    print("FAIL single-segment-import")
+    1 / 0
+  }
+}
