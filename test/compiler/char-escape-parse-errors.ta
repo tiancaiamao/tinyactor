@@ -1,0 +1,8 @@
+// test/compiler/char-escape-parse-errors.ta — issue #525: unknown character
+// escapes must be rejected, not silently treated as quote forms or literals.
+// expect: parse error
+
+fn main() {
+  let q = '\q'
+  let eight = '\8'
+}

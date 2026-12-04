@@ -426,8 +426,9 @@ fn parse_operand(toks, pos) -> Step {
     // the symbol head would break typecheck's tree walkers).
     Step(form.lst([form.sym('float), form.from_untyped(val)]), pos + 1)
   } else if typ == 'string {
-    // String literal
-    Step(form.from_untyped(val), pos + 1)
+    // String literal: the token carries the raw source text; decode it here
+    // with the same escape table char literals use.
+    Step(form.from_untyped(tokenizer.unescape(val)), pos + 1)
   } else if typ == 'kw {
     // nil/true/false keywords, then form keywords
     if val == "nil" {
@@ -1411,7 +1412,7 @@ fn parse_pattern(toks, pos) -> Step {
     // with a clear parse error so the program fails at compile time.
     mk_parse_error("float literals cannot be used in patterns", pos + 1)
   } else if typ == 'string {
-    Step(form.from_untyped(val), pos + 1)
+    Step(form.from_untyped(tokenizer.unescape(val)), pos + 1)
   } else if typ == 'kw {
     if val == "nil" {
       Step(form.FAtom(ast.CNil), pos + 1)
