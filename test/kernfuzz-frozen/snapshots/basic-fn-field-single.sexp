@@ -1,0 +1,1 @@
+((type Holder nil (Holder (f (arrow Int Int)))) (type-sig call_holder (Holder Int) Int) (define (call_holder h x) (match h ((tuple (quote Holder) g) (g x)))) (define (main) (let h (tuple (quote Holder) (lambda (x) (+ x 1) nil)) (begin (print (call_holder h 1)) (print "PASS")))))
