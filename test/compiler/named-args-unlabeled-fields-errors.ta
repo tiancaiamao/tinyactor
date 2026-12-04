@@ -1,0 +1,17 @@
+// Test: named arguments against a variant whose fields are not all labelled
+// (issue #534). Only a `name : type` field carries a label — a bare `now` in
+// the declaration is a type, not a field name — so `now: ...` at the call
+// site cannot bind. The diagnostic must name the call-site fields that did
+// not bind and say they are positional-only (or need annotations in the
+// declaration); the old `got N, want M` / `has no field 'now'` contradicted
+// a call that supplied every field.
+// expect: does not declare field(s) now, new_id, rand, log, done
+
+type CtlDeps { CtlDeps(home : String, fs : String, proc : String, now, new_id, rand, log, done) }
+
+fn main() {
+  let d = CtlDeps(home: "h", fs: "f", proc: "p", now: 1, new_id: 2, rand: 3, log: 4, done: 5)
+  match d {
+    CtlDeps(a, b, c, e, f, g, i, j) -> print(a)
+  }
+}

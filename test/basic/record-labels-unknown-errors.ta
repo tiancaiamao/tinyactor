@@ -1,6 +1,8 @@
 // Test: record-labels — 按字段名构造时写了一个声明里没有的字段名。
-// 报 E0007 而不是把它当第 k 个位置参数（那样错误会落到类型不匹配上，指错地方）。
-// expect: 'R' has no field 'x'
+// 一条 E0007 列出绑不上的调用点字段名，说明它们只能按位置传或先在声明里补
+// `name : type`（issue #534）；不再输出与「字段给了」矛盾的
+// has no field / got N, want M。
+// expect: 'R' does not declare field(s) x; named arguments only bind fields written 'name : type' — pass these by position or annotate them in the declaration
 
 type Rational { R(num : Int, den : Int) }
 

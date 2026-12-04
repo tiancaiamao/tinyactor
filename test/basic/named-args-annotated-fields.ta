@@ -1,0 +1,16 @@
+// 全字段带类型标注的 ADT 按名构造（issue #534 的正例侧）：声明里每个字段
+// 都写成 `name : type`（含 fn 类型字段，#522 修好了它的解析），调用点就能
+// 全部按名字绑定。对照负例 test/compiler/named-args-unlabeled-fields-errors.ta。
+type CtlDeps { CtlDeps(home : String, now : fn(Bool) -> Int, later : fn(Int) -> Int) }
+
+fn tick(b : Bool) -> Int { 42 }
+fn bump(x : Int) -> Int { x + 1 }
+
+fn main() {
+  let d = CtlDeps(home: "h", now: tick, later: bump)
+  match d {
+    CtlDeps(h, n, l) -> print(str.concat(h, str.from_int(n(true) + l(0))))
+  }
+  print("PASS")
+}
+// expect: PASS

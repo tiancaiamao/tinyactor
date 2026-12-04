@@ -2153,6 +2153,14 @@ fn tc_error_line(err : typecheck.TcError, loc, detail, disp : List(typecheck.Dis
     typecheck.TcLabelNoFields(_, ctor) -> {
       str.concat("  [E0007] ", str.concat(loc, str.concat("'", str.concat(str.sym_to_str(ctor), "' has no fields to update"))))
     }
+    typecheck.TcLabelNotDeclared(_, ctor, labels) -> {
+      // 按名构造遇上声明里没写 label 的字段（issue #534）：named arguments
+      // 只绑 `name : type` 字段，点名的这些只能按位置传、或先在声明里标注。
+      // 一条诊断列出全部绑不上的调用点字段名，不再叠加槽位计数与
+      // has no field 两条与「字段全给了」矛盾的信息。
+      let msg = str.concat("'", str.concat(str.sym_to_str(ctor), str.concat("' does not declare field(s) ", str.concat(join_members(labels, ", ", disp), "; named arguments only bind fields written 'name : type' — pass these by position or annotate them in the declaration"))))
+      str.concat("  [E0007] ", str.concat(loc, with_detail(detail, msg)))
+    }
     typecheck.TcFieldType(_, fexpr, ft) -> {
       // 字段读的前缀类型不是声明过的单构造子记录（issue #527）：未注解的
       // 参数是 tvar，基型读不出字段。说出推断到的类型，用户才知道补什么。
