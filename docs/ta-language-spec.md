@@ -69,14 +69,17 @@ const LIMIT = 10                       // 常量（一律导出）
 **不能**有顶层 `let`、顶层表达式、局部函数定义：
 
 ```ta
-print("hi")     // parse error：顶层表达式
-let x = 42      // parse error：顶层 let
+print("hi")     // parse error: top-level expressions not allowed; wrap in fn main()
+let x = 42      // 同样被拒：顶层只允许声明
 ```
 
 ### 程序入口
 
 - `fn main() { … }` 是入口：无参、不需要 `pub`。它的返回值被忽略，
   exit code 只由**是否崩溃**决定（main 死亡 → exit 1，正常结束 → exit 0）。
+- `main` 由 driver **隐式调用**：文件本身只是一组声明，没有顶层语句；
+  要执行的代码写进 `fn main()` 的函数体。顶层写表达式会被拒绝，
+  诊断即提示 `wrap in fn main()`。
 - `main` 是普通进程：可以 `self()`、`recv()`、`spawn`。
 - 文件里没有 `main` 也能编译（只是没有入口进程被自动启动）。
 
@@ -1080,8 +1083,9 @@ a |> b || c                // parse error
 
 ```ta
 // wrong：顶层只能有函数 / 类型 / import / const
-print("hi")                // parse error：顶层表达式
-let x = 42                 // parse error：顶层 let
+print("hi")                // parse error: top-level expressions not allowed;
+                           // wrap in fn main()
+let x = 42                 // 同样被拒
 
 // correct
 fn main() { print("hi") }
@@ -1107,7 +1111,8 @@ match recv() {
 ## 13. 规则清单
 
 - [ ] 所有值不可变；没有可变状态、没有数组、没有宏
-- [ ] 顶层只能有函数 / 类型 / import / const；`fn main()` 是入口
+- [ ] 顶层只能有函数 / 类型 / import / const；`fn main()` 是入口，
+      由 driver 隐式调用；顶层表达式报 `wrap in fn main()`
 - [ ] 二元运算符两侧留空格；没有 `-x`、`x**y`；一元 `!` 只在表达式起始位置
 - [ ] 整数 48 位，溢出静默回绕；除零/模零杀死当前进程
 - [ ] Int 与 Float 严格同型运算，跨塔走 `int.to_float` / `float.to_int`
