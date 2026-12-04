@@ -75,14 +75,16 @@ fn test_str_to_int() {
   let ok6 = check_ok("str_to_int 1010/2", strconv.str_to_int("1010", 2), 10)
   let ok7 = check_ok("str_to_int 17/8", strconv.str_to_int("17", 8), 15)
   // error side: garbage, lone sign, empty, sign outside base 10, bad base
-  let ok8 = check_err("str_to_int 12a/10", strconv.str_to_int("12a", 10), "invalid int")
-  let ok9 = check_err("str_to_int +/10", strconv.str_to_int("+", 10), "invalid int")
-  let ok10 = check_err("str_to_int empty/10", strconv.str_to_int("", 10), "invalid int")
+  // base 10 errors carry the original string (str.parse_int contract);
+  // base 2/8/16 keep strconv's fixed "invalid int" text.
+  let ok8 = check_err("str_to_int 12a/10", strconv.str_to_int("12a", 10), "12a")
+  let ok9 = check_err("str_to_int +/10", strconv.str_to_int("+", 10), "+")
+  let ok10 = check_err("str_to_int empty/10", strconv.str_to_int("", 10), "")
   let ok11 = check_err("str_to_int -ff/16 no sign", strconv.str_to_int("-ff", 16), "invalid int")
   let ok12 = check_err("str_to_int base 12", strconv.str_to_int("5", 12), "invalid base")
   // base-10 out-of-range guard: str.to_int would wrap into a wrong
   // int48 value, so huge input must be Err, not a silently wrapped int
-      let ok13 = check_err("str_to_int 2^48-1 huge/10", strconv.str_to_int("999999999999999999", 10), "out of range")
+  let ok13 = check_err("str_to_int 2^48-1 huge/10", strconv.str_to_int("999999999999999999", 10), "999999999999999999")
   // boundary: 2^47 - 1 is the largest representable int48, stays Ok
   let ok14 = check_ok("str_to_int 2^47-1 boundary", strconv.str_to_int("140737488355327", 10), 140737488355327)
   ok1 + ok2 + ok3 + ok4 + ok5 + ok6 + ok7 + ok8 + ok9 + ok10 + ok11 + ok12 + ok13 + ok14

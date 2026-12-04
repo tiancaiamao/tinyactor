@@ -16,11 +16,9 @@
 //   - base 10 is signed; base 2/8/16 render/parse the 48-bit
 //     two's-complement pattern UNSIGNED (int_to_str(-1, 16) is
 //     "ffffffffffff"; str_to_int accepts no sign outside base 10).
-//   - str_to_int base 10 rejects out-of-range input with
-//     Err("out of range"): str.to_int itself wraps into int48 with no
-//     error, so the value is checked by round-tripping str.from_int
-//     against the normalized input. Base 2/8/16 keep the inherited
-//     wrap (documented above).
+//   - str_to_int base 10 forwards to str.parse_int, so invalid and
+//     out-of-range input both give Err(the original string). Base 2/8/16
+//     keep the inherited wrap (documented above).
 //   - str_to_float trims surrounding ASCII whitespace and requires the
 //     whole string to be consumed (str.parse_float contract).
 
@@ -50,26 +48,15 @@ pub fn int_to_str(n, base) {
   }
 }
 
-// str_to_int(s, base) -> Result(int): base 10 optional +/- then digits
-// (out of int48 range -> Err("out of range")); base 2/8/16 unsigned
-// digits only. Anything else -> Err("invalid int") / Err("invalid base").
+// str_to_int(s, base) -> Result(int): base 10 optional +/- then digits;
+// base 2/8/16 unsigned digits only. Invalid base -> Err("invalid base"),
+// invalid base-2/8/16 digits -> Err("invalid int"), and any invalid base-10
+// input -> Err(the original string) via str.parse_int.
 pub fn str_to_int(s, base) {
   if base == 10 {
-    // str.to_int has no error channel, so validity is checked here and
-    // the conversion itself still delegates. Wrap silently produces a
-    // wrong value, so the parse result is round-tripped through
-    // str.from_int and compared against the normalized input: a value
-    // that does not re-render as the same number was out of range.
-    if is_dec_int(s, 0) {
-      let v = str.to_int(s)
-      if str.from_int(v) == norm_dec(s) {
-        result.Ok(v)
-      } else {
-        result.Err("out of range")
-      }
-    } else {
-      result.Err("invalid int")
-    }
+    // Decimal validity and the int48 overflow guard have one home:
+    // str.parse_int owns them, this module only forwards.
+    str.parse_int(s)
   } else {
     if base == 2 || base == 8 || base == 16 {
       match str.from_base(s, base) {
@@ -78,55 +65,6 @@ pub fn str_to_int(s, base) {
       }
     } else {
       result.Err("invalid base")
-    }
-  }
-}
-
-// is_dec_int: does s[i..] hold an optional sign (only at position 0)
-// followed by at least one decimal digit and nothing else?
-fn is_dec_int(s, i) {
-  if i == 0 && (str.char_at(s, 0) == 43 || str.char_at(s, 0) == 45) {
-    // 43 '+', 45 '-': a lone sign sees no digits and fails below.
-    is_dec_int(s, 1)
-  } else {
-    is_digits(s, i, false)
-  }
-}
-
-// norm_dec: canonical decimal rendering of an already shape-valid dec
-// int string — leading '+' dropped, leading zeros collapsed ("-007" is
-// "-7", "-0" is "0"). Used only for the out-of-range round-trip check.
-fn norm_dec(s) {
-  let c = str.char_at(s, 0)
-  let neg = c == 45
-  let digits = strip_zeros(if neg || c == 43 { str.substr(s, 1, str.length(s)) } else { s })
-  if neg && digits != "0" {
-    str.concat("-", digits)
-  } else {
-    digits
-  }
-}
-
-// strip_zeros: drop leading zeros, keeping at least one digit.
-fn strip_zeros(s : String) -> String {
-  if str.length(s) > 1 && str.char_at(s, 0) == '0' {
-    strip_zeros(str.substr(s, 1, str.length(s)))
-  } else {
-    s
-  }
-}
-
-// is_digits: decimal digits from i to the end; seen records whether at
-// least one digit was consumed (end-of-string is success only then).
-fn is_digits(s : String, i : Int, seen : Bool) -> Bool {
-  let c = str.char_at(s, i)
-  if c == -1 {
-    seen
-  } else {
-    if c >= '0' && c <= '9' {
-      is_digits(s, i + 1, true)
-    } else {
-      false
     }
   }
 }
