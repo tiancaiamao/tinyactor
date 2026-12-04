@@ -1,0 +1,93 @@
+// test/module/file-reader.ta — fs Reader 句柄：open 持有 fd，多次按字节窗口
+// 读取，close 确定性释放；短读/UTF-8 字节边界/失效句柄 + 一次性 read_range 零回归。
+// expect: PASS
+
+import "tinyactor:lib/file"
+import "tinyactor:lib/fs"
+import "tinyactor:lib/result"
+import "tinyactor:lib/str"
+import "tinyactor:lib/vm"
+
+fn check(label, ok) {
+  if ok {
+    print(str.concat("ok - ", label))
+  } else {
+    print(str.concat("FAIL - ", label))
+  }
+  if ok { 1 } else { 0 }
+}
+
+fn ok_is(r, want) {
+  match r {
+    result.Ok(v) -> v == want
+    result.Err(_) -> false
+  }
+}
+
+fn err_is(r, want) {
+  match r {
+    result.Err(e) -> e == want
+    result.Ok(_) -> false
+  }
+}
+
+fn byte_is(r, want) {
+  match r {
+    result.Ok(v) -> str.length(v) == 1 && str.char_at(v, 0) == want
+    result.Err(_) -> false
+  }
+}
+
+fn main() {
+  let root = str.concat("/tmp/ta_file_reader_", str.from_int(vm.time_us()))
+  let path = str.concat(root, "/window.txt")
+  let utf8_path = str.concat(root, "/utf8.txt")
+  let _ = fs.mkdir_p(root)
+  let _ = file.write(path, "0123456789")
+
+  let opened = fs.reader_open(path)
+  let r = result.unwrap(opened)
+  let head = fs.reader_read_range(r, 0, 3)
+  let tail = fs.reader_read_range(r, 7, 100)
+  let again = fs.reader_read_range(r, 4, 3)
+  let at_eof = fs.reader_read_range(r, 10, 5)
+  let zero = fs.reader_read_range(r, 2, 0)
+  let negative = fs.reader_read_range(r, -1, 3)
+  let closed = fs.reader_close(r)
+  let after_close = fs.reader_read_range(r, 0, 3)
+  let double_close = fs.reader_close(r)
+  let missing = fs.reader_open(str.concat(root, "/nope"))
+
+  let _ = file.write(utf8_path, "a中b")
+  let u = result.unwrap(fs.reader_open(utf8_path))
+  let whole = fs.reader_read_range(u, 0, 5)
+  let split1 = fs.reader_read_range(u, 1, 1)
+  let split2 = fs.reader_read_range(u, 2, 2)
+  let _ = fs.reader_close(u)
+
+  // 一次性 API 必须零回归：它仍按 path 参数工作，与句柄互不影响。
+  let once = fs.read_range(path, 4, 5)
+  let once_tail = fs.read_range(path, 7, 100)
+  let once_err = fs.read_range(str.concat(root, "/nope"), 0, 3)
+
+  let total = check("open ok", result.is_ok(opened)) +
+    check("head window", ok_is(head, "012")) +
+    check("tail window clamps at EOF", ok_is(tail, "789")) +
+    check("handle reusable after a window", ok_is(again, "456")) +
+    check("offset at EOF is empty", ok_is(at_eof, "")) +
+    check("zero length is empty", ok_is(zero, "")) +
+    check("negative offset is range error", err_is(negative, "range")) +
+    check("close ok", ok_is(closed, 1)) +
+    check("read after close is closed", err_is(after_close, "closed")) +
+    check("double close is closed", err_is(double_close, "closed")) +
+    check("missing path is io error", err_is(missing, "io")) +
+    check("utf8 whole file byte-exact", ok_is(whole, "a中b")) +
+    check("utf8 window cuts first byte of 中", byte_is(split1, 228)) +
+    check("utf8 window cuts remaining bytes", ok_is(split2, str.substr("中", 1, 2))) +
+    check("one-shot read_range intact", ok_is(once, "45678")) +
+    check("one-shot read_range clamps", ok_is(once_tail, "789")) +
+    check("one-shot read_range Err intact", err_is(once_err, "io"))
+  if total == 17 { print("PASS") } else {
+    print(str.concat("FAIL - ", str.concat(str.from_int(17 - total), " of 17 checks failed")))
+  }
+}

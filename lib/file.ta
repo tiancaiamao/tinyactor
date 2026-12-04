@@ -44,5 +44,13 @@ external fn file.rename(String, String) -> Int
 external fn file.cwd() -> String
 external fn file.stat(String) -> List(Int)
 
+// Reader 句柄（opaque Resource）：一次 open 持有 fd，多次按字节窗口
+// 读取，close 确定性释放。C 侧信号：Resource | -1（open 失败）；窗口
+// String | -1（已释放/坏参数）| -2（非属主）；close 1 | -1 | -2。
+// fs.ta 用 int?/string? 分派抬起为 Result，ADT 构造器即能力证明。
+external fn file.raw_reader_open(path : String) -> a
+external fn file.raw_reader_read_range(h : Resource, offset : Int, length : Int) -> a
+external fn file.raw_reader_close(h) -> Int
+
 // read_range: 字节窗口 [offset, offset+length)；缺文件/负参数返回 nil，
 // 越过 EOF 时截断为空串。
