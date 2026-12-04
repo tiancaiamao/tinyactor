@@ -1,0 +1,15 @@
+// Test: Int literal arms alone cannot exhaust Int — the value space is not
+// enumerable, so a match on an Int with only literal arms must add a `_`
+// arm (issue #544: the literal arms used to be treated as binders, so the
+// match was silently accepted and other values fell through to nil).
+// expect: non-exhaustive match: literal arms cannot exhaust Int
+fn f(x : Int) -> Int {
+  match x {
+    1 -> 10
+    2 -> 20
+  }
+}
+
+fn main() {
+  print(str.from_int(f(1)))
+}

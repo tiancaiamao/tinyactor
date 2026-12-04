@@ -2087,6 +2087,16 @@ notes : List(UndNote)) {
   }
 }
 
+// uncovered_lits_note(lits, disp) — the " (no arm matches false)" tail for
+// TcNonExhPartial; empty when the missing Bool values are not computable (#544).
+fn uncovered_lits_note(lits : List(Symbol), disp : List(typecheck.Disp)) -> String {
+  if null?(lits) {
+    ""
+  } else {
+    str.concat(" (no arm matches ", str.concat(join_members(lits, ", ", disp), ")"))
+  }
+}
+
 // tc_error_line(err, loc, detail, disp) — 一条诊断的正文行：E 码 + 位置 + 文案。
 // detail 是调用点的说明（"arg 2 of cons"），有就拼在文案前面。
 fn tc_error_line(err : typecheck.TcError, loc, detail, disp : List(typecheck.Disp)) -> String {
@@ -2124,11 +2134,17 @@ fn tc_error_line(err : typecheck.TcError, loc, detail, disp : List(typecheck.Dis
       // an ADT match whose arms do not cover the listed variants (#118).
       str.concat("  [E0005] ", str.concat(loc, str.concat("non-exhaustive match: missing ", join_members(missing, ", ", disp))))
     }
-    typecheck.TcNonExhPartial(_, _, partial) -> {
+    typecheck.TcNonExhPartial(_, _, partial, lits) -> {
       // every variant has an arm, but the listed ones are only reached by
       // nested patterns (Some(Some(y)) leaves Some(None) open) — say "cannot
       // prove" instead of "missing", which would read as nonsense (#396).
-      str.concat("  [E0005] ", str.concat(loc, str.concat("cannot prove exhaustive match: nested patterns cover only part of ", str.concat(join_members(partial, ", ", disp), " — add an explicit `_ ->` arm"))))
+      // lits names the Bool values no arm matches, when computable (#544).
+      str.concat("  [E0005] ", str.concat(loc, str.concat("cannot prove exhaustive match: nested patterns cover only part of ", str.concat(join_members(partial, ", ", disp), str.concat(uncovered_lits_note(lits, disp), " — add an explicit `_ ->` arm")))))
+    }
+    typecheck.TcNonExhLit(_, tname) -> {
+      // literal-only arms on a known Int/String scrutinee (#544): the value
+      // space cannot be enumerated, so the whole type stays uncovered.
+      str.concat("  [E0005] ", str.concat(loc, str.concat("non-exhaustive match: literal arms cannot exhaust ", str.concat(str.sym_to_str(tname), " — add an explicit `_ ->` arm"))))
     }
     typecheck.TcUnknownCtor(_, tname, cname) -> {
       // 模式里出现一个既不是 tname 的变体、也不是内建类型名、也没有任何构造

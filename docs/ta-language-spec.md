@@ -398,6 +398,11 @@ match scrutinee {
   把里层绑成变量逐层 match 是可静态验证的写法
 - **未知构造子**是编译错误，不是静默死臂：
   `[E0005] unknown constructor 'Grn' in match on Color`
+- **字面量臂是值测试，不是绑定**（issue #544）：Bool 按 `true`/`false` 两个
+  变体检查（漏一边报 `missing false`）；Int/String 值空间不可枚举，
+  scrutinee 已知类型且全是字面量臂时报
+  `literal arms cannot exhaust Int — add an explicit _ -> arm`。
+  字面量 scrutinee（`match 1 { 1 -> … }`）值静态已知，不做此检查
 - **穷尽性检查只在 scrutinee 类型可推断为具体 ADT/列表时触发**。
   `recv()` 返回 `'a`：match 臂的构造子会把 `'a` unify 成那个 ADT，
   **此时照常检查**（`match recv() { Add(1) -> … }` 漏 `Sub` 照样 E0005）；

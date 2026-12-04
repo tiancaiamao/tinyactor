@@ -38,6 +38,15 @@ fn str_pick(x : String) -> String {
   }
 }
 
+// 补集字面量臂：St(true,_)+St(false,_) 两个臂合起来穷尽 St —— typecheck 的
+// 判定要能看到兄弟臂的互补字面量（issue #544）
+fn both_pick(s : St) -> Int {
+  match s {
+    St(true, _, _) -> 1
+    St(false, _, _) -> 2
+  }
+}
+
 // 重复字面量分支不静默错配：同值取第一条，其它值落到通配臂
 fn duplicate(b : Bool) -> String {
   match b {
@@ -60,5 +69,7 @@ fn main() {
   let bad8 = bad7 + check(str.eq(str_pick("other"), "miss"))
   let bad9 = bad8 + check(str.eq(duplicate(true), "first"))
   let bad = bad9 + check(str.eq(duplicate(false), "other"))
-  if bad == 0 { print("PASS") } else { print(str.concat("FAIL ", str.from_int(bad))) }
+  let bad10 = bad + check(both_pick(St(true, 1, "a")) == 1)
+  let bad11 = bad10 + check(both_pick(St(false, 1, "a")) == 2)
+  if bad11 == 0 { print("PASS") } else { print(str.concat("FAIL ", str.from_int(bad11))) }
 }
