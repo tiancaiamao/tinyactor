@@ -1,0 +1,4 @@
+// helpers/adt-reexport-a.ta — 定义模块：Data 的值带这个模块的 tag。
+pub type Data(a) {
+  Data(a)
+}

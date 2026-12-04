@@ -1,0 +1,19 @@
+// adt-reexport.ta — 各模块用自己的构造子匹配自己的值：同名 Data 是两种
+// 不同身份，限定写法各自命中（issue #523 的正向边界）。
+// expect: PASS-A1/PASS-B2
+import "tinyactor:test/module/helpers/adt-reexport-a"
+import "tinyactor:test/module/helpers/adt-reexport-b"
+
+fn main() {
+  let a = adt-reexport-a.Data(1)
+  let hit_a = match a {
+    adt-reexport-a.Data(v) -> str.concat("PASS-A", str.from_int(v))
+    _ -> "FAIL-A"
+  }
+  let b = adt-reexport-b.Data(2)
+  let hit_b = match b {
+    adt-reexport-b.Data(v) -> str.concat("PASS-B", str.from_int(v))
+    _ -> "FAIL-B"
+  }
+  print(str.concat(hit_a, str.concat("/", hit_b)))
+}
