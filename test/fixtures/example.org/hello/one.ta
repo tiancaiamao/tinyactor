@@ -1,0 +1,12 @@
+// test/fixtures/example.org/hello/one.ta — 单段路径 fixture（issue #540）：
+// import "example.org/hello:one" 直接解析到这棵树根下的 one.ta。
+
+pub type Box {
+  Box(v : Int)
+}
+
+pub fn get(b : Box) -> Int {
+  match b {
+    Box(v) -> v
+  }
+}
