@@ -89,7 +89,7 @@ fn render_string(s) {
 }
 
 // Escape control characters so the rendered form round-trips through the
-// tokenizer's string escapes: \n \r \t \\ \"
+// tokenizer's string escapes: \0 \n \r \t \\ \"
 fn escape_str(s) {
   escape_range(s, 0, str.length(s), "")
 }
@@ -100,6 +100,7 @@ fn escape_range(s, i, n, acc) {
   } else {
         let c = str.char_at(s, i)
     let next = match c {
+      '\0' -> "\\0"
       '\n' -> "\\n"
       '\r' -> "\\r"
       '\t' -> "\\t"
@@ -166,6 +167,7 @@ fn cases() {
     ["float in comparison",        "2.5 < 3",               "((< (float \"2.5\") 3))"],
             ["char literal is an int",     "'A'",                   "(65)"],
     ["char escape newline",        "'\\n'",                 "(10)"],
+    ["char escape NUL",             "'\\0'",                 "(0)"],
     ["char escape tab",            "'\\t'",                 "(9)"],
     ["char escape backslash",      "'\\\\'",                "(92)"],
     ["char escape quote",          "'\\''",                 "(39)"],
@@ -173,6 +175,7 @@ fn cases() {
     ["char literal double-quote",  "'\"'",                  "(34)"],
     ["string literal",             "\"hi\"",                "(\"hi\")"],
     ["string escapes decoded",     "\"a\\nb\"",             "(\"a\\nb\")"],
+    ["string escape NUL",          "\"\\0\"",                "(\"\\0\")"],
     ["nil literal",                "nil",                   "(nil)"],
     ["true literal",               "true",                  "(true)"],
     ["false literal",              "false",                 "(false)"],

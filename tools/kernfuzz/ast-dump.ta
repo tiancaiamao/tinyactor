@@ -88,6 +88,7 @@ fn escape_range(s, i, n, acc) {
   } else {
     let c = str.char_at(s, i)
     let next = match c {
+      '\0' -> "\\0"
       '\n' -> "\\n"
       '\r' -> "\\r"
       '\t' -> "\\t"

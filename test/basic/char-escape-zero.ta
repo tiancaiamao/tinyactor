@@ -1,0 +1,28 @@
+// test/basic/char-escape-zero.ta — issue #525: '\0' is the NUL byte (0),
+// sharing the string escape table ("\0" has byte 0 at index 0). The other
+// escapes stay unchanged; each check prints FAIL when it regresses.
+// expect: PASS
+// expect-not: FAIL
+
+import "tinyactor:lib/str"
+
+fn check(label, got, want) {
+  if got == want {
+    print(str.concat("ok - ", label))
+  } else {
+    print(str.concat("FAIL - ", label))
+  }
+}
+
+fn main() {
+  check("char NUL", '\0', 0)
+  check("string NUL", str.char_at("\0", 0), '\0')
+  check("string newline", str.char_at("\n", 0), '\n')
+  check("char newline", '\n', 10)
+  check("char carriage return", '\r', 13)
+  check("char tab", '\t', 9)
+  check("char backslash", '\\', 92)
+  check("char quote", '\'', 39)
+  check("char hex", '\x41', 65)
+  print("PASS")
+}
