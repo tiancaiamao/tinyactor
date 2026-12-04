@@ -178,11 +178,13 @@ fn sig_name(f : form.Form) -> Symbol {
 // such as `x = 1` or `1 2 3` — parses fine but is silently dropped by the
 // typechecker, producing an empty no-op program with exit code 0.
 // Returns nil if OK, or an error message string.
+// Error text states the约定 (issue #535): statements live inside
+// `fn main()`, which the driver calls implicitly.
 fn check_toplevel_forms(forms : List(form.Form)) {
   match forms {
     nil -> nil
     cons(f, rest) -> match f {
-      form.FAtom(_) -> "parse error: unexpected top-level expression"
+      form.FAtom(_) -> "parse error: top-level expressions not allowed; wrap in fn main()"
       form.FList(items) -> {
         let head = form.nth(items, 0)
         if form.is_sym(head, 'define) {
@@ -214,7 +216,7 @@ fn check_toplevel_forms(forms : List(form.Form)) {
                       // const NAME = expr (compile-time constant)
                       check_toplevel_forms(rest)
                     } else {
-                      "parse error: unexpected top-level expression"
+                      "parse error: top-level expressions not allowed; wrap in fn main()"
                     }
                   }
                 }

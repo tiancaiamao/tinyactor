@@ -1,1 +1,6 @@
-let
+// toplevel-expr-parse-errors.ta — 顶层只允许声明（issue #535）。裸原子
+//（字面量 / 符号）与非声明开头的 FList 两种形态都要被拒，且诊断指明出路：
+// 语句写进 `fn main()`（driver 隐式调用），不是笼统的 "unexpected"。
+42
+print("hi")
+// expect: parse error: top-level expressions not allowed; wrap in fn main()
