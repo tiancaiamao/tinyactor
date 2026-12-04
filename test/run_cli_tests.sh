@@ -52,6 +52,8 @@ NOVENDOR="$(mktemp -d "$NOVENDOR_BASE/tinyactor-novendor.XXXXXX")"
 # 报错信息里的路径是编译器 realpath 之后的形态，比对前先归一（/tmp 在 macOS
 # 上是 /private/tmp 的符号链接，不归一就永远比不中）。
 NOVENDOR="$(cd "$NOVENDOR" && pwd -P)"
+# 真正全程 vendor-free 的目录：$NOVENDOR 会在下面的 init 用例里装上树。
+NOTREE="$(mktemp -d "$NOVENDOR_BASE/tinyactor-notree.XXXXXX")"
 
 trap 'rm -rf "$WORK" "$NOVENDOR"' EXIT
 
@@ -1351,7 +1353,7 @@ NODEPS_BASE="$(deps_free_tmp)" || {
   exit 1
 }
 NODEPS="$(mktemp -d "$NODEPS_BASE/tinyactor-nodeps.XXXXXX")"
-trap 'rm -rf "$WORK" "$NOVENDOR" "$NODEPS"' EXIT
+trap 'rm -rf "$WORK" "$NOVENDOR" "$NODEPS" "$NOTREE"' EXIT
 if (cd "$NODEPS" && "$TINYACTOR" vendor) >"$VDEPS/nodeps.out" 2>&1; then
   echo "CLI TEST FAIL: tinyactor vendor without a deps file unexpectedly succeeded" >&2
   exit 1
@@ -1511,5 +1513,144 @@ grep -q '^line ' "$WORK/misses.txt" || {
   exit 1
 }
 echo "ok coverage html"
+
+# ---------- undefined-name import hint (issue #536) ----------
+# undefined function / module has no export 报错后，driver 扫安装树导出表，
+# 追加一行 note 指出该符号由哪个模块导出。只加诊断：错误本体、退出码、
+# 无关报错的输出都必须原样。
+cat > "$WORK/hint.ta" <<'EOF'
+fn main() {
+  print(reverse(cons(1, nil)))
+}
+EOF
+hint_rc=0
+(cd "$WORK" && "$TINYACTOR" run hint.ta) >"$WORK/hint.out" 2>&1 || hint_rc=$?
+[ "$hint_rc" -eq 1 ] || { echo "CLI TEST FAIL: hint negative rc=$hint_rc (want 1)" >&2; cat "$WORK/hint.out" >&2; exit 1; }
+grep -Fq "[E0002] in function 'main' (line 1): undefined function 'reverse'" "$WORK/hint.out" || {
+  echo "CLI TEST FAIL: hint lost the original error line" >&2; cat "$WORK/hint.out" >&2; exit 1
+}
+grep -Fqx "note: 'reverse' is exported by tinyactor:lib/list — add: import \"tinyactor:lib/list\"" "$WORK/hint.out" || {
+  echo "CLI TEST FAIL: hint note missing/wrong" >&2; cat "$WORK/hint.out" >&2; exit 1
+}
+echo "ok undefined fn gets an import hint"
+
+# note 指出的模块真的可 import：import 只暴露限定名（modules.md §5，默认别名
+# = 名字末段），按 note 找到模块后写限定调用即可编译运行。
+cat > "$WORK/hint-fixed.ta" <<'EOF'
+import "tinyactor:lib/list" as list
+fn main() {
+  print(list.reverse(cons(1, nil)))
+}
+EOF
+(cd "$WORK" && "$TINYACTOR" run hint-fixed.ta) | grep -qx '(1)' || {
+  echo "CLI TEST FAIL: hinted module did not make the program run" >&2; exit 1
+}
+echo "ok hinted module imports and the qualified call runs"
+
+# 同名导出分布在多棵树：note 逐一列出所有导出者，顺序稳定（树名排序）。
+mkdir -p "$WORK/vendor/treeA" "$WORK/vendor/treeB"
+cat > "$WORK/vendor/treeA/util.ta" <<'EOF'
+pub fn dup(x) { cons(x, x) }
+EOF
+cat > "$WORK/vendor/treeB/helper.ta" <<'EOF'
+pub fn dup(x) { x }
+EOF
+cat > "$WORK/hint2.ta" <<'EOF'
+fn main() {
+  print(dup(7))
+}
+EOF
+if (cd "$WORK" && "$TINYACTOR" run hint2.ta) >"$WORK/hint2.out" 2>&1; then
+  echo "CLI TEST FAIL: multi-tree hint negative unexpectedly succeeded" >&2
+  exit 1
+fi
+grep '^note:' "$WORK/hint2.out" > "$WORK/hint2.notes" || {
+  echo "CLI TEST FAIL: multi-tree negative produced no notes" >&2; cat "$WORK/hint2.out" >&2; exit 1
+}
+[ "$(wc -l < "$WORK/hint2.notes")" -eq 2 ] || {
+  echo "CLI TEST FAIL: multi-tree negative expected 2 notes" >&2; cat "$WORK/hint2.notes" >&2; exit 1
+}
+grep -Fqx "note: 'dup' is exported by treeA:util — add: import \"treeA:util\"" "$WORK/hint2.notes" || {
+  echo "CLI TEST FAIL: treeA note missing" >&2; cat "$WORK/hint2.notes" >&2; exit 1
+}
+grep -Fqx "note: 'dup' is exported by treeB:helper — add: import \"treeB:helper\"" "$WORK/hint2.notes" || {
+  echo "CLI TEST FAIL: treeB note missing" >&2; cat "$WORK/hint2.notes" >&2; exit 1
+}
+head -n 1 "$WORK/hint2.notes" | grep -Fq "treeA:util" || {
+  echo "CLI TEST FAIL: notes not in stable (tree-name) order" >&2; cat "$WORK/hint2.notes" >&2; exit 1
+}
+echo "ok multi-tree exports all listed in stable order"
+
+# 没有 vendor/ 的项目：只有原报错，不出现 note（也不崩）。$NOVENDOR 在上面
+# 的 init 用例里已经装好树，不能再当 vendor-free fixture，用 $NOTREE。
+cat > "$NOTREE/hint3.ta" <<'EOF'
+fn main() {
+  print(reverse(cons(1, nil)))
+}
+EOF
+if (cd "$NOTREE" && "$TINYACTOR" run hint3.ta) >"$WORK/hint3.out" 2>&1; then
+  echo "CLI TEST FAIL: no-vendor negative unexpectedly succeeded" >&2; exit 1
+fi
+grep -Fq "undefined function 'reverse'" "$WORK/hint3.out" || {
+  echo "CLI TEST FAIL: no-vendor negative lost the original error" >&2; cat "$WORK/hint3.out" >&2; exit 1
+}
+if grep -q '^note:' "$WORK/hint3.out"; then
+  echo "CLI TEST FAIL: no-vendor negative produced notes" >&2; cat "$WORK/hint3.out" >&2; exit 1
+fi
+echo "ok no vendor tree: original error only"
+
+# 与 undefined 无关的报错（纯类型错）不触发导出表扫描：无 note。
+cat > "$WORK/hint4.ta" <<'EOF'
+fn main() {
+  print(1 + "x")
+}
+EOF
+if (cd "$WORK" && "$TINYACTOR" run hint4.ta) >"$WORK/hint4.out" 2>&1; then
+  echo "CLI TEST FAIL: type-error negative unexpectedly succeeded" >&2; exit 1
+fi
+grep -q 'type error' "$WORK/hint4.out" || {
+  echo "CLI TEST FAIL: type-error negative lost its diagnostic" >&2; cat "$WORK/hint4.out" >&2; exit 1
+}
+if grep -q '^note:' "$WORK/hint4.out"; then
+  echo "CLI TEST FAIL: type-error negative produced notes" >&2; cat "$WORK/hint4.out" >&2; exit 1
+fi
+echo "ok non-undefined errors get no hint"
+
+# 只由 external fn 声明导出的 C-backed 标准库符号（lib/str.ta 的 str.trim，
+# 无 TA wrapper）同样给出精确 note；note 指出的模块 import 后即可运行。
+cat > "$WORK/hint5.ta" <<'EOF'
+fn main() {
+  print(trim(" x "))
+}
+EOF
+hint5_rc=0
+(cd "$WORK" && "$TINYACTOR" run hint5.ta) >"$WORK/hint5.out" 2>&1 || hint5_rc=$?
+[ "$hint5_rc" -eq 1 ] || { echo "CLI TEST FAIL: external hint negative rc=$hint5_rc (want 1)" >&2; cat "$WORK/hint5.out" >&2; exit 1; }
+grep -Fqx "note: 'trim' is exported by tinyactor:lib/str — add: import \"tinyactor:lib/str\"" "$WORK/hint5.out" || {
+  echo "CLI TEST FAIL: external-fn hint note missing/wrong" >&2; cat "$WORK/hint5.out" >&2; exit 1
+}
+cat > "$WORK/hint5-fixed.ta" <<'EOF'
+import "tinyactor:lib/str" as str
+fn main() {
+  print(str.trim(" x "))
+}
+EOF
+(cd "$WORK" && "$TINYACTOR" run hint5-fixed.ta) | grep -qx 'x' || {
+  echo "CLI TEST FAIL: external-fn hinted module did not make the program run" >&2; exit 1
+}
+# 同一模块里 pub fn 与 external fn 声明同名成员（lib/fs.ta 的 remove）只出
+# 一条 note，不因索引并入 external 而重复。
+cat > "$WORK/hint6.ta" <<'EOF'
+fn main() {
+  print(remove("x"))
+}
+EOF
+if (cd "$WORK" && "$TINYACTOR" run hint6.ta) >"$WORK/hint6.out" 2>&1; then
+  echo "CLI TEST FAIL: external dedup negative unexpectedly succeeded" >&2; exit 1
+fi
+[ "$(grep -c 'exported by tinyactor:lib/fs' "$WORK/hint6.out")" -eq 1 ] || {
+  echo "CLI TEST FAIL: duplicate note for pub+external member in one module" >&2; cat "$WORK/hint6.out" >&2; exit 1
+}
+echo "ok external fn exports get hints (no duplicates)"
 
 echo "CLI TEST PASS"

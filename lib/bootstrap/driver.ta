@@ -8,6 +8,11 @@
 import "tinyactor:lib/bootstrap/tokenizer" as tokenizer
 import "tinyactor:lib/bootstrap/parser" as parser
 import "tinyactor:lib/bootstrap/typecheck" as typecheck
+
+// file.list_dir（经下方已有的 `import "tinyactor:lib/file"` 解析）：漏
+// import 提示（issue #536）用它枚举 <root>/vendor/ 下的已安装树。C 侧失败
+// 信号 -1（Int，尽管签名写 List(String)）在调用点用 int? 收敛为「放弃提
+// 示」，绝不让诊断查询本身变成新报错。
 import "tinyactor:lib/bootstrap/modsig" as modsig
 import "tinyactor:lib/bootstrap/compile" as compile
 import "tinyactor:lib/bootstrap/ast" as ast
@@ -1959,12 +1964,13 @@ fn sym_in(x, lst) {
 // 名合成**一条**消息一次写出——file.write 是 truncate-on-open，一条失败
 // 拆成多次写 /dev/stderr（或写进与 stdout 合并的捕获文件）会互相清空
 // （issue #275「报告静默」的根因，见 die_msg）。
-pub fn typecheck_report(tc, src, disp) {
+pub fn typecheck_report(tc, src, disp, root) {
   let errors = typecheck.get_errors(tc)
   if null?(errors) {
     ""
   } else {
-    str.concat(str.concat("typecheck: ", str.concat(str.from_int(typecheck.count_errors(tc)), " type error(s) found\n")), tc_errors_text(errors, src, nil, disp))
+    let notes = undef_notes(root, errors)
+    str.concat(str.concat("typecheck: ", str.concat(str.from_int(typecheck.count_errors(tc)), " type error(s) found\n")), tc_errors_text(errors, src, nil, disp, notes))
   }
 }
 
@@ -2027,7 +2033,8 @@ fn join_members(syms, sep, tbl : List(typecheck.Disp)) {
 
 // disp = (Disp 内部前缀 import写出名) 表（见 typecheck_report）：说明「哪个
 // 模块」用全名，fix-it 建议和类型显示用短名（typecheck 从同一张表派生）。
-fn tc_errors_text(errors : List(typecheck.TcError), src, used, disp : List(typecheck.Disp)) {
+fn tc_errors_text(errors : List(typecheck.TcError), src, used, disp : List(typecheck.Disp),
+notes : List(UndNote)) {
   match errors {
     nil -> ""
     cons(err, rest) -> {
@@ -2072,7 +2079,10 @@ fn tc_errors_text(errors : List(typecheck.TcError), src, used, disp : List(typec
       let used2 = match su { SiteUsed(_, u) -> u }
       let head_line = str.concat(ehead, "\n")
       let out = if site_text == "" { head_line } else { str.concat(head_line, str.concat(site_text, "\n")) }
-      str.concat(out, tc_errors_text(rest, src, used2, disp))
+      // undefined 类诊断在原文之后追加可 import 提示（issue #536）；查不到
+      // 就是空串，行为与从前逐字节一致。
+      let with_note = str.concat(out, undef_note(err, notes))
+      str.concat(with_note, tc_errors_text(rest, src, used2, disp, notes))
     }
   }
 }
@@ -2191,6 +2201,250 @@ fn tc_error_line(err : typecheck.TcError, loc, detail, disp : List(typecheck.Dis
 // with_detail(detail, msg) — 有调用点说明就把文案接在它后面。
 fn with_detail(detail, msg) {
   if null?(detail) { msg } else { str.concat(detail, str.concat(": ", msg)) }
+}
+
+// ============================================================
+// 漏 import 提示（issue #536）——driver 层的报错体验，不是语言特性
+// ============================================================
+//
+// 编译报 undefined function / undefined variable / module has no export 后，
+// 按符号名查 <root>/vendor/ 下已安装树的模块导出表（parse_module_content +
+// scan_unit_defs + unit_type_members + unit_ext_members，与 import 装载同一
+// 条解析路径：external fn 声明同样是可 import 的成员，C-backed 标准库正是
+// 这样导出的）；命中
+// 则在该条错误**之后**追加一条 note：
+//   note: 'reverse' is exported by tinyactor:lib/list — add: import "tinyactor:lib/list"
+// 多个模块导出同名符号就每行一条，目录条目按字典序走，顺序稳定。查不到、
+// 没有 vendor/、任何一步失败：安静放弃，只报原始错误，行为与从前一致。
+// 只在真的出现 undefined 诊断时才扫描，且先过一道「源文本提到该符号」的
+// 廉价预筛，避免一次失败编译把整棵 vendor 树全量 parse。
+
+// UndNote — 导出索引的一条：导出成员裸名 + 该模块可 import 的全名。
+type UndNote {
+  UndNote(member : String, modname : String)
+}
+
+// undef_notes(root, errors) — 本趟诊断用的导出索引。root 是 compile_ta 里
+// need_root 的结果（纯计算程序为 ""）：没有 undefined 诊断或没有根时给
+// nil，渲染侧空表 = 无 note，与从前逐字节一致。
+fn undef_notes(root, errors : List(typecheck.TcError)) -> List(UndNote) {
+  let needed = undef_names(errors, nil)
+  if null?(needed) {
+    nil
+  } else {
+    if str.length(root) == 0 {
+      nil
+    } else {
+      tree_notes(str.concat(root, "/vendor"), "", needed, nil)
+    }
+  }
+}
+
+// undef_names(errors, acc) — 触发提示的三类诊断里的符号名（点分名取末段，
+// `list.reverse` 与裸 `reverse` 查同一张导出表），去重。TcNotExported 不在
+// 其中：成员存在只是非 pub，提示「可 import」会是错的。
+fn undef_names(errors : List(typecheck.TcError), acc : List(String)) -> List(String) {
+  if null?(errors) {
+    acc
+  } else {
+    let name = match car(errors) {
+      typecheck.TcUndefinedFn(n, _) -> option.Some(last_seg(str.sym_to_str(n)))
+      typecheck.TcUndefinedVar(n, _) -> option.Some(last_seg(str.sym_to_str(n)))
+      typecheck.TcNoExport(_, n, _) -> option.Some(last_seg(str.sym_to_str(n)))
+      _ -> option.None
+    }
+    let acc2 = match name {
+      option.None -> acc
+      option.Some(nm) -> if str_in_strs(nm, acc) { acc } else { cons(nm, acc) }
+    }
+    undef_names(cdr(errors), acc2)
+  }
+}
+
+// tree_notes(dir, prefix, needed, acc) — vendor/（prefix=""）或树内子目录：
+// list_dir 枚举条目排序后逐个走；目录递归、.ta 文件按 <prefix>/<名> 拼出
+// 可 import 的全名查导出。list_dir 失败（-1）= 不是目录 / 读不到：安静放弃。
+fn tree_notes(dir, prefix, needed, acc) -> List(UndNote) {
+  let es = file.list_dir(dir)
+  if int?(es) {
+    acc
+  } else {
+    tree_notes_entries(list.sort(fn(a, b) { str.cmp(a, b) }, es), dir, prefix, needed, acc)
+  }
+}
+
+fn tree_notes_entries(es, dir, prefix, needed, acc) -> List(UndNote) {
+  if null?(es) {
+    acc
+  } else {
+    let e = car(es)
+    // 点条目跳过；树内名为 vendor/ 的子目录跳过——vendor/<树名> 常是
+    // 指回安装根（甚至仓库根）的自指链接，不剪就无限递归。
+    let acc2 = if str.char_at(e, 0) == 46 || e == "vendor" {
+      acc
+    } else {
+      let path = str.concat(dir, str.concat("/", e))
+      let rel = if str.length(prefix) == 0 { e } else { str.concat(prefix, str.concat("/", e)) }
+      let sub = file.list_dir(path)
+      if int?(sub) {
+        // 是文件：模块候选只认 .ta；全名 = <树名>:<树内路径>（省略 .ta），
+        // 拼不出树名（vendor/ 顶层散落的 .ta）就不是可 import 的候选。
+        let n = str.length(e)
+        let tree = prefix_tree(prefix)
+        if n > 3 && str.substr(e, n - 3, 3) == ".ta" && str.length(tree) > 0 {
+          let pl = str.length(tree)
+          let modname = str.concat(tree, str.concat(":", str.substr(rel, pl + 1, str.length(rel) - pl - 4)))
+          file_notes(path, modname, needed, acc)
+        } else {
+          acc
+        }
+      } else {
+        tree_notes(path, rel, needed, acc)
+      }
+    }
+    tree_notes_entries(cdr(es), dir, prefix, needed, acc2)
+  }
+}
+
+// prefix_tree(prefix) — 树名 = 树内路径的第一段；prefix 为空还没进任何树，
+// 顶层 vendor/ 直接放 .ta 文件不是模块（树名都没有），渲染不出全名就放弃。
+fn prefix_tree(prefix) {
+  let i = str.index_of(prefix, "/")
+  if str.length(prefix) == 0 {
+    ""
+  } else {
+    if i < 0 { prefix } else { str.substr(prefix, 0, i) }
+  }
+}
+
+// file_notes(path, modname, needed, acc) — 一个候选模块：先廉价预筛（源文本
+// 提到某个待查符号、且形似定义处），命中才 parse 并取真实导出表。预筛只省
+// parse，导出判定与 import 装载同源：scan_unit_defs + unit_type_members +
+// unit_ext_members（external fn 声明，C-backed 标准库的导出形态）。
+fn file_notes(path, modname, needed, acc) -> List(UndNote) {
+  let content = file.read(path)
+  if null?(content) {
+    acc
+  } else {
+    if mentioned(content, needed) == 0 {
+      acc
+    } else {
+      match parse_module_content(content, path, 0) {
+        ParseBad(_) -> acc
+        ParseOk(forms) -> {
+          let defs = scan_unit_defs(forms, nil, nil, nil)
+          member_notes(list.append(defs_pubs(defs),
+          list.append(defs_consts(defs),
+          list.append(unit_type_members(forms, nil),
+          ext_member_syms(unit_ext_members(forms, nil))))),
+          modname, needed, acc)
+        }
+      }
+    }
+  }
+}
+
+// ext_member_syms(ms) — external fn 声明表的成员符号（去 verbatim，提示
+// 只关心引用侧拼写的末段）。
+fn ext_member_syms(ms : List(ExtMember)) -> List(Symbol) {
+  if null?(ms) {
+    nil
+  } else {
+    cons(ext_member_name(car(ms)), ext_member_syms(cdr(ms)))
+  }
+}
+
+// member_notes(members, modname, needed, acc) — 导出成员里被待查符号命中的，
+// 追加成索引条目（append 保序：成员按模块内定义序，目录按字典序）。同一
+// 成员可能既来自 pub fn 又来自 external fn 声明（如 lib/fs.ta 的 remove），
+// (member, modname) 重复就只留一条。
+fn member_notes(members, modname, needed, acc) -> List(UndNote) {
+  if null?(members) {
+    acc
+  } else {
+    let m = str.sym_to_str(car(members))
+    let acc2 = if str_in_strs(m, needed) && notes_has(acc, m, modname) == 0 {
+      list.append(acc, cons(UndNote(m, modname), nil))
+    } else {
+      acc
+    }
+    member_notes(cdr(members), modname, needed, acc2)
+  }
+}
+
+// notes_has(acc, m, modname) — 索引里是否已有该 (member, modname) 条目。
+fn notes_has(acc : List(UndNote), m, modname) -> Int {
+  if null?(acc) {
+    0
+  } else {
+    match car(acc) {
+      UndNote(nm, md) -> if nm == m && md == modname { 1 } else { notes_has(cdr(acc), m, modname) }
+    }
+  }
+}
+
+// mentioned(content, needed) — 任一待查符号在源文本里形似出现：先整名
+// index_of 快筛掉绝大多数无关文件，再认四种定义处形状（pub fn / 调用或
+// 构造 / const / pub type 块）。宽了没关系——parse 后仍有真实导出表把关。
+fn mentioned(content, needed) {
+  if null?(needed) {
+    0
+  } else {
+    let n = car(needed)
+    let hit = if str.index_of(content, n) < 0 {
+      0
+    } else {
+      if str.index_of(content, str.concat("pub fn ", n)) >= 0
+      || str.index_of(content, str.concat(n, "(")) >= 0
+      || str.index_of(content, str.concat("const ", n)) >= 0
+      || str.index_of(content, "pub type") >= 0 {
+        1
+      } else {
+        0
+      }
+    }
+    if hit == 1 { 1 } else { mentioned(content, cdr(needed)) }
+  }
+}
+
+// undef_note(err, notes) — 一条诊断的 note 文本（含结尾换行）；不是 undefined
+// 类诊断、或索引里没有命中，都是空串。
+fn undef_note(err : typecheck.TcError, notes : List(UndNote)) -> String {
+  match err {
+    typecheck.TcUndefinedFn(n, _) -> notes_text(str.sym_to_str(n), notes)
+    typecheck.TcUndefinedVar(n, _) -> notes_text(str.sym_to_str(n), notes)
+    typecheck.TcNoExport(_, n, _) -> notes_text(str.sym_to_str(n), notes)
+    _ -> ""
+  }
+}
+
+// notes_text(name, notes) — 全部导出该符号的模块，每行一条 note。
+fn notes_text(name, notes : List(UndNote)) -> String {
+  if null?(notes) {
+    ""
+  } else {
+    match car(notes) {
+      UndNote(member, modname) -> {
+        let line = if member == last_seg(name) {
+          str.concat("note: '", str.concat(name, str.concat("' is exported by ",
+          str.concat(modname, str.concat(" — add: import \"", str.concat(modname, "\"\n"))))))
+        } else {
+          ""
+        }
+        str.concat(line, notes_text(name, cdr(notes)))
+      }
+    }
+  }
+}
+
+// last_seg(s) — 点分名的末段。
+fn last_seg(s) {
+  let i = str.index_of(s, ".")
+  if i < 0 {
+    s
+  } else {
+    last_seg(str.substr(s, i + 1, str.length(s) - i - 1))
+  }
 }
 
 fn list_last(lst) {
@@ -2865,7 +3119,7 @@ fn compile_ta(src, out, cache_dir, emit_kl, emit_kl_dir, with_cov) {
     // [E00xx] 明细（含 E0005 non-exhaustive——负例 expect 的文案只在
     // 这里出现）。与阶段名合成一条消息
     // 单次写 stderr（die_msg 的约束）：拆开写会把报告从合并捕获里抹掉。
-    die_msg(str.concat(typecheck_report(tc, text, disp_names(seq, nil)), "lisp-backend: typecheck\n"))
+    die_msg(str.concat(typecheck_report(tc, text, disp_names(seq, nil), root), "lisp-backend: typecheck\n"))
   }
   // 记录构造/更新：标签 -> 槽位表（从声明里扫出来），在 typecheck 之后、
   // lower 之前把 ('ctor.labels …) 位置化成和位置构造一样的 tuple。
