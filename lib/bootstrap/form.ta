@@ -81,6 +81,8 @@ pub fn nth(items : List(Form), i : Int) -> Form {
 // 值蒙过去，畸形形状会一路漂到装载期）：
 //   (quote X)          X 必须是原子，且恰好两个元素
 //   (define N V)       N 必须是符号，且恰好三个元素
+//   (let (N I) BODY)   恰好三个元素：ast.ELet 只有一个 body，多写出来的
+//                      body 过去会被 parse 静默丢掉（issue #520）
 fn shape_ok(f : Form) -> Bool {
   match f {
     FAtom(_) -> true
@@ -103,6 +105,8 @@ fn head_rule(items : List(Form)) -> Bool {
     exactly_two(items) && is_atom_form(nth(items, 1))
   } else if is_sym(car(items), 'define) {
     exactly_three(items) && is_sym_form(nth(items, 1))
+  } else if is_sym(car(items), 'let) {
+    exactly_three(items)
   } else {
     true
   }

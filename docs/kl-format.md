@@ -112,7 +112,7 @@ match compile.compile(list.append(prelude, tops)) {      // 前奏本身就是 .
 |---|---|
 | `define` | `(define NAME (lambda PARAMS BODY))` |
 | `lambda` | `(lambda PARAMS BODY...)`（可能多一个 `ret_type` 槽，compile 忽略） |
-| `let` | `(let (NAME INIT) BODY...)` |
+| `let` | `(let (NAME INIT) BODY)`（多写 body 会在 form 层被拒绝） |
 | `if` | `(if COND THEN ELSE)` |
 | `begin` | `(begin E1 E2 ...)` |
 | `quote` | `(quote NAME)`，writer 一律写这个；`'NAME` 是 reader 仍收的旧缩写（见 §3） |

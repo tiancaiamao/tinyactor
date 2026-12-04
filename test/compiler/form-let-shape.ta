@@ -1,0 +1,40 @@
+// Test: form-let-shape
+// Purpose: issue #520 — `.kl` 的 `let` 只有一个 body（ast.ELet 单 body），
+//          多写 body 曾在 form 层被静默丢掉。负例：多 body / 缺 body 的
+//          let 必须被 form.parse_program 的形状前置扫描拒绝；单 body 的
+//          正例（含嵌在 define/lambda 里的）必须照常通过。
+// expect-not: FAIL
+import "tinyactor:lib/bootstrap/form"
+import "tinyactor:lib/bootstrap/kl"
+import "tinyactor:lib/option"
+import "tinyactor:lib/result"
+
+fn p(cond) {
+  if cond { print("ok") } else { print("FAIL") }
+}
+
+// parsed: reader 成功且 form → Top 形状检查通过。reader 自身失败也算不通过，
+// 好让下面每个正例同时钉住「文本是可读的」。
+fn parsed(text : String) -> Bool {
+  match kl.read_program(text) {
+    result.Err(_) -> false
+    result.Ok(forms) -> match form.parse_program(forms) {
+      option.None -> false
+      option.Some(_) -> true
+    }
+  }
+}
+
+fn main() {
+  // 负例：多出来的第二个 body 不能再被静默丢掉
+  p(parsed("(let (x 1) 2 3)") == false)
+  p(parsed("(let (x 1) (print 1) (print 2))") == false)
+  p(parsed("(let (x 1))") == false)
+  // 嵌在 define/lambda 里也要被前置扫描抓到（递归形状检查）
+  p(parsed("(define main (lambda nil (let (x 1) 2 3)))") == false)
+  // 正例：单 body 与常见嵌套写法不受影响
+  p(parsed("(let (x 1) 2)"))
+  p(parsed("(let (t (tuple 10 20)) (print (tuple-ref t 0)))"))
+  p(parsed("(define main (lambda nil (let (x 1) (begin (print x) nil))))"))
+  nil
+}
