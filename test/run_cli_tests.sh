@@ -145,6 +145,82 @@ compile_lisp "$WORK/prof.ta" "$WORK/prof.tabc"
 [ -s "$WORK/prof.tabc" ] || { echo "CLI TEST FAIL: lisp compile produced no bytecode" >&2; exit 1; }
 echo "ok lisp backend compile"
 
+# Sig cache: a module name carrying both ':' and '/' must produce a flat
+# .sig filename. The second compile must hit (no rewrite), and a cache dir
+# that cannot be created must fail loudly instead of silently skipping the
+# write (issue #539).
+mkdir -p "$WORK/sig539"
+cat > "$WORK/sig539/main.ta" <<'EOF'
+import "tinyactor:lib/str"
+fn main() {
+  print(str.upper("sig cache ok"))
+}
+EOF
+CACHE539="$WORK/sig539/cache"
+mkdir "$CACHE539"
+TA_SIG_CACHE_DIR="$CACHE539" compile_lisp "$WORK/sig539/main.ta" "$WORK/sig539/out.tabc"
+sig539=$(find "$CACHE539" -maxdepth 1 -type f -name '*lib*str-*.sig' | head -n 1)
+[ -n "$sig539" ] || {
+  echo "CLI TEST FAIL: no flat .sig file for a multi-segment module name" >&2
+  ls -la "$CACHE539" >&2
+  exit 1
+}
+[ -z "$(find "$CACHE539" -mindepth 2 -type f -name '*.sig')" ] || {
+  echo "CLI TEST FAIL: .sig landed in a subdirectory of the cache" >&2
+  exit 1
+}
+mtime_of() { python3 -c 'import os, sys; print(os.stat(sys.argv[1]).st_mtime_ns)' "$1"; }
+sig539_mtime=$(mtime_of "$sig539")
+sleep 1
+TA_SIG_CACHE_DIR="$CACHE539" compile_lisp "$WORK/sig539/main.ta" "$WORK/sig539/out2.tabc"
+[ "$sig539_mtime" = "$(mtime_of "$sig539")" ] || {
+  echo "CLI TEST FAIL: warm sig cache rewrote an unchanged entry" >&2
+  exit 1
+}
+echo "ok sig cache writes flat filenames and hits on recompile"
+
+printf 'not a directory\n' > "$WORK/sig539/bad-cache"
+if TA_SIG_CACHE_DIR="$WORK/sig539/bad-cache" \
+    compile_lisp "$WORK/sig539/main.ta" "$WORK/sig539/bad.tabc" \
+    >"$WORK/sig539/fail.out" 2>&1; then
+  echo "CLI TEST FAIL: sig cache write failure was silent" >&2
+  cat "$WORK/sig539/fail.out" >&2
+  exit 1
+fi
+grep -Fq 'sig cache write failed' "$WORK/sig539/fail.out" || {
+  echo "CLI TEST FAIL: sig cache write failure had no diagnostic" >&2
+  cat "$WORK/sig539/fail.out" >&2
+  exit 1
+}
+echo "ok sig cache write failure is visible"
+
+# A failing compile must not leave a .sig behind: otherwise the next warm
+# run skips the offending unit's forms and silently loses its type error.
+ERR_CACHE="$WORK/sig539/error-cache"
+mkdir -p "$ERR_CACHE"
+NEG="$PROJECT_DIR/test/module/dup-private-fn-errors.ta"
+i=1
+while [ "$i" -le 2 ]; do
+  if TA_SIG_CACHE_DIR="$ERR_CACHE" compile_lisp "$NEG" "$WORK/sig539/err$i.tabc" \
+      >"$WORK/sig539/err$i.out" 2>&1; then
+    echo "CLI TEST FAIL: negative module compiled successfully on pass $i" >&2
+    cat "$WORK/sig539/err$i.out" >&2
+    exit 1
+  fi
+  grep -Fq 'duplicate global: dup-decl.Red' "$WORK/sig539/err$i.out" || {
+    echo "CLI TEST FAIL: duplicate-global error missing on pass $i" >&2
+    cat "$WORK/sig539/err$i.out" >&2
+    exit 1
+  }
+  i=$((i + 1))
+done
+[ -z "$(find "$ERR_CACHE" -maxdepth 1 -type f -name '*.sig')" ] || {
+  echo "CLI TEST FAIL: failing compile left a .sig in the cache" >&2
+  find "$ERR_CACHE" -maxdepth 1 -type f >&2
+  exit 1
+}
+echo "ok failing compile writes no sig and stays failing on warm cache"
+
 # .kl 接缝的用户面入口（docs/kl-format.md §1）：build --emit-kl 只写 .kl 文本
 # （gcc -S 语义，无字节码产物），与 driver 层直接写的逐字节相同；build xxx.kl
 # 按扩展名分发走 from-kl 路（不读源码、不跑 typecheck），重建出的镜像与直接

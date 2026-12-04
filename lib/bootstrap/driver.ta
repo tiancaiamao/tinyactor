@@ -2162,7 +2162,11 @@ pub fn typecheck_cached(forms : List(form.Form), seq, cache_dir, verbose) {
       str.concat(" hit, ", str.concat(str.from_int(list.length(plan_misses(plan))), " miss)")))))))
 
     }
-    store_misses(reverse(plan_misses(plan)), cache_dir, plan_sighashes(plan), typecheck.prog_env(tc))
+    // 只有整轮 typecheck 通过才允许落盘：错误单元若留下 .sig，下次
+    // warm run 会跳过它的定义，把 E0006 之类的错误一起跳掉。
+    if typecheck.count_errors(tc) == 0 {
+      store_misses(reverse(plan_misses(plan)), cache_dir, plan_sighashes(plan), typecheck.prog_env(tc))
+    }
     tc
   }
 }
@@ -2256,7 +2260,7 @@ hitnames : List(String), skipnames : List(String), misses : List(Unit), verbose)
 
         let pre_errors = typecheck.get_errors(pre)
         if null?(pre_errors) {
-          let bindings = modsig.unit_bindings(ownforms, name, typecheck.prog_env(pre), nil)
+          let bindings = modsig.unit_bindings(ownforms, unit_prefix(name), typecheck.prog_env(pre), nil)
           let etext = modsig.exports_text(bindings)
           let sh = modsig.str_hash(etext)
           let seed2 = list.append(seed, bindings)
@@ -2387,11 +2391,15 @@ fn store_misses(misses : List(Unit), cachedir, sighashes : List(SigHash), env) -
     let deps = modsig.unit_dep_names(ownforms, name, nil)
     let dpr = dep_pairs(deps, sighashes)
     if pairs_ok(dpr) == 1 {
-      let bindings = modsig.unit_bindings(ownforms, name, env, nil)
+      let bindings = modsig.unit_bindings(ownforms, unit_prefix(name), env, nil)
       let etext = modsig.exports_text(bindings)
       let sh = modsig.str_hash(etext)
       let key = sig_key(source, pairs_list(dpr))
-      modsig.sig_store(cachedir, name, key, source, etext, sh)
+      let rc = modsig.sig_store(cachedir, name, key, source, etext, sh)
+      if rc != 1 {
+        die_msg(str.concat("lisp-backend: sig cache write failed: ",
+        str.concat(modsig.sig_path(cachedir, name, key), "\n")))
+      }
       store_misses(cdr(misses), cachedir, cons(SigHash(str.to_sym(name), sh), sighashes), env)
     } else {
       // unreachable in topo order — skip rather than write a bad key
