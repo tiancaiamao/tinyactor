@@ -186,6 +186,11 @@ type TcError {
   TcLabelDuplicate(ctx : List(Symbol), ctor : Symbol, label : Symbol)
   TcLabelMissing(ctx : List(Symbol), ctor : Symbol, label : Symbol)
   TcLabelNoFields(ctx : List(Symbol), ctor : Symbol)
+  // 按名构造遇上声明里没写 label 的字段（issue #534）：`R(int, y : Int)` 的
+  // 整数字段在声明侧没有名字，调用点写下的 `x: ...` 绑不上任何一个槽。
+  // 一条诊断列出这些调用点字段名，取代旧路径里互相矛盾的
+  // got N, want M（TcArity）与 has no field 'x'（TcLabelUnknown）叠加。
+  TcLabelNotDeclared(ctx : List(Symbol), ctor : Symbol, labels : List(Symbol))
   TcNonExh(ctx : List(Symbol), tname : Symbol, missing : List(Symbol))
   TcNonExhPartial(ctx : List(Symbol), tname : Symbol, partial : List(Symbol))
   TcUnknownCtor(ctx : List(Symbol), tname : Symbol, name : Symbol)
@@ -1281,7 +1286,13 @@ fn infer_record(rest : List(form.Form), env : List(EnvEntry), s : Subst, counter
       let fn_t = fresh_ty(inst)
       let sr = record_slots(name, assigns, labels, s, ctx, nil)
       let slotted = rslots_slotted(sr)
-      let s1 = record_coverage(name, slotted, vt_arity(table), base, labels, rslots_s(sr), ctx)
+      // 有绑不上的标签就只报 TcLabelNotDeclared 一条（#534）：此时槽位计数
+      // 得出的 got N, want M 必然与「字段全给了」矛盾，是无谓的第二声。
+      let s1 = if null?(rslots_unknown(sr)) {
+        record_coverage(name, slotted, vt_arity(table), base, labels, rslots_s(sr), ctx)
+      } else {
+        add_error(rslots_s(sr), TcLabelNotDeclared(ctx, name, rslots_unknown(sr)))
+      }
       let rf = infer_record_fields(name, slotted, labels, arrow_params(fn_t), env, s1, fresh_counter(inst), level, ctx)
       let s2 = step_s(rf)
       if form.is_nil_form(base) {
@@ -1318,11 +1329,14 @@ type SlotBox { SlotBox(slot : Int, expr : form.Form) }
 fn slotbox_slot(b : SlotBox) -> Int { match b { SlotBox(slot, _) -> slot } }
 fn slotbox_expr(b : SlotBox) -> form.Form { match b { SlotBox(_, expr) -> expr } }
 
-// RecordSlots — record_slots 的产出：对好槽位的赋值、替换。
-type RecordSlots { RecordSlots(slotted : List(SlotBox), s : Subst) }
+// RecordSlots — record_slots 的产出：对好槽位的赋值、声明里没名字的调用点
+// 标签（保源序、去重）、替换。unknown 非空时本次构造按 TcLabelNotDeclared
+// 一条报错处理，不再走 coverage 的槽位计数。
+type RecordSlots { RecordSlots(slotted : List(SlotBox), unknown : List(Symbol), s : Subst) }
 
-fn rslots_slotted(r : RecordSlots) -> List(SlotBox) { match r { RecordSlots(slotted, _) -> slotted } }
-fn rslots_s(r : RecordSlots) -> Subst { match r { RecordSlots(_, s) -> s } }
+fn rslots_slotted(r : RecordSlots) -> List(SlotBox) { match r { RecordSlots(slotted, _, _) -> slotted } }
+fn rslots_unknown(r : RecordSlots) -> List(Symbol) { match r { RecordSlots(_, unknown, _) -> unknown } }
+fn rslots_s(r : RecordSlots) -> Subst { match r { RecordSlots(_, _, s) -> s } }
 
 // SubstStep — 「替换 + 计数器」：只推进状态、不产出类型的折叠。
 type SubstStep { SubstStep(s : Subst, counter : Int) }
@@ -1480,12 +1494,14 @@ s : Subst, counter : Int, level : Int, ctx : List(Symbol)) -> Inferred {
 // record_slots(name, assigns, labels, s, ctx, seen) -> RecordSlots
 // slotted = 源序的 SlotBox 表。An assign is a proper 2-list (label expr) —
 // dotted would put an expression in a cdr, which every generic form walker
-// tries to iterate. A label the declaration does not name, or a repeated one,
-// is dropped with its own error: keeping it would type it against the wrong
-// field and report a second, misleading mismatch.
+// tries to iterate. A label the declaration does not name is dropped and
+// collected in `unknown` (one TcLabelNotDeclared for the whole call, #534);
+// a repeated one gets its own TcLabelDuplicate. Keeping either in `slotted`
+// would type it against the wrong field and report a second, misleading
+// mismatch.
 fn record_slots(name : Symbol, assigns : List(form.Form), labels : List(LabelSlot), s : Subst, ctx : List(Symbol), seen : List(Symbol)) -> RecordSlots {
   if null?(assigns) {
-    RecordSlots(nil, s)
+    RecordSlots(nil, nil, s)
   } else {
     let items = form.items(car(assigns))
     let label = form.sym_at(form.nth(items, 0))
@@ -1493,19 +1509,15 @@ fn record_slots(name : Symbol, assigns : List(form.Form), labels : List(LabelSlo
     let ok = option.is_some(hit) && sym_in_list(label, seen) == 0
     let rest = record_slots(name, cdr(assigns), labels, s, ctx, if ok { cons(label, seen) } else { seen })
     if ok {
-      RecordSlots(cons(SlotBox(option.unwrap_or(0, hit), form.nth(items, 1)), rslots_slotted(rest)), rslots_s(rest))
+      RecordSlots(cons(SlotBox(option.unwrap_or(0, hit), form.nth(items, 1)), rslots_slotted(rest)), rslots_unknown(rest), rslots_s(rest))
     } else {
-      RecordSlots(rslots_slotted(rest), label_error(s, name, label, hit, ctx))
+      match hit {
+        option.None ->
+        RecordSlots(rslots_slotted(rest), if sym_in_list(label, rslots_unknown(rest)) == 1 { rslots_unknown(rest) } else { cons(label, rslots_unknown(rest)) }, rslots_s(rest))
+        option.Some(_) ->
+        RecordSlots(rslots_slotted(rest), rslots_unknown(rest), add_error(rslots_s(rest), TcLabelDuplicate(ctx, name, label)))
+      }
     }
-  }
-}
-
-// label_error(s, name, label, hit, ctx) — 一个用不了的标签：声明里没有它
-// （unknown），或者同一字段给了两次（duplicate）。
-fn label_error(s : Subst, name : Symbol, label : Symbol, hit : option.Option(Int), ctx : List(Symbol)) -> Subst {
-  match hit {
-    option.None -> add_error(s, TcLabelUnknown(ctx, name, label))
-    option.Some(_) -> add_error(s, TcLabelDuplicate(ctx, name, label))
   }
 }
 
@@ -4838,6 +4850,7 @@ pub fn tc_ctx(e : TcError) -> List(Symbol) {
     TcLabelDuplicate(ctx, _, _) -> ctx
     TcLabelMissing(ctx, _, _) -> ctx
     TcLabelNoFields(ctx, _) -> ctx
+    TcLabelNotDeclared(ctx, _, _) -> ctx
     TcNonExh(ctx, _, _) -> ctx
     TcNonExhPartial(ctx, _, _) -> ctx
     TcUnknownCtor(ctx, _, _) -> ctx
