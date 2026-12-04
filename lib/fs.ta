@@ -22,6 +22,29 @@
 //                                             batch; access positionally:
 //                                             size = car(st),
 //                                             mtime = car(cdr(st))
+//
+// Reader handles — an alternative to the one-shot read_range for large
+// files (open once, read several byte windows, close deterministically):
+//
+//   reader_open(path) -> Result(FileReader)   Err("io") when open fails
+//   reader_read_range(r, offset, length)
+//                     -> Result(string)       half-open byte window
+//   reader_close(r)   -> Result(int)           Ok(1), or Err("closed") on
+//                                             repeat close
+//
+// Semantics chosen here (also documented in lib/file.ta):
+// - Out of range: SHORT READ, not an error. The window [offset,
+//   offset+length) is clamped at EOF; an offset at or past EOF yields
+//   Ok(""). Negative offset/length (and length > 2147483646, the TA string
+//   length limit) yield Err("range") before the C call.
+// - UTF-8: offsets and lengths are BYTES, not codepoints. A window may cut
+//   a multi-byte sequence in half; the raw bytes are returned unchanged —
+//   no validation, no repair. Align windows yourself when you need whole
+//   characters.
+// - Ownership: the Resource value is the capability (ADT constructor FR),
+//   sent values transfer ownership; a stale copy reports Err("not owner").
+//   After close, reads and repeat closes report Err("closed"). Not
+//   idempotent, unlike buffer.close.
 
 import "tinyactor:lib/result"
 
@@ -34,6 +57,9 @@ external fn file.rename(String, String) -> Int
 external fn file.cwd() -> String
 external fn file.stat(String) -> List(Int)
 external fn file.read_range(String, Int, Int) -> String
+external fn file.raw_reader_open(path : String) -> a
+external fn file.raw_reader_read_range(h : Resource, offset : Int, length : Int) -> a
+external fn file.raw_reader_close(h) -> Int
 external fn file.append(String, String) -> Int
 external fn file.write_sync(String, String) -> Int
 external fn file.lock(String) -> Int
@@ -61,6 +87,64 @@ pub fn read_range(path, offset, length) {
   match file.read_range(path, offset, length) {
     nil -> result.Err("io")
     text -> result.Ok(text)
+  }
+}
+
+// FileReader: the ADT constructor is the capability — a raw Resource
+// cannot be forged in TA (no constructor, no predicate, no comparison).
+type FileReader {
+  FR(Resource)
+}
+
+// lift_reader_int: Resource signals — -2 = not owner (sent away),
+// -1 = released/invalid, >= 0 = success.
+fn lift_reader_int(r) {
+  if r == -2 {
+    result.Err("not owner")
+  } else {
+    if r < 0 {
+      result.Err("closed")
+    } else {
+      result.Ok(r)
+    }
+  }
+}
+
+// reader_open: open once and keep the fd; Err("io") if open fails.
+pub fn reader_open(path : String) {
+  let h = file.raw_reader_open(path)
+  if int?(h) {
+    result.Err("io")
+  } else {
+    result.Ok(FR(h))
+  }
+}
+
+// reader_read_range: byte window [offset, offset+length), clamped at EOF.
+// Out-of-range arguments are caught here so -1 from C always means closed.
+pub fn reader_read_range(r : FileReader, offset : Int, length : Int) {
+  match r {
+    FR(h) ->
+    if offset < 0 || length < 0 || length > 2147483646 {
+      result.Err("range")
+    } else {
+      let window = file.raw_reader_read_range(h, offset, length)
+      if string?(window) {
+        result.Ok(window)
+      } else {
+        if window == -2 {
+          result.Err("not owner")
+        } else {
+          result.Err("closed")
+        }
+      }
+    }
+  }
+}
+
+pub fn reader_close(r : FileReader) {
+  match r {
+    FR(h) -> lift_reader_int(file.raw_reader_close(h))
   }
 }
 

@@ -14,6 +14,10 @@
  *   file.stat(path)        -> list [size, mtime] | -1 (bytes, epoch seconds)
  *   file.read_range(path, offset, length)
  *                          -> String | nil  (byte window; nil on error)
+ *   file.raw_reader_open(path) -> Resource | -1 (opaque Reader handle)
+ *   file.raw_reader_read_range(h, offset, length)
+ *                          -> String | -1 | -2 (window on an open handle)
+ *   file.raw_reader_close(h) -> 1 | -1 | -2     (deterministic release)
  *   file.append(path, data)     -> Int (1 ok, -1 error; O_APPEND + fsync)
  *   file.write_sync(path, data) -> Int (1 ok, -1 error; tmp + fsync + rename)
  *   file.lock(path)/file.try_lock(path) -> fd | -1 (flock LOCK_EX)
@@ -41,6 +45,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -136,6 +141,87 @@ static Val file_read_range(VM *vm, Proc *p, Val *args, int nargs) {
     Val result = val_string(p, buf, (int)got);
     free(buf);
     return result;
+}
+
+/* Reader handle: the fd lives in a heap-external payload owned by one
+ * Resource header (docs/c-resource-design.md). No module table, no lock.
+ * lseek + read advance the fd's own position; each call seeks to the
+ * requested byte offset explicitly. */
+typedef struct {
+    int fd;
+} ReaderState;
+
+static void reader_dtor(void *p) {
+    ReaderState *s = (ReaderState *)p;
+    if (s->fd >= 0)
+        close(s->fd);
+    free(s);
+}
+
+/* raw_reader_open(path) -> Resource | -1 (open failure). */
+static Val file_raw_reader_open(VM *vm, Proc *p, Val *args, int nargs) {
+    if (!val_is_string(args[0]))
+        return val_int(-1);
+    HeapString *hs = val_get_string(args[0]);
+    int fd = open(hs->data, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return val_int(-1);
+    ReaderState *s = (ReaderState *)malloc(sizeof(ReaderState));
+    if (!s) {
+        close(fd);
+        return val_int(-1);
+    }
+    s->fd = fd;
+    return ta_resource_new(p, s, reader_dtor);
+}
+
+/* raw_reader_read_range(h, offset, length) -> String | -1 | -2.
+ * Half-open byte window [offset, offset+length); short read at EOF is
+ * returned as a shorter string (same choice as the one-shot read_range).
+ * -1 = released/invalid handle or bad args, -2 = not owner. */
+static Val file_raw_reader_read_range(VM *vm, Proc *p, Val *args, int nargs) {
+    HeapResource *r;
+    int st = ta_resource_open(args[0], p, &r, -1);
+    if (st < 0)
+        return val_int(st);
+    if (!val_is_int(args[1]) || !val_is_int(args[2]))
+        return val_int(-1);
+    int64_t offset = val_get_int(args[1]);
+    int64_t length = val_get_int(args[2]);
+    if (offset < 0 || length < 0 || length > INT_MAX - 1)
+        return val_int(-1);
+
+    ReaderState *s = (ReaderState *)r->res->ptr;
+    if (lseek(s->fd, (off_t)offset, SEEK_SET) == (off_t)-1)
+        return val_int(-1);
+
+    char *buf = malloc((size_t)length + 1);
+    if (!buf)
+        return val_int(-1);
+    size_t got = 0;
+    while (got < (size_t)length) {
+        ssize_t n = read(s->fd, buf + got, (size_t)length - got);
+        if (n > 0)
+            got += (size_t)n;
+        else if (n < 0 && errno == EINTR)
+            continue;
+        else
+            break; /* EOF (or hard read error): report the short read */
+    }
+    Val result = val_string(p, buf, (int)got);
+    free(buf);
+    return result;
+}
+
+/* raw_reader_close(h) -> 1 | -1 | -2. Release is deterministic; a second
+ * close reports -1 (closed), not the buffer module's idempotent 1. */
+static Val file_raw_reader_close(VM *vm, Proc *p, Val *args, int nargs) {
+    HeapResource *r;
+    int st = ta_resource_open(args[0], p, &r, -1);
+    if (st < 0)
+        return val_int(st);
+    ta_resource_release(r);
+    return val_int(1);
 }
 
 static Val file_write(VM *vm, Proc *p, Val *args, int nargs) {
@@ -358,17 +444,28 @@ static Val file_unlock(VM *vm, Proc *p, Val *args, int nargs) {
     return val_int(close(fd) == 0 ? 1 : -1);
 }
 
-TaFunc file_funcs[] = {{"read", file_read, 1},         {"write", file_write, 2},
-                       {"exists", file_exists, 1},     {"mkdir_p", file_mkdir_p, 1},
-                       {"list_dir", file_list_dir, 1}, {"remove", file_remove, 1},
-                       {"rename", file_rename, 2},     {"cwd", file_cwd, 0},
-                       {"stat", file_stat, 1},         {"read_range", file_read_range, 3},
-                       {"append", file_append, 2},     {"write_sync", file_write_sync, 2},
-                       {"lock", file_lock, 1},         {"try_lock", file_try_lock, 1},
-                       {"unlock", file_unlock, 1},     {NULL, NULL, 0}};
+TaFunc file_funcs[] = {{"read", file_read, 1},
+                       {"write", file_write, 2},
+                       {"exists", file_exists, 1},
+                       {"mkdir_p", file_mkdir_p, 1},
+                       {"list_dir", file_list_dir, 1},
+                       {"remove", file_remove, 1},
+                       {"rename", file_rename, 2},
+                       {"cwd", file_cwd, 0},
+                       {"stat", file_stat, 1},
+                       {"read_range", file_read_range, 3},
+                       {"append", file_append, 2},
+                       {"write_sync", file_write_sync, 2},
+                       {"lock", file_lock, 1},
+                       {"try_lock", file_try_lock, 1},
+                       {"unlock", file_unlock, 1},
+                       {"raw_reader_open", file_raw_reader_open, 1},
+                       {"raw_reader_read_range", file_raw_reader_read_range, 3},
+                       {"raw_reader_close", file_raw_reader_close, 1},
+                       {NULL, NULL, 0}};
 
 /* Dynamic module entry: dlsym("vm_load_self") after dlopen (main.c
- * find_cfunc_autoload). Registers the file.* module so the 15 primitives
+ * find_cfunc_autoload). Registers the file.* module so the 18 primitives
  * resolve by name — lib/file.ta's external decls and the bootstrap
  * typecheck promises both land here at runtime. */
-void vm_load_self(VM *vm) { vm_register_module(vm, "file", file_funcs, 15); }
+void vm_load_self(VM *vm) { vm_register_module(vm, "file", file_funcs, 18); }
