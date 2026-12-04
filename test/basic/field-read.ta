@@ -1,0 +1,43 @@
+// Test: field read `x.field` on single-constructor ADTs (issue #527).
+//
+// The dotted atom is a field read when the full name has no binding and the
+// prefix resolves to a declared single-constructor type. Slots are decided at
+// compile time (lowered to tuple-ref), so chains, annotated params, generic
+// single-ctor types and match binders all read their declared fields. The
+// dotted builtins / module references in this file (str.concat, list.map,
+// list.nth) are the zero-regression witnesses: env-bound dotted names are
+// never mistaken for field reads.
+// expect: 7,8,5,4,4->5
+import "tinyactor:lib/list"
+
+type Point { Point(x : Int, y : Int) }
+type Box { Box(v : Int) }
+type Inner { Inner(v : Int) }
+type Outer { Outer(inn : Inner, tag : Int) }
+
+fn manhattan(p : Point) -> Int { p.x + p.y }
+
+fn unbox(b : Box) -> Int { b.v }
+
+fn depth(o : Outer) -> Int { o.inn.v + o.tag }
+
+fn csv(acc : String, n : Int) -> String {
+  str.concat(str.concat(acc, str.from_int(n)), ",")
+}
+
+fn main() {
+  let p = Point(x: 3, y: 4)
+
+  // match binders are ordinary local bindings: field reads apply to them too
+  let sum = match Outer(Inner(2), 3) {
+    Outer(i, t) -> i.v + t
+  }
+
+  // dotted module references keep working next to field reads
+  let labels = list.map(str.from_int, [4, 5])
+
+  let line = csv(csv(csv(csv("", manhattan(p)), p.x + p.y + unbox(Box(1))), sum),
+    depth(Outer(Inner(3), 1)))
+  print(str.concat(line, str.concat(list.nth(labels, 0),
+    str.concat("->", list.nth(labels, 1)))))
+}

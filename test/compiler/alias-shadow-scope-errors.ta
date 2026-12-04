@@ -1,0 +1,10 @@
+// Test: a let/param binder may not share its spelling with an imported
+// module — `list.field` would then be ambiguous between the module
+// reference and a field read on the binder (issue #527).
+// expect: is ambiguous: its prefix is both a local binding
+import "tinyactor:lib/list"
+
+fn main() {
+  let list = [1, 2]
+  print(str.from_int(list.nth(list, 0)))
+}

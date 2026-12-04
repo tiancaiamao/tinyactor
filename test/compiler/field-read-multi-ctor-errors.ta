@@ -1,0 +1,10 @@
+// Test: field read on a multi-constructor ADT is rejected (issue #527) —
+// the slot of `r` is not known until the constructor is chosen by a match.
+// expect: E0007
+type Shape { Circle(r : Int); Rect(w : Int, h : Int) }
+
+fn area(s : Shape) -> Int { s.r }
+
+fn main() {
+  print(str.from_int(area(Circle(1))))
+}

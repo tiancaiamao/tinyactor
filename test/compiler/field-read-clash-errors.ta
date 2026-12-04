@@ -1,0 +1,14 @@
+// Test: the same dotted name must always lower to the same slot. Here `v.x`
+// resolves to slot 0 of A and slot 1 of B; one of the two reads would take
+// the wrong tuple element, so the name is rejected outright (issue #527).
+// expect: two different record layouts
+type A { A(x : Int, y : Int) }
+type B { B(y : Int, x : Int) }
+
+fn fa(v : A) -> Int { v.x }
+
+fn fb(v : B) -> Int { v.x }
+
+fn main() {
+  print(str.from_int(fa(A(1, 2)) + fb(B(3, 4))))
+}

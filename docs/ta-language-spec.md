@@ -315,6 +315,28 @@ R(..half, num: 5)   // 更新：拷贝 half 全部字段，替换点名的 → R
 - 零参变体没有字段：`Red(..r)` → `[E0007] 'Red' has no fields to update`
 - 标签**不进模式**：`R(num: 3, den: 4)` 的值就是 `R(3, 4)`，解构按位置写
 
+#### 5.2.2 字段读取 `x.field`
+
+```ta
+type Rat { R(num : Int, den : Int) }
+
+fn num(r : Rat) -> Int { r.num }
+
+let half = R(3, 4)
+half.num            // → 3；链式读取 o.inn.v 同样合法
+```
+
+- 点名读取是**编译期寻槽**：`x.field` 降到 tuple-ref，无运行期开销；
+  前提是前缀的类型是**单构造子 ADT**（槽位由唯一构造子决定）——
+  多构造子类型先 `match` 再读（`[E0007] … has multiple constructors`）
+- 读取不存在的字段报 `[E0007] 'Rat' has no field 'z'`；前缀类型未知
+  （未注解的参数）报 not a declared record，补注解即可
+- 同一点名（如 `v.x`）在整个程序里必须落在同一个槽位——两个不同布局
+  的同名并存会被拒绝（E0007），改名或 match 先行
+- 已绑定的点名（内建、`mod.fn`、模块引用）优先按绑定解析，永远不是
+  字段读取；作用域内与 import 别名同拼写的绑定名会让 `别名.成员` 引用
+  产生歧义，编译期拒绝（§9.1 卫生规则）
+
 ### 5.3 模式匹配 `match`
 
 ```ta
@@ -798,6 +820,10 @@ import "tinyactor:lib/json" as j
   `tinyactor.deps`（树清单）；第三方树照此加链接即可，没有别的隐藏文件
 - **手建 `vendor/<树名>/` 目录就能 import**——不需要 `tinyactor.deps`
   登记、不需要符号链接（deps 只是 `tinyactor init` 的记录文件）
+- **卫生规则**：作用域内有与 import 别名同拼写的绑定时，`别名.成员` 这
+  种引用有歧义（alias 改写会静默改指模块成员，本意可能是读绑定值的字
+  段，§5.2.2）——编译期直接报
+  `'x.y' is ambiguous: its prefix is both a local binding and an imported module here`
 - 失败只有三种（响亮拒绝）：
 
 ```

@@ -80,21 +80,21 @@ pub fn parse_module_content(content, path, with_cov) -> ParseOut {
     ParseBad(str.concat(str.concat(path, ": "), err))
   } else {
     // parser 的两个入口，都直接产 form.Form 树（本层不经过未类型化副本）。
-    let result = if with_cov == 1 {
+    let parsed_f = if with_cov == 1 {
       parser.parse_forms_cov(toks, content, path)
     } else {
       parser.parse_forms(toks)
     }
-    match find_parse_error(result) {
+    match find_parse_error(parsed_f) {
       Mark(msg, tokpos) ->
       ParseBad(str.concat(str.concat(path, ": "), err_at(content, tok_off(toks, tokpos), msg, tok_text(toks, tokpos))))
       NoMark -> {
         // Top-level form check: bare expressions are silently ignored by the
         // typechecker, which used to turn garbage input into an empty no-op
         // program.
-        let ferr = check_toplevel_forms(result)
+        let ferr = check_toplevel_forms(parsed_f)
         if null?(ferr) {
-          ParseOk(result)
+          ParseOk(parsed_f)
         } else {
           ParseBad(str.concat(str.concat(path, ": "), ferr))
         }
@@ -229,9 +229,9 @@ fn check_toplevel_forms(forms : List(form.Form)) {
 
 // A function name must not be a keyword: `fn fn fn` parses the keyword
 // `fn` as the function name, producing (define (fn) nil).
-fn check_define_name(form : form.Form, rest : List(form.Form)) {
-  // form = (define (name args) body ...)
-  match form.nth(form.items(form), 1) {
+fn check_define_name(f : form.Form, rest : List(form.Form)) {
+  // f = (define (name args) body ...)
+  match form.nth(form.items(f), 1) {
     // 签名槽不是列表 ⇒ 没有名字可查，放行（旧 car 的静默语义）。
     form.FAtom(_) -> check_toplevel_forms(rest)
     form.FList(sig) -> {
@@ -1199,7 +1199,208 @@ fn rewrite_unit_aliases(forms : List(form.Form)) -> result.Result(List(form.Form
   if null?(aliases) {
     result.Ok(forms)
   } else {
-    alias_walk_forms(forms, aliases)
+    // 卫生规则（issue #527）：绑定名不得与模块别名同拼写 —— 否则 `p.x` 到底
+    // 读局部 p 的字段还是别名模块 p 的成员，同一份源码两种真。import 的拼
+    // 写是文件级事实，不可被遮蔽：撞名编译期直接报错。
+    match check_alias_hygiene(forms, aliases) {
+      result.Err(err) -> result.Err(err)
+      result.Ok(_) -> alias_walk_forms(forms, aliases)
+    }
+  }
+}
+
+// ============================================================
+// Alias hygiene（issue #527 的歧义防线）
+// ============================================================
+
+// check_alias_hygiene(forms, aliases) -> Result(Int, String)
+// 逐 use 检查歧义：点分原子 `pfx.rest` 的 pfx 同时是当前作用域绑定名与别
+// 名拼写时，alias 改写（alias_rewrite_sym）会把它静默改指模块成员——同
+// 一拼写两种真，编译期拒绝。作用域绑定表由 hygiene_walk 携带：define 名
+// 与参数、const 名、let/lambda/match/receive 绑定进表，出块自然消亡。
+// type 声明整条跳过：字段标签是声明处的名字，不是绑定。只在 aliases 非
+// 空时才走（rewrite_unit_aliases 已分流），无 alias 的文件零开销。
+fn check_alias_hygiene(forms : List(form.Form), aliases : List(Alias)) -> result.Result(Int, String) {
+  if null?(forms) {
+    result.Ok(0)
+  } else {
+    let f = car(forms)
+    let items = form.items(f)
+    let head = form.nth(items, 0)
+    if form.is_sym(head, 'define) || form.is_sym(head, 'define_pub) {
+      let sig = form.items(form.nth(items, 1))
+      let bnd = hyg_add(nil, cons(form.sym_at(form.nth(sig, 0)), form.syms(cdr(sig))))
+      match hygiene_walk(form.nth(items, 2), aliases, bnd) {
+        result.Err(err) -> result.Err(err)
+        result.Ok(_) -> check_alias_hygiene(cdr(forms), aliases)
+      }
+    } else {
+      if form.is_sym(head, 'const) {
+        let bnd = hyg_add(nil, cons(form.sym_at(form.nth(items, 1)), nil))
+        match hygiene_walk(form.nth(items, 2), aliases, bnd) {
+          result.Err(err) -> result.Err(err)
+          result.Ok(_) -> check_alias_hygiene(cdr(forms), aliases)
+        }
+      } else {
+        if form.is_sym(head, 'import) || form.is_sym(head, 'type) {
+          check_alias_hygiene(cdr(forms), aliases)
+        } else {
+          match hygiene_walk(f, aliases, nil) {
+            result.Err(err) -> result.Err(err)
+            result.Ok(_) -> check_alias_hygiene(cdr(forms), aliases)
+          }
+        }
+      }
+    }
+  }
+}
+
+// hyg_add(bnd, binders) — 绑定名并入作用域表（不去重，命中即歧义）。
+fn hyg_add(bnd : List(Symbol), binders : List(Symbol)) -> List(Symbol) {
+  if null?(binders) {
+    bnd
+  } else {
+    hyg_add(cons(car(binders), bnd), cdr(binders))
+  }
+}
+
+// hyg_use(e, aliases, bnd) — 原子引用即查：无点的名字、不在绑定表的点分
+// 前缀都放行；前缀同时是作用域绑定名与别名拼写才报错。
+fn hyg_use(e : form.Form, aliases : List(Alias), bnd : List(Symbol)) -> result.Result(Int, String) {
+  let s_str = str.sym_to_str(form.sym_at(e))
+  let dot = str.index_of(s_str, ".")
+  if dot <= 0 {
+    result.Ok(0)
+  } else {
+    let pfx = str.to_sym(str.substr(s_str, 0, dot))
+    if sym_in(pfx, bnd) == 1 && sym_in(pfx, alias_spellings(aliases, nil)) == 1 {
+      result.Err(str.concat(str.concat("error: '", s_str),
+      "' is ambiguous: its prefix is both a local binding and an imported module here; rename the binding"))
+    } else {
+      result.Ok(0)
+    }
+  }
+}
+
+fn alias_spellings(aliases : List(Alias), acc : List(Symbol)) -> List(Symbol) {
+  if null?(aliases) {
+    acc
+  } else {
+    alias_spellings(cdr(aliases), cons(alias_spelling(car(aliases)), acc))
+  }
+}
+
+// hygiene_walk(e, aliases, bnd) — 携带作用域绑定表下走表达式：lambda 参
+// 数、let 绑定（单/多/扁平三种形状）、match/receive 臂的模式绑定进表；
+// 引用槽原子即查（hyg_use）；quote 载荷是数据，整棵跳过；ctor.labels 的
+// 标签槽是声明处的字段名，只走值。
+fn hygiene_walk(e : form.Form, aliases : List(Alias), bnd : List(Symbol)) -> result.Result(Int, String) {
+  match e {
+    form.FAtom(_) -> hyg_use(e, aliases, bnd)
+    form.FList(items) -> {
+      let head = form.nth(items, 0)
+      let rest = cdr(items)
+      if form.is_sym(head, 'quote) {
+        result.Ok(0)
+      } else {
+        if form.is_sym(head, 'lambda) {
+          hygiene_walk(form.nth(rest, 1), aliases, hyg_add(bnd, form.parse_params(form.nth(rest, 0))))
+        } else {
+          if form.is_sym(head, 'let) {
+            hygiene_let(head, rest, aliases, bnd)
+          } else {
+            if form.is_sym(head, 'match) || form.is_sym(head, 'receive) {
+              let arms = if form.is_sym(head, 'match) { cdr(rest) } else { rest }
+              match hygiene_walk_scrut(form.is_sym(head, 'match), rest, aliases, bnd) {
+                result.Err(err) -> result.Err(err)
+                result.Ok(_) -> hygiene_arms(arms, aliases, bnd)
+              }
+            } else {
+              if form.is_sym(head, 'ctor.labels) {
+                match hygiene_walk(form.nth(rest, 1), aliases, bnd) {
+                  result.Err(err) -> result.Err(err)
+                  result.Ok(_) -> hygiene_walk(form.nth(rest, 2), aliases, bnd)
+                }
+              } else {
+                hygiene_forms(items, aliases, bnd)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// hygiene_walk_scrut(is_match, rest, aliases, bnd) — match 检查被匹配值
+// （元素 1），receive 没有 scrutinee。
+fn hygiene_walk_scrut(is_match : Bool, rest : List(form.Form), aliases : List(Alias), bnd : List(Symbol)) -> result.Result(Int, String) {
+  if is_match {
+    hygiene_walk(form.nth(rest, 0), aliases, bnd)
+  } else {
+    result.Ok(0)
+  }
+}
+
+fn hygiene_forms(forms : List(form.Form), aliases : List(Alias), bnd : List(Symbol)) -> result.Result(Int, String) {
+  if null?(forms) {
+    result.Ok(0)
+  } else {
+    match hygiene_walk(car(forms), aliases, bnd) {
+      result.Err(err) -> result.Err(err)
+      result.Ok(_) -> hygiene_forms(cdr(forms), aliases, bnd)
+    }
+  }
+}
+
+// hygiene_let(head, rest, aliases, bnd) — 与 qualify_let 同样的三种 let 形
+// 状：单绑定 (let var init body…)、扁平块级 (let var expr)、多绑定
+// (let ((v e)…) body…)（后续初始化器可见先前绑定）。
+fn hygiene_let(head : form.Form, rest : List(form.Form), aliases : List(Alias), bnd : List(Symbol)) -> result.Result(Int, String) {
+  let b = form.nth(rest, 0)
+  match b {
+    form.FAtom(ast.CNil) -> hygiene_forms(rest, aliases, bnd)
+    form.FAtom(ast.CSym(v)) -> {
+      match hygiene_walk(form.nth(rest, 1), aliases, bnd) {
+        result.Err(err) -> result.Err(err)
+        result.Ok(_) -> hygiene_forms(cdr(cdr(rest)), aliases, hyg_add(bnd, cons(v, nil)))
+      }
+    }
+    // 其余 FAtom 常量（不该出现在绑定槽）与 nil 同义：按无绑定处理。
+    form.FAtom(_) -> hygiene_forms(rest, aliases, bnd)
+    form.FList(bs) -> {
+      match hygiene_bindings(bs, aliases, bnd) {
+        result.Err(err) -> result.Err(err)
+        result.Ok(bnd2) -> hygiene_forms(cdr(rest), aliases, bnd2)
+      }
+    }
+  }
+}
+
+fn hygiene_bindings(bs : List(form.Form), aliases : List(Alias), bnd : List(Symbol)) -> result.Result(List(Symbol), String) {
+  if null?(bs) {
+    result.Ok(bnd)
+  } else {
+    let items = form.items(car(bs))
+    let bnd2 = hyg_add(bnd, cons(form.sym_at(form.nth(items, 0)), nil))
+    match hygiene_walk(form.nth(items, 1), aliases, bnd2) {
+      result.Err(err) -> result.Err(err)
+      result.Ok(_) -> hygiene_bindings(cdr(bs), aliases, bnd2)
+    }
+  }
+}
+
+// hygiene_arms(arms, aliases, bnd) — 每条臂：模式绑定名（pat_binders）进
+// 表，守卫与体照常走；臂间互斥，离开即出表。
+fn hygiene_arms(arms : List(form.Form), aliases : List(Alias), bnd : List(Symbol)) -> result.Result(Int, String) {
+  if null?(arms) {
+    result.Ok(0)
+  } else {
+    let items = form.items(car(arms))
+    match hygiene_forms(cdr(items), aliases, hyg_add(bnd, pat_binders(form.nth(items, 0), nil))) {
+      result.Err(err) -> result.Err(err)
+      result.Ok(_) -> hygiene_arms(cdr(arms), aliases, bnd)
+    }
   }
 }
 
@@ -1952,6 +2153,25 @@ fn tc_error_line(err : typecheck.TcError, loc, detail, disp : List(typecheck.Dis
     typecheck.TcLabelNoFields(_, ctor) -> {
       str.concat("  [E0007] ", str.concat(loc, str.concat("'", str.concat(str.sym_to_str(ctor), "' has no fields to update"))))
     }
+    typecheck.TcFieldType(_, fexpr, ft) -> {
+      // 字段读的前缀类型不是声明过的单构造子记录（issue #527）：未注解的
+      // 参数是 tvar，基型读不出字段。说出推断到的类型，用户才知道补什么。
+      let msg = str.concat("field access '", str.concat(str.sym_to_str(fexpr),
+      str.concat("': '", str.concat(typecheck.type_format(ft, typecheck.empty_subst(), disp),
+      "' is not a declared record; annotate the type"))))
+      str.concat("  [E0007] ", str.concat(loc, with_detail(detail, msg)))
+    }
+    typecheck.TcFieldMulti(_, mtname) -> {
+      // 多构造子 ADT 的槽位取决于运行期 tag，编译期无法就地展开（#527）。
+      let msg = str.concat("type '", str.concat(str.sym_to_str(mtname),
+      "' has multiple constructors; match on it first to read fields"))
+      str.concat("  [E0007] ", str.concat(loc, with_detail(detail, msg)))
+    }
+    typecheck.TcFieldClash(cname) -> {
+      // 同一点分名两种布局（#527）：槽位表按名字索引，不报会静默取错槽。
+      str.concat("  [E0007] ", str.concat("field access '", str.concat(str.sym_to_str(cname),
+      "' is used on two different record layouts; rename the variable or match first")))
+    }
     typecheck.TcUndefinedFn(uname, _) -> {
       str.concat("  [E0002] ", str.concat(loc, str.concat("undefined function '", str.concat(str.sym_to_str(uname), "'"))))
     }
@@ -2257,9 +2477,11 @@ hitnames : List(String), skipnames : List(String), misses : List(Unit), verbose)
     let deps = modsig.unit_dep_names(ownforms, name, nil)
     let dpr = dep_pairs(deps, sighashes)
     let t0 = vm.time_ms()
-    if pairs_ok(dpr) == 0 {
+    let forced = unit_has_field_reads(ownforms)
+    if pairs_ok(dpr) == 0 || forced == 1 {
       if verbose == 1 {
-        print(str.concat("[sig] miss ", str.concat(name, " (dependency rechecking)")))
+        print(str.concat("[sig] miss ", str.concat(name,
+        if pairs_ok(dpr) == 0 { " (dependency rechecking)" } else { " (field reads)" })))
       }
       plan_cache(cdr(units), cachedir, sighashes, seed, hitnames,
       skipnames, cons(u, misses), verbose)
@@ -2324,6 +2546,55 @@ fn dep_pairs_loop(deps, sighashes : List(SigHash), acc : List(DepPair)) -> DepPa
       cons(DepPair(car(deps), sig_hash_of(s)), acc))
     }
   }
+}
+
+// unit_has_field_reads(forms) -> Int — 单元树里有没有「值位置点分原子」
+//（issue #527）。字段读的槽位在 typecheck 里记录，签名缓存跳过的单元不推
+// 断就没记录 —— 含潜在字段读的单元强制 miss，保证位置化通道每轮都有表。
+// 只扫 define/const 的值槽（nth 2）：external_fn / define 的名字槽、type
+// 声明、import 行都可能出现点分名字（str.split 这类外签名），但那些不是
+// 表达式，按值位置误判会让带 external fn 的单元永远 sig miss。与
+// expand_field_read 同一种走法：跳过调用头与 quote 载荷；宁可多 miss
+//（保守），不可漏。模式绑定是裸名，天然无点分。
+fn unit_has_field_reads(forms : List(form.Form)) -> Int {
+  if null?(forms) {
+    0
+  } else {
+    let items = form.items(car(forms))
+    let head = form.nth(items, 0)
+    let forced = if form.is_sym(head, 'define) || form.is_sym(head, 'define_pub) || form.is_sym(head, 'const) {
+      dotted_value_in(form.nth(items, 2))
+    } else {
+      0
+    }
+    if forced == 1 { 1 } else { unit_has_field_reads(cdr(forms)) }
+  }
+}
+
+fn dotted_value_in(e : form.Form) -> Int {
+  match e {
+    form.FAtom(ast.CSym(s)) -> if is_dotted_sym(s) == 1 { 1 } else { 0 }
+    form.FAtom(_) -> 0
+    form.FList(items) -> {
+      if form.is_sym(form.nth(items, 0), 'quote) {
+        0
+      } else {
+        dotted_values_in(cdr(items))
+      }
+    }
+  }
+}
+
+fn dotted_values_in(forms : List(form.Form)) -> Int {
+  if null?(forms) {
+    0
+  } else {
+    if dotted_value_in(car(forms)) == 1 { 1 } else { dotted_values_in(cdr(forms)) }
+  }
+}
+
+fn is_dotted_sym(s : Symbol) -> Int {
+  if str.index_of(str.sym_to_str(s), ".") >= 0 { 1 } else { 0 }
 }
 
 // sig_key(source, pairs) — cache key：自身源码 + 每个直接依赖的签名哈希，
@@ -2589,7 +2860,10 @@ fn compile_ta(src, out, cache_dir, emit_kl, emit_kl_dir, with_cov) {
   // 记录构造/更新：标签 -> 槽位表（从声明里扫出来），在 typecheck 之后、
   // lower 之前把 ('ctor.labels …) 位置化成和位置构造一样的 tuple。
   let tables = typecheck.ctor_label_tables(forms)
-  let expanded = expand_records_forms(forms, tables)
+  // 字段读位置化（issue #527）：`p.x` 原子 -> (tuple-ref p slot)。env 区分
+  // 引用与字段读，槽位表来自 typecheck 的记录。
+  let fctx = FieldCtx(typecheck.prog_env(tc), typecheck.prog_fslots(tc))
+  let expanded = expand_records_forms(expand_field_reads(forms, fctx), tables)
   // --cov 插桩：标记（begin (cov.line f l) s）是 parser 插的，typecheck 靠
   // builtin env 里的一条 cov.line 承诺认它（不再有「宿主模块豁免」）。变换
   // 落在 typecheck 之后、lower 之前 —— 类型检查看到的是未插桩的 form 树
@@ -2609,7 +2883,7 @@ fn compile_ta(src, out, cache_dir, emit_kl, emit_kl_dir, with_cov) {
     file.write(emit_kl, kl.write_program(form.encode_program(tops)))
   }
   if null?(emit_kl_dir) == false {
-    emit_kl_chunks(emit_kl_dir, seq, tables)
+    emit_kl_chunks(emit_kl_dir, seq, tables, fctx)
   }
   compile_low(tops, out)
 }
@@ -2634,6 +2908,80 @@ fn expand_records_forms(forms : List(form.Form), tables) -> List(form.Form) {
     nil
   } else {
     cons(expand_records(car(forms), tables), expand_records_forms(cdr(forms), tables))
+  }
+}
+
+// ============================================================
+// 字段读的位置化（typecheck 之后、lower 之前，issue #527）
+//
+// `p.x` 原子 -> (tuple-ref p slot)。槽位来自 typecheck 的记录（FSlot：键是
+// 整个点分名）；env 里的点分名（builtin 承诺、模块限定引用）原样保留 ——
+// 同一个原子形状两种读法，env 先答。含字段读的单元已被强制 cache miss，
+// 表每轮都是新鲜的。
+// ============================================================
+
+// FieldCtx — 位置化输入：全局 env（引用判据）+ 槽位表。
+type FieldCtx {
+  FieldCtx(env : List(typecheck.EnvEntry), slots : List(typecheck.FSlot))
+}
+
+fn fieldctx_env(f : FieldCtx) -> List(typecheck.EnvEntry) {
+  match f { FieldCtx(e, _) -> e }
+}
+
+fn fieldctx_slots(f : FieldCtx) -> List(typecheck.FSlot) {
+  match f { FieldCtx(_, s) -> s }
+}
+
+// field_slot_lookup(name, fctx) -> Int — 该点分名的槽位；名字是 env 引用或
+// 表里没有（都不是字段读，不会发生但保持全函数）时给 -1。
+fn field_slot_lookup(name : Symbol, fctx : FieldCtx) -> Int {
+  match typecheck.env_find(fieldctx_env(fctx), name) {
+    option.Some(_) -> -1
+    option.None -> {
+      match assoc_by(typecheck.fslot_name, name, fieldctx_slots(fctx)) {
+        option.None -> -1
+        option.Some(fs) -> typecheck.fslot_slot(fs)
+      }
+    }
+  }
+}
+
+fn expand_field_reads(forms : List(form.Form), fctx : FieldCtx) -> List(form.Form) {
+  if null?(forms) {
+    nil
+  } else {
+    cons(expand_field_read(car(forms), fctx), expand_field_reads(cdr(forms), fctx))
+  }
+}
+
+fn expand_field_read(e : form.Form, fctx : FieldCtx) -> form.Form {
+  match e {
+    form.FAtom(ast.CSym(s)) -> {
+      let slot = field_slot_lookup(s, fctx)
+      if slot < 0 {
+        e
+      } else {
+        match typecheck.split_dotted(s) {
+          option.None -> e
+          option.Some(dn) -> {
+            // 槽 0 是构造子标签，字段 1 基 —— 与标签构造的布局一致。前缀
+            // 可能还是点分名（`o.inn.v` 的 `o.inn`），递归改写到只剩裸名。
+            form.lst(cons(form.sym('tuple-ref),
+            cons(expand_field_read(form.sym(typecheck.dotted_pfx(dn)), fctx),
+            cons(form.FAtom(ast.CInt(slot)), nil))))
+          }
+        }
+      }
+    }
+    form.FAtom(_) -> e
+    form.FList(items) -> {
+      if form.is_sym(form.nth(items, 0), 'quote) {
+        e
+      } else {
+        form.lst(expand_field_reads(items, fctx))
+      }
+    }
   }
 }
 
@@ -2741,10 +3089,10 @@ fn assign_value(assigns : List(form.Form), labels, slot) -> option.Option(form.F
 // emit_kl_chunks — dir 下写逐模块 .kl + manifest。dir 必须已存在（调用方
 // 建目录；driver 不做 mkdir）。tables 是全局的标签->槽位表：声明可能落在
 // 别的块里，所以每次写块都用同一份（不是从块内 forms 重算）。
-fn emit_kl_chunks(dir, seq : List(Splice), tables) {
+fn emit_kl_chunks(dir, seq : List(Splice), tables, fctx : FieldCtx) {
   let grouped = group_chunks(seq_tagged(seq, nil), nil, nil)
   write_chunks(dir, dedupe_last(chunked_order(grouped), nil), chunked_chunks(grouped),
-  0, "", tables)
+  0, "", tables, fctx)
 }
 
 // Tagged — flat 顺序里的一个 form 连同它的归属单元名。
@@ -2830,17 +3178,17 @@ fn in_list(x, lst) {
   if null?(lst) { false } else { if car(lst) == x { true } else { in_list(x, cdr(lst)) } }
 }
 
-fn write_chunks(dir, order : List(String), chunks : List(Chunk), i, manifest, tables) {
+fn write_chunks(dir, order : List(String), chunks : List(Chunk), i, manifest, tables, fctx : FieldCtx) {
   if null?(order) {
     file.write(str.concat(dir, "/manifest"), str.concat(manifest, "\n"))
   } else {
     let name = car(order)
-    let forms = expand_records_forms(reverse(chunk_forms_of(name, chunks)), tables)
+    let forms = expand_records_forms(expand_field_reads(reverse(chunk_forms_of(name, chunks)), fctx), tables)
     let tops = lower-ast.lower_program(forms)
     let fname = str.concat(pad2(i), str.concat("-", str.concat(name, ".kl")))
     file.write(str.concat(dir, str.concat("/", fname)), kl.write_program(form.encode_program(tops)))
     let next_manifest = if manifest == "" { fname } else { str.concat(manifest, str.concat("\n", fname)) }
-    write_chunks(dir, cdr(order), chunks, i + 1, next_manifest, tables)
+    write_chunks(dir, cdr(order), chunks, i + 1, next_manifest, tables, fctx)
   }
 }
 

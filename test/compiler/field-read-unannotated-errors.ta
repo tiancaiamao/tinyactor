@@ -1,0 +1,11 @@
+// Test: field read on a variable whose type is not (yet) a declared record —
+// an unannotated parameter stays a type variable, so the slot is unknowable
+// at compile time; the fix is a type annotation (issue #527).
+// expect: not a declared record
+type Point { Point(x : Int, y : Int) }
+
+fn f(p) -> Int { p.x }
+
+fn main() {
+  print(str.from_int(f(Point(1, 2))))
+}
