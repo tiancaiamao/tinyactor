@@ -1,0 +1,10 @@
+// helpers/adt-reexport-b.ta — 没有 type alias / pub use 语法，"再导出"就是
+// 重声明同名同形的 ADT：Data 在这里是第二个类型，构造子带 B 自己的 tag。
+// B.make 转发的却是 A 的值 —— 拿 B 的模式去匹配它必须编译期报错（#523）。
+import "tinyactor:test/module/helpers/adt-reexport-a"
+
+pub type Data(a) {
+  Data(a)
+}
+
+pub fn make(x) { adt-reexport-a.Data(x) }

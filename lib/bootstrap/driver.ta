@@ -1923,6 +1923,18 @@ fn tc_error_line(err : typecheck.TcError, loc, detail, disp : List(typecheck.Dis
       // `_ ->` 或别的臂上——所以它是错误而不是警告。
       str.concat("  [E0005] ", str.concat(loc, str.concat("unknown constructor '", str.concat(str.sym_to_str(cname), str.concat("' in match on ", str.sym_to_str(tname))))))
     }
+    typecheck.TcForeignCtor(_, tname, cname, owner) -> {
+      // 顶层构造子属于另一个 ADT（issue #523）：lower 按它的 tag 发射测试，
+      // 运行期只会静默落到兜底臂。说清它声明在哪个类型上，用户才知道该
+      // 写哪个前缀。
+      let cname_s = str.sym_to_str(typecheck.disp_member(cname, disp))
+      let owner_s = str.sym_to_str(typecheck.disp_member(owner, disp))
+      let tname_s = str.sym_to_str(typecheck.disp_member(tname, disp))
+      let msg = str.concat("constructor '", str.concat(cname_s,
+      str.concat("' belongs to type '", str.concat(owner_s,
+      str.concat("', not to the matched type '", str.concat(tname_s, "'"))))))
+      str.concat("  [E0005] ", str.concat(loc, with_detail(detail, msg)))
+    }
     typecheck.TcDuplicate(dname) -> {
       // 顶层 define/define_pub/const 撞名（#289）。pass 1 无函数上下文
       // （ctx 只是重名载体），loc 不适用。

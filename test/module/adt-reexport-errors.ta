@@ -1,0 +1,20 @@
+// adt-reexport-errors.ta — 经"再导出"模块 B 写 A.Data 的模式曾经 typecheck
+// 通过、运行期静默落到 `_ ->`（issue #523）。现在必须在编译期指出构造子
+// 声明在哪个类型/模块上。
+// expect: constructor 'adt-reexport-b.Data' belongs to type 'adt-reexport-b.Data', not to the matched type 'adt-reexport-a.Data'
+import "tinyactor:test/module/helpers/adt-reexport-a"
+import "tinyactor:test/module/helpers/adt-reexport-b"
+
+fn main() {
+  let v = adt-reexport-a.Data(42)
+  match v {
+    adt-reexport-b.Data(x) -> print(str.from_int(x))
+    _ -> print("MISS")
+  }
+  // B.make 转发的也是 A 的值，经 B 写模式一样不得静默失配。
+  let w = adt-reexport-b.make(1)
+  match w {
+    adt-reexport-b.Data(x) -> print(str.from_int(x))
+    _ -> print("MISS")
+  }
+}

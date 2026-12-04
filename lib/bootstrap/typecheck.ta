@@ -189,6 +189,10 @@ type TcError {
   TcNonExh(ctx : List(Symbol), tname : Symbol, missing : List(Symbol))
   TcNonExhPartial(ctx : List(Symbol), tname : Symbol, partial : List(Symbol))
   TcUnknownCtor(ctx : List(Symbol), tname : Symbol, name : Symbol)
+  // 模式臂的顶层构造子有声明，但属于另一个 ADT（典型：模块 B 重声明 A 的
+  // ADT 当"再导出"，tag 是 B 的、值是 A 的）。必须编译期报错：lower 只会
+  // 按拼写的 tag 发射测试，运行期静默落到兜底臂。
+  TcForeignCtor(ctx : List(Symbol), tname : Symbol, name : Symbol, owner : Symbol)
 }
 
 type Subst { Subst(buckets : List(List(TvBind)), errors : List(TcError)) }
@@ -3376,10 +3380,12 @@ fn missing_variants(variants, used) {
 // The names are therefore checked here, where the scrutinee's variant list
 // is already in hand.
 //
-// Not covered on purpose: a constructor borrowed from another ADT
-// (`match (c : Color2) { Blue -> ... }`) still passes, because `Blue` is
-// declared somewhere. That is issue #442's ground (pattern binders are not
-// unified with the scrutinee's field types).
+// Only top-level arm constructors are checked: a constructor borrowed from
+// another ADT (`match (c : Color2) { Blue -> ... }`) is now rejected by
+// `foreign_ctor` as `TcForeignCtor`. Constructors hidden in nested
+// sub-patterns are still unchecked — they name their own types' constructors
+// (issue #442's ground: pattern binders are not unified with the scrutinee's
+// field types).
 
 // pat_ctor_names(pat : form.Form) -> List(Symbol): every constructor-shaped
 // name the pattern mentions, at any depth.
@@ -3552,6 +3558,31 @@ fn unknown_ctor_name(names : List(Symbol), variants : List(Symbol), env : List(E
   }
 }
 
+// foreign_ctor(arms, tname, variants, env) -> first top-level constructor that
+// is declared, but by a different ADT than the match scrutinee. Such an arm
+// can never match: lowering tests the constructor's own tag, so with a
+// fallback arm it silently drops the value (issue #523). Nested patterns are
+// intentionally not checked — they name their own types' constructors.
+fn foreign_ctor(arms : List(form.Form), tname : Symbol, variants : List(Symbol), env : List(EnvEntry)) -> Symbol {
+  if null?(arms) {
+    nil
+  } else {
+    let c = match_arm_ctor(form.nth(form.items(car(arms)), 0))
+    if is_uppercase_sym(c) == 0 {
+      foreign_ctor(cdr(arms), tname, variants, env)
+    } else if sym_in_list(c, variants) == 1 {
+      foreign_ctor(cdr(arms), tname, variants, env)
+    } else {
+      let owner = ctor_adt_name(c, env)
+      if null?(owner) || owner == tname {
+        foreign_ctor(cdr(arms), tname, variants, env)
+      } else {
+        c
+      }
+    }
+  }
+}
+
 // check_exhaustive(scrut_name, arms : List(form.Form), env, ctx, s) -> s
 // scrut_name is the scrutinee's type name as the expression itself declared it
 // (nil when it declares none). If a type is known — that name, or the one an
@@ -3570,7 +3601,12 @@ fn check_exhaustive(scrut_name : Symbol, arms : List(form.Form), env : List(EnvE
     if null?(unk) == false {
       add_error(s, TcUnknownCtor(ctx, tname, unk))
     } else {
-      check_variants_covered(arm_ctor_coverage(arms, env), variants, tname, ctx, s)
+      let foreign = foreign_ctor(arms, tname, variants, env)
+      if null?(foreign) == false {
+        add_error(s, TcForeignCtor(ctx, tname, foreign, ctor_adt_name(foreign, env)))
+      } else {
+        check_variants_covered(arm_ctor_coverage(arms, env), variants, tname, ctx, s)
+      }
     }
   }
 }
@@ -4627,6 +4663,7 @@ pub fn tc_ctx(e : TcError) -> List(Symbol) {
     TcNonExh(ctx, _, _) -> ctx
     TcNonExhPartial(ctx, _, _) -> ctx
     TcUnknownCtor(ctx, _, _) -> ctx
+    TcForeignCtor(ctx, _, _, _) -> ctx
   }
 }
 
