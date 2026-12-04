@@ -1,0 +1,32 @@
+// pair module: a fixed two-element tuple, Pair(first, second).
+//
+// Pair is a plain parameterized ADT — a tagged tuple in the kl layer — so
+// it needs no compiler or VM support. Values are built and destructured
+// with the ordinary constructor / match syntax; fields can also be read
+// through fst/snd. Type params are explicit (`Pair(a, b)`, not bare
+// `Pair`) so constructors unify with applied annotations such as
+// `pair.Pair(String, Int)`.
+//
+// Cross-module code can match the constructor directly:
+//   match p { pair.Pair(x, y) -> ... }
+//
+// Unlike a two-element List, a Pair always holds exactly two values: no
+// nil case to check, and no cons list constraint on either component.
+
+pub type Pair(a, b) {
+  Pair(first, second)
+}
+
+// fst: the first component.
+pub fn fst(p : Pair(a, b)) -> a {
+  match p {
+    Pair(x, _) -> x
+  }
+}
+
+// snd: the second component.
+pub fn snd(p : Pair(a, b)) -> b {
+  match p {
+    Pair(_, y) -> y
+  }
+}
