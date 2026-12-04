@@ -33,6 +33,21 @@ fn drain(fd, acc) {
   }
 }
 
+// Read until the child announces `ready` (bounded by a 500ms deadline),
+// so kill_tree is issued only after the descendants were forked.
+fn read_ready(fd, acc) {
+  match net.read_timeout(fd, 4096, 500) {
+    d when null?(d) -> read_ready(fd, acc)
+    'eof -> acc
+    'timeout -> acc
+    -1 -> acc
+    d -> {
+      let next = str.concat(acc, d)
+      if str.index_of(next, "ready") >= 0 { next } else { read_ready(fd, next) }
+    }
+  }
+}
+
 fn check(label, pass) {
   if pass {
     print(str.concat("ok - ", label))
@@ -141,15 +156,20 @@ fn case_argv() {
   }
 }
 
+// 7. process group leader: the child prints its own pid and pgid (ps -o
+//    pgid= is available on both macOS and ubuntu); TA compares both with
+//    process.pid(p) instead of trusting a shell exit status.
 fn case_process_group() {
   match process.run("/bin/sh", ["-c",
-    "if kill -0 -$$ 2>/dev/null; then echo leader; else echo follower; fi"]) {
+    "set -- $(ps -o pgid= -p $$); echo $$ $1"]) {
     result.Ok(p) -> {
+      let pid = process.pid(p)
       process.close_stdin(p)
-      let out = drain(process.stdout_r(p), "")
+      let out = str.trim(drain(process.stdout_r(p), ""))
       let code = process.wait(p)
-      check("process group: child is its own group leader",
-        str.eq(out, "leader\n") && code == 0)
+      let expected = str.concat(str.from_int(pid), str.concat(" ", str.from_int(pid)))
+      check("process group: pid == pgid == child pid",
+        str.eq(out, expected) && code == 0)
     }
     result.Err(e) -> {
       print(str.concat("FAIL - process group: unexpected Err ", e))
@@ -171,10 +191,38 @@ fn case_kill_tree() {
       let c3 = check("kill_tree: grandchild did not emit marker", str.eq(out, ""))
       let code = process.wait(p)
       let c4 = check("kill_tree: wait sees abnormal exit", code == -1)
-      if c1 + c2 + c3 + c4 == 4 { 1 } else { 0 }
+      let c5 = check("kill_tree: pid after wait is -1", process.pid(p) == -1)
+      let c6 = check("kill_tree: signal after wait is -1", process.kill_tree(p, 9) == -1)
+      if c1 + c2 + c3 + c4 + c5 + c6 == 6 { 1 } else { 0 }
     }
     result.Err(e) -> {
       print(str.concat("FAIL - kill_tree: unexpected Err ", e))
+      0
+    }
+  }
+}
+
+// 9. kill_tree clears a grandchild held in a pipe: the background
+//    subshell keeps stdout open, so if only the shell were killed its
+//    `escaped` marker would show up ~1s later. Group kill closes the pipe
+//    at once. `ready` is the deterministic start signal for the kill.
+fn case_kill_tree_pipe() {
+  match process.run("/bin/sh", ["-c",
+    "(yes | head -1 >/dev/null; sleep 1; echo escaped) & echo ready; wait"]) {
+    result.Ok(p) -> {
+      let ready = read_ready(process.stdout_r(p), "")
+      let c1 = check("kill_tree pipe: descendants started",
+        str.index_of(ready, "ready") >= 0)
+      let sent = process.kill_tree(p, 9)
+      let c2 = check("kill_tree pipe: signal accepted", sent == 0)
+      let out = drain(process.stdout_r(p), "")
+      let c3 = check("kill_tree pipe: piped grandchild left no marker", str.eq(out, ""))
+      let code = process.wait(p)
+      let c4 = check("kill_tree pipe: wait sees abnormal exit", code == -1)
+      if c1 + c2 + c3 + c4 == 4 { 1 } else { 0 }
+    }
+    result.Err(e) -> {
+      print(str.concat("FAIL - kill_tree pipe: unexpected Err ", e))
       0
     }
   }
@@ -189,11 +237,12 @@ fn main() {
   let c6 = case_stale()
   let c7 = case_process_group()
   let c8 = case_kill_tree()
-  let total = c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8
-  if total == 8 {
+  let c9 = case_kill_tree_pipe()
+  let total = c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9
+  if total == 9 {
     print("PASS")
   } else {
-    print(str.concat("FAIL - ", str.concat(str.from_int(8 - total), " of 8 cases failed")))
+    print(str.concat("FAIL - ", str.concat(str.from_int(9 - total), " of 9 cases failed")))
   }
 }
 
