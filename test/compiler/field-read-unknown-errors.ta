@@ -1,0 +1,9 @@
+// Test: field read of a name the constructor does not declare (issue #527).
+// expect: no field
+type Point { Point(x : Int, y : Int) }
+
+fn f(p : Point) -> Int { p.z }
+
+fn main() {
+  print(str.from_int(f(Point(1, 2))))
+}

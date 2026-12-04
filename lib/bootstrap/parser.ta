@@ -69,14 +69,14 @@ fn is_op(toks, pos, op) -> Int {
 // statement's first token (`at`) and the source text. With no source text
 // (plain parse) the form is returned untouched.
 // path 来自 token 束（未类型化值），故经 form.from_untyped 过一道。
-fn cov_tag(toks, pos, form : form.Form) -> form.Form {
-  if null?(car(cdr(toks))) { form }
+fn cov_tag(toks, pos, f : form.Form) -> form.Form {
+  if null?(car(cdr(toks))) { f }
   else {
     let off = vm.tok_at(car(toks), pos)
     form.lst([form.sym('begin),
     form.lst([form.sym('cov.line), form.from_untyped(car(cdr(cdr(toks)))),
     form.FAtom(ast.CInt(tokenizer.line_of(car(cdr(toks)), off)))]),
-    form])
+    f])
   }
 }
 
@@ -552,8 +552,8 @@ fn prepend_all(forms : List(form.Form), acc : List(form.Form)) -> List(form.Form
   else { prepend_all(cdr(forms), cons(car(forms), acc)) }
 }
 
-fn wrap_single(form : form.Form, pos : Int) -> Steps {
-  Steps(cons(form, nil), pos)
+fn wrap_single(f : form.Form, pos : Int) -> Steps {
+  Steps(cons(f, nil), pos)
 }
 
 fn parse_param_list(toks, pos) -> Steps {
@@ -1032,16 +1032,16 @@ fn parse_block_forms(toks, pos, acc : List(form.Form)) -> Steps {
     Steps(reverse_list(acc), p)
   } else {
     let fr = parse_form(toks, p)
-    let form = step_v(fr)
+    let parsed = step_v(fr)
     let p2 = skip_semi(toks, step_p(fr))
     // use x <- expr desugars by wrapping the REST of the block in a lambda,
     // which is only possible at block start. A use mid-block (or in any
     // position parsed through parse_block_forms) cannot be desugared, so
     // reject it instead of leaking the internal use-binding form.
-    if is_use_form(form) == 1 {
+    if is_use_form(parsed) == 1 {
       error_steps("use must be the first statement of a block (use x <- expr)", p2)
     } else {
-      parse_block_forms(toks, p2, cons(cov_tag(toks, p, form), acc))
+      parse_block_forms(toks, p2, cons(cov_tag(toks, p, parsed), acc))
     }
   }
 }

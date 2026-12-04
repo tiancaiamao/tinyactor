@@ -122,6 +122,10 @@ is_skipped() {
 NEGATIVE_KINDS='
 *-module-errors.ta;log;module not found|invalid module name;log;rejected at import resolution;expected import-resolution rejection;expected module-not-found rejection
 *-parse-errors.ta;line;error:;line;rejected with error message;expected error rejection;expected error rejection
+# scope-errors (hygiene etc.) must sit above *-errors.ta: its rejections are
+# driver/module-level (line 1 has no "type error" header), and the broader
+# glob would otherwise claim the file first.
+*-scope-errors.ta;line;error:;line;rejected by compiler;expected compiler rejection;expected compiler rejection
 *-errors.ta;line;type error|parse error;log;rejected by compiler;expected compiler rejection;expected compiler rejection
 '
 

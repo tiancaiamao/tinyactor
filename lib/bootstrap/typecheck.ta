@@ -193,19 +193,35 @@ type TcError {
   // ADT 当"再导出"，tag 是 B 的、值是 A 的）。必须编译期报错：lower 只会
   // 按拼写的 tag 发射测试，运行期静默落到兜底臂。
   TcForeignCtor(ctx : List(Symbol), tname : Symbol, name : Symbol, owner : Symbol)
+  // 字段读 `p.x`（issue #527）：前缀的类型不是声明过的单构造子记录（未注
+  // 解的参数是 tvar，int 之类是基型），编译期定位不到槽位。
+  TcFieldType(ctx : List(Symbol), expr : Symbol, t : Ty)
+  // 字段读落在多构造子 ADT 上：哪个槽位取决于运行期的 tag，编译期无法
+  // 就地展开 —— 先 match 解构再读。
+  TcFieldMulti(ctx : List(Symbol), tname : Symbol)
+  // 同一个点分名被两种记录布局使用（同名参数绑了两个不同类型）：槽位表
+  // 按名字索引，冲突时不报就会静默取错槽。
+  TcFieldClash(name : Symbol)
 }
 
-type Subst { Subst(buckets : List(List(TvBind)), errors : List(TcError)) }
+type Subst { Subst(buckets : List(List(TvBind)), errors : List(TcError),
+  fslots : List(FSlot)) }
 
 fn subst_buckets(s : Subst) -> List(List(TvBind)) {
   match s {
-    Subst(buckets, _) -> buckets
+    Subst(buckets, _, _) -> buckets
   }
 }
 
 fn subst_errors(s : Subst) -> List(TcError) {
   match s {
-    Subst(_, errors) -> errors
+    Subst(_, errors, _) -> errors
+  }
+}
+
+fn subst_fslots(s : Subst) -> List(FSlot) {
+  match s {
+    Subst(_, _, fslots) -> fslots
   }
 }
 
@@ -220,11 +236,11 @@ fn ctx_push(ctx : List(Symbol), detail : Symbol) -> List(Symbol) {
 
 // add_error(s, e) — 记下一条诊断（最新的在前，报告顺序即构造顺序的逆序）。
 fn add_error(s : Subst, e : TcError) -> Subst {
-  Subst(subst_buckets(s), cons(e, subst_errors(s)))
+  Subst(subst_buckets(s), cons(e, subst_errors(s)), subst_fslots(s))
 }
 
 // empty_subst() — 空替换（32 桶）。唯一的「从零开始」入口。
-pub fn empty_subst() -> Subst { Subst(make_buckets(32), nil) }
+pub fn empty_subst() -> Subst { Subst(make_buckets(32), nil, nil) }
 
 fn make_buckets(n : Int) -> List(List(TvBind)) {
   if n == 0 { nil }
@@ -269,7 +285,7 @@ fn tv_get(s : Subst, id : Int) -> option.Option(Ty) {
 fn tv_put(s : Subst, id : Int, t : Ty) -> Subst {
   let buckets = subst_buckets(s)
   let i = bucket_index(id)
-  Subst(bucket_set(buckets, i, cons(TvBind(id, t), bucket_ref(buckets, i))), subst_errors(s))
+  Subst(bucket_set(buckets, i, cons(TvBind(id, t), bucket_ref(buckets, i))), subst_errors(s), subst_fslots(s))
 }
 
 // Fresh — 「一个新的类型变量 + 下一个计数器」：fresh / instantiate 的产出。
@@ -854,15 +870,25 @@ fn infer_expr(expr : form.Form, env : List(EnvEntry), s : Subst, counter : Int, 
         ast.CSym(name) -> {
           match env_find(env, name) {
             option.None -> {
-              // Unbound — undefined variable (issue #81). Every let-bound
-              // name in the enclosing body is pre-registered in env by
-              // collect_let_bindings before inference, so a name missing
-              // here has no binding at all (not a param, not a let, not a
-              // builtin/outer define). Record a TcUndefinedVar and keep
-              // inferring with a fresh tvar so multiple errors surface in
-              // one pass.
-              let fv = fresh(counter, level)
-              Inferred(fresh_ty(fv), add_error(s, TcUndefinedVar(name, ctx)), fresh_counter(fv))
+              // Unbound — but a dotted name may still be a field read
+              // (`p.x`, issue #527): resolve the prefix and the declared
+              // field table. None here means the prefix itself has no
+              // binding either — keep the plain undefined-variable report
+              // so a misspelled prefix still reads as E0002.
+              match infer_field_read(name, env, s, counter, level, ctx) {
+                option.Some(r) -> r
+                option.None -> {
+                  // Unbound — undefined variable (issue #81). Every let-bound
+                  // name in the enclosing body is pre-registered in env by
+                  // collect_let_bindings before inference, so a name missing
+                  // here has no binding at all (not a param, not a let, not a
+                  // builtin/outer define). Record a TcUndefinedVar and keep
+                  // inferring with a fresh tvar so multiple errors surface in
+                  // one pass.
+                  let fv = fresh(counter, level)
+                  Inferred(fresh_ty(fv), add_error(s, TcUndefinedVar(name, ctx)), fresh_counter(fv))
+                }
+              }
             }
             option.Some(entry) -> {
               let inst = instantiate(entry_scheme(entry), counter, level)
@@ -1328,6 +1354,129 @@ fn label_of_slot(slot : Int, labels : List(LabelSlot)) -> option.Option(Symbol) 
   }
 }
 
+// ============================================================
+// 字段读 `p.x`（issue #527）
+//
+// 点分原子在 env 里查不到时（builtin 承诺、模块限定引用都不是它），最后一
+// 种读法是字段读。槽位在编译期就要定死（lower 出 (tuple-ref p slot)），所以
+// 只对能解析到**唯一构造子**的声明类型开放；推断出的槽位记进 subst（随替
+// 换表一路上行），driver 在 typecheck 之后据表把原子位置化。
+// ============================================================
+
+// DottedName — 点分名的两段：前缀与字段。按**最后一个**点切分，链式读
+// `p.q.x` 的前缀还是点分名，交给递归。
+type DottedName { DottedName(pfx : Symbol, field : Symbol) }
+
+pub fn dotted_pfx(d : DottedName) -> Symbol { match d { DottedName(p, _) -> p } }
+fn dotted_field(d : DottedName) -> Symbol { match d { DottedName(_, f) -> f } }
+
+// last_dot_idx(s, i, acc) — 串里最后一个 '.' 的下标，没有则 -1。（driver.ta
+// 已有 2 参的 last_dot，两边合成一个程序，这里换名避免 E0006。）
+fn last_dot_idx(s : String, i : Int, acc : Int) -> Int {
+  if i >= str.length(s) {
+    acc
+  } else {
+    if str.substr(s, i, 1) == "." { last_dot_idx(s, i + 1, i) } else { last_dot_idx(s, i + 1, acc) }
+  }
+}
+
+pub fn split_dotted(name : Symbol) -> option.Option(DottedName) {
+  let s = str.sym_to_str(name)
+  let dot = last_dot_idx(s, 0, -1)
+  if dot <= 0 {
+    option.None
+  } else {
+    option.Some(DottedName(str.to_sym(str.substr(s, 0, dot)),
+    str.to_sym(str.substr(s, dot + 1, str.length(s) - dot - 1))))
+  }
+}
+
+// infer_field_prefix(pfx, ...) — 前缀的类型：绑定即实例化；本身是点分名就
+// 递归（`p.q.x` 的 `p.q`）；都不是 → None，整条名字退回 undefined variable
+// （拼错的前缀维持 E0002 的老报法）。
+fn infer_field_prefix(pfx : Symbol, env : List(EnvEntry), s : Subst, counter : Int,
+level : Int, ctx : List(Symbol)) -> option.Option(Inferred) {
+  match env_find(env, pfx) {
+    option.Some(entry) -> {
+      let inst = instantiate(entry_scheme(entry), counter, level)
+      option.Some(Inferred(fresh_ty(inst), s, fresh_counter(inst)))
+    }
+    option.None -> {
+      match split_dotted(pfx) {
+        option.None -> option.None
+        option.Some(_) -> infer_field_read(pfx, env, s, counter, level, ctx)
+      }
+    }
+  }
+}
+
+// infer_field_read(name, ...) -> Option(Inferred)
+// `p.x` 的类型：前缀解析到单构造子记录就取声明的字段类型并记槽位；前缀
+// 无绑定 → None（调用方维持原报错）。其余每一步失败都记一条 E0007 并以
+// fresh tvar 收场，一趟报多处。
+fn infer_field_read(name : Symbol, env : List(EnvEntry), s : Subst, counter : Int,
+level : Int, ctx : List(Symbol)) -> option.Option(Inferred) {
+  match split_dotted(name) {
+    option.None -> option.None
+    option.Some(dn) -> {
+      match infer_field_prefix(dotted_pfx(dn), env, s, counter, level, ctx) {
+        option.None -> option.None
+        option.Some(rp) -> option.Some(field_read_type(name, dotted_field(dn),
+        apply_subst(inf_ty(rp), inf_s(rp)), env, inf_s(rp), inf_c(rp), level, ctx))
+      }
+    }
+  }
+}
+
+// field_read_type(name, field, pt, ...) — 前缀类型已定，查声明取字段类型 +
+// 槽位。三种失败各记一条：前缀类型不是声明过的记录（TcFieldType）、记录有
+// 多个构造子（TcFieldMulti，先 match）、声明里没有这个字段
+// （TcLabelUnknown，与标签构造共用文案：「'Point' has no field 'x'」）。
+fn field_read_type(name : Symbol, field : Symbol, pt : Ty, env : List(EnvEntry),
+s : Subst, counter : Int, level : Int, ctx : List(Symbol)) -> Inferred {
+  let tname = ty_name(pt)
+  match type_field_tables(tname, env) {
+    option.None -> {
+      let fv = fresh(counter, level)
+      Inferred(fresh_ty(fv), add_error(s, TcFieldType(ctx, name, pt)), fresh_counter(fv))
+    }
+    option.Some(tables) -> {
+      if list.length(tables) != 1 {
+        let fv = fresh(counter, level)
+        Inferred(fresh_ty(fv), add_error(s, TcFieldMulti(ctx, tname)), fresh_counter(fv))
+      } else {
+        match slot_of_label(vt_labels(car(tables)), field) {
+          option.None -> {
+            let fv = fresh(counter, level)
+            Inferred(fresh_ty(fv), add_error(s, TcLabelUnknown(ctx, tname, field)), fresh_counter(fv))
+          }
+          option.Some(slot) -> {
+            // 字段类型 = 构造子箭头的第 slot 个参数（1 基）；构造子不在 env
+            // （不该发生）时退 fresh，槽位记录照旧 —— 位置化不靠它。
+            let fr = match ctor_binding(vt_name(car(tables)), env) {
+              option.Some(cb) -> {
+                let ci = instantiate(entry_scheme(cb), counter, level)
+                let params = arrow_params(fresh_ty(ci))
+                if slot <= list.length(params) {
+                  Inferred(apply_subst(list.nth(params, slot - 1), s), s, fresh_counter(ci))
+                } else {
+                  let fv = fresh(fresh_counter(ci), level)
+                  Inferred(fresh_ty(fv), s, fresh_counter(fv))
+                }
+              }
+              option.None -> {
+                let fv = fresh(counter, level)
+                Inferred(fresh_ty(fv), s, fresh_counter(fv))
+              }
+            }
+            Inferred(inf_ty(fr), add_field_slot(inf_s(fr), name, slot, tname), inf_c(fr))
+          }
+        }
+      }
+    }
+  }
+}
+
 // record_slots(name, assigns, labels, s, ctx, seen) -> RecordSlots
 // slotted = 源序的 SlotBox 表。An assign is a proper 2-list (label expr) —
 // dotted would put an expression in a cdr, which every generic form walker
@@ -1763,8 +1912,8 @@ fn collect_let_bindings(forms : List(form.Form)) -> List(Symbol) {
 // collect_let_binding(form : form.Form) -> list of let-bound symbols
 // 「这个形式绑定谁」：(let name val rest...) 给出 name 与 rest 里的绑定；
 // 其它复合形式扫它自己的元素（每个元素都当一个形式看）。
-fn collect_let_binding(form : form.Form) -> List(Symbol) {
-  match form {
+fn collect_let_binding(f : form.Form) -> List(Symbol) {
+  match f {
     form.FList(items) -> {
       if form.is_sym(form.nth(items, 0), 'let) {
         cons(form.sym_at(form.nth(items, 1)), collect_let_bindings(cdr(cdr(items))))
@@ -4640,6 +4789,35 @@ fn collect_errors(s : Subst) -> List(TcError) {
   subst_errors(s)
 }
 
+// FSlot — 字段读的槽位记录（issue #527）：`p.x` 这个点分名推断出的槽位与
+// 布局。随 subst 一起上行，driver 在 typecheck 之后用它把 `p.x` 原子位置化
+// 成 (tuple-ref p slot)。键是整个点分名 —— 局部绑定不与模块别名同名（卫生
+// 规则），同文件里同名前缀只能有一种布局，名字即坐标。
+type FSlot { FSlot(name : Symbol, slot : Int, tname : Symbol) }
+
+pub fn fslot_slot(f : FSlot) -> Int { match f { FSlot(_, slot, _) -> slot } }
+pub fn fslot_name(f : FSlot) -> Symbol { match f { FSlot(name, _, _) -> name } }
+pub fn fslot_tname(f : FSlot) -> Symbol { match f { FSlot(_, _, tname) -> tname } }
+
+// add_field_slot(s, name, slot, tname) — 记一条槽位；同一名字已在案且槽位
+// 不同即冲突（E0007）：不同布局同名并存会取错槽，静默算错比报错糟。
+pub fn add_field_slot(s : Subst, name : Symbol, slot : Int, tname : Symbol) -> Subst {
+  match fslot_find(subst_fslots(s), name) {
+    option.None -> Subst(subst_buckets(s), subst_errors(s), cons(FSlot(name, slot, tname), subst_fslots(s)))
+    option.Some(f) -> if fslot_slot(f) == slot { s } else { add_error(s, TcFieldClash(name)) }
+  }
+}
+
+fn fslot_find(fs : List(FSlot), name : Symbol) -> option.Option(FSlot) {
+  match fs {
+    nil -> option.None
+    cons(f, rest) -> if fslot_name(f) == name { option.Some(f) } else { fslot_find(rest, name) }
+  }
+}
+
+// prog_fslots(p) — 一趟推断累计的全部字段读槽位（driver 的位置化通道）。
+pub fn prog_fslots(p : Prog) -> List(FSlot) { subst_fslots(prog_s(p)) }
+
 pub fn count_errors(result : Prog) -> Int {
   list.length(collect_errors(prog_s(result)))
 }
@@ -4664,6 +4842,9 @@ pub fn tc_ctx(e : TcError) -> List(Symbol) {
     TcNonExhPartial(ctx, _, _) -> ctx
     TcUnknownCtor(ctx, _, _) -> ctx
     TcForeignCtor(ctx, _, _, _) -> ctx
+    TcFieldType(ctx, _, _) -> ctx
+    TcFieldMulti(ctx, _) -> ctx
+    TcFieldClash(_) -> nil
   }
 }
 
