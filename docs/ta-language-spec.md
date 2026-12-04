@@ -713,7 +713,7 @@ Int 和 Float 是完全不同的类型，任何运算符都不做隐式转换：
 |------|------|------|
 | `spawn(f)` | `Pid` 返回 | 新进程运行 `f`，返回 Pid。`f` 必须是**零参闭包**——直接传顶层函数名（`worker`，§8.1）或闭包（`fn { server(cfg) }`，可捕获初值）。传其它任何值（含符号 `'worker`、函数**调用结果** `worker("a")`——TA 没有部分应用）运行期死 `spawn on non-closure`。**注解里写不出「零参函数」**：`fn -> Pid`、`fn() -> Pid` 都是语法错误（§6.2），也没有 `forall` 语法——内部类型 `forall(a, a -> Pid)` 对任何值通过检查，所以高阶参数注解只写具体箭头形（如 `Int -> Pid`）或不写 |
 | `send(pid, msg)` | `Pid -> 'a -> 'b` | 异步投递任何值 |
-| `recv()` | `'a` | 阻塞，FIFO 取下一条（§8.2：穷尽性检查规则见 §5.3.2） |
+| `recv()` | `'a` | 阻塞，FIFO 取**下一条**，不按类型/发送者**过滤**（硬规则与用法见 §8.2；穷尽性检查规则见 §5.3.2） |
 | `recv_after(ms)` | `Int -> 'a` | 至多等 ms 毫秒，超时返回 nil，邮箱不动 |
 | `receive { … }` | 见 §8.2 | 选择性接收 |
 | `self()` | `Pid` | 自身 Pid |
@@ -736,9 +736,43 @@ fn main() {
 
 ### 8.2 recv 与 receive
 
+**`recv()` 取邮箱中的下一条消息——不按类型、不按发送者过滤**（严格 FIFO）。
+同一 actor 的邮箱里可能混着多个请求方的消息，裸 `recv()` 会把无关消息当
+回复消费掉：真正的请求方永远等不到响应，表现为挂死。语言行为本身是对的，
+选择性接收由 `receive` 承担，缺的只是使用纪律：
+
+**硬规则：请求-回复一律用带标签的消息类型 + 选择性接收；裸 `recv()` 只允许
+在「该 actor 邮箱内容完全可控」的场景**（如专职 box actor 的内部循环）。
+例外：邮箱中可能出现含 `Resource` 的消息（如回复本身是 buffer/process 句柄）
+时不得照搬本条——Resource 不得走 selective receive（§8.5），只能先把邮箱
+约束到完全可控，再裸 `recv()`：
+
+```ta
+type GetReq { GetReq(from) }
+type GetReply { GetReply(t) }
+
+fn box(state) {                      // 专职 actor：邮箱只有 GetReq，裸 recv 安全
+  match recv() {
+    GetReq(from) -> {
+      send(from, GetReply(state))
+      box(state)
+    }
+    _ -> box(state)
+  }
+}
+
+fn client(box_pid) {                 // 邮箱可能混有别的 actor 的消息 → 必须用 receive
+  send(box_pid, GetReq(self()))
+  receive {
+    GetReply(t) -> t                 // 跳过无关消息，只等 GetReply
+  }
+}
+```
+
 ```ta
 fn handler() {
   // recv：严格 FIFO。符号消息不约束类型 → 漏臂无检查、静默 nil（§5.3.2）
+
   match recv() {
     'ping -> print("ping")
     'pong -> print("pong")

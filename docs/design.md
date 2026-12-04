@@ -18,7 +18,7 @@
 |--------|------|------|
 | 并发模型 | 纯 Actor（spawn/send/recv） | 归属清晰，GC 隔离完美，channel 可用 actor 模拟 |
 | 消息类型 | int, symbol, pair, pid, string, bytes | 覆盖实用场景 |
-| recv 语义 | FIFO，selective matching | |
+| recv 语义 | FIFO，selective matching。裸 `recv` 不过滤、取下一条；请求-回复用带标签消息 + `receive`，见语言规范 §8.2 | |
 | 进程死亡感知 | monitor（单向通知） | 比 link 简单，supervisor 可在之上构建 |
 | GC | Per-process semispace copying | ~80 行 runtime，进程独立 stop-the-world |
 | 调度 | 多线程 M:N（work-stealing） | 多核并行，reduction counting 防饥饿 |

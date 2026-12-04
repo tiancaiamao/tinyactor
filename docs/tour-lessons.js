@@ -202,7 +202,7 @@ const LESSONS = [
     "id": "send-recv",
     "section": "Actors",
     "title": "send / recv 消息",
-    "text": "send(pid, msg) 异步发送消息，recv() 阻塞接收下一条消息，邮箱是 FIFO 队列。消息可以是任何普通值：整数、字符串、ADT 值（元组），甚至 pid 本身（C 模块的 Resource 例外，它按归属移交给接收方，有额外的传递限制）。这里进程给自己发一条消息再收回来。",
+    "text": "send(pid, msg) 异步发送消息，recv() 阻塞接收下一条消息，邮箱是 FIFO 队列。消息可以是任何普通值：整数、字符串、ADT 值（元组），甚至 pid 本身（C 模块的 Resource 例外，它按归属移交给接收方，有额外的传递限制）。注意 recv() 不过滤：邮箱可能混有多个请求方消息时，请求-回复要用带标签消息 + 选择性接收 receive（硬规则见语言规范 §8.2）。这里进程给自己发一条消息再收回来。",
     "code": "fn main() {\n  send(self(), 42)\n  print(recv())\n}",
     "expected": "42"
   },
