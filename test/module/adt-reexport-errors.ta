@@ -1,7 +1,7 @@
 // adt-reexport-errors.ta — 经"再导出"模块 B 写 A.Data 的模式曾经 typecheck
 // 通过、运行期静默落到 `_ ->`（issue #523）。现在必须在编译期指出构造子
 // 声明在哪个类型/模块上。
-// expect: constructor 'adt-reexport-b.Data' is declared by 'adt-reexport-b.Data', not by the matched type 'adt-reexport-a.Data'
+// expect: constructor 'adt-reexport-b.Data' belongs to type 'adt-reexport-b.Data', not to the matched type 'adt-reexport-a.Data'
 import "tinyactor:test/module/helpers/adt-reexport-a"
 import "tinyactor:test/module/helpers/adt-reexport-b"
 

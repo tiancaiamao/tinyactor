@@ -3380,10 +3380,12 @@ fn missing_variants(variants, used) {
 // The names are therefore checked here, where the scrutinee's variant list
 // is already in hand.
 //
-// Not covered on purpose: a constructor borrowed from another ADT
-// (`match (c : Color2) { Blue -> ... }`) still passes, because `Blue` is
-// declared somewhere. That is issue #442's ground (pattern binders are not
-// unified with the scrutinee's field types).
+// Only top-level arm constructors are checked: a constructor borrowed from
+// another ADT (`match (c : Color2) { Blue -> ... }`) is now rejected by
+// `foreign_ctor` as `TcForeignCtor`. Constructors hidden in nested
+// sub-patterns are still unchecked — they name their own types' constructors
+// (issue #442's ground: pattern binders are not unified with the scrutinee's
+// field types).
 
 // pat_ctor_names(pat : form.Form) -> List(Symbol): every constructor-shaped
 // name the pattern mentions, at any depth.
@@ -3556,15 +3558,6 @@ fn unknown_ctor_name(names : List(Symbol), variants : List(Symbol), env : List(E
   }
 }
 
-// ctor_owner(c, env) -> the type whose declaration introduces c, or nil when
-// no constructor binding explains the name.
-fn ctor_owner(c : Symbol, env : List(EnvEntry)) -> Symbol {
-  match ctor_binding(c, env) {
-    option.None -> nil
-    option.Some(binding) -> ctor_result_name(entry_scheme(binding))
-  }
-}
-
 // foreign_ctor(arms, tname, variants, env) -> first top-level constructor that
 // is declared, but by a different ADT than the match scrutinee. Such an arm
 // can never match: lowering tests the constructor's own tag, so with a
@@ -3580,7 +3573,7 @@ fn foreign_ctor(arms : List(form.Form), tname : Symbol, variants : List(Symbol),
     } else if sym_in_list(c, variants) == 1 {
       foreign_ctor(cdr(arms), tname, variants, env)
     } else {
-      let owner = ctor_owner(c, env)
+      let owner = ctor_adt_name(c, env)
       if null?(owner) || owner == tname {
         foreign_ctor(cdr(arms), tname, variants, env)
       } else {
@@ -3610,7 +3603,7 @@ fn check_exhaustive(scrut_name : Symbol, arms : List(form.Form), env : List(EnvE
     } else {
       let foreign = foreign_ctor(arms, tname, variants, env)
       if null?(foreign) == false {
-        add_error(s, TcForeignCtor(ctx, tname, foreign, ctor_owner(foreign, env)))
+        add_error(s, TcForeignCtor(ctx, tname, foreign, ctor_adt_name(foreign, env)))
       } else {
         check_variants_covered(arm_ctor_coverage(arms, env), variants, tname, ctx, s)
       }

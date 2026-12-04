@@ -1931,8 +1931,8 @@ fn tc_error_line(err : typecheck.TcError, loc, detail, disp : List(typecheck.Dis
       let owner_s = str.sym_to_str(typecheck.disp_member(owner, disp))
       let tname_s = str.sym_to_str(typecheck.disp_member(tname, disp))
       let msg = str.concat("constructor '", str.concat(cname_s,
-      str.concat("' is declared by '", str.concat(owner_s,
-      str.concat("', not by the matched type '", str.concat(tname_s, "'"))))))
+      str.concat("' belongs to type '", str.concat(owner_s,
+      str.concat("', not to the matched type '", str.concat(tname_s, "'"))))))
       str.concat("  [E0005] ", str.concat(loc, with_detail(detail, msg)))
     }
     typecheck.TcDuplicate(dname) -> {
