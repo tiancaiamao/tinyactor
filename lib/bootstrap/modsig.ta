@@ -49,6 +49,8 @@ import "tinyactor:lib/str"
 import "tinyactor:lib/file"
 import "tinyactor:lib/bootstrap/kl" as kl
 import "tinyactor:lib/bootstrap/form"
+import "tinyactor:lib/bootstrap/ast" as ast
+import "tinyactor:lib/option"
 import "tinyactor:lib/bootstrap/typecheck" as typecheck
 import "tinyactor:lib/vm"
 import "tinyactor:lib/result"
@@ -128,8 +130,15 @@ fn parse_int_signed(tok) {
 // Cache entry read/write
 // ============================================================
 
+// sig_name: escape the two path-significant characters so an entry always
+// lands directly in cachedir; distinct escapes keep different module names
+// from colliding.
+fn sig_name(name) {
+  str.replace(str.replace(name, ":", "%3A"), "/", "%2F")
+}
+
 pub fn sig_path(cachedir, name, key) {
-  str.concat(cachedir, str.concat("/", str.concat(name,
+  str.concat(cachedir, str.concat("/", str.concat(sig_name(name),
   str.concat("-", str.concat(str.from_int(key), ".sig")))))
 }
 
@@ -242,12 +251,15 @@ fn sig_load_exports(text, body, srclen, sighash_hdr) {
 
 // sig_store(cachedir, name, key, source, etext, sighash) -> int (write rc)
 pub fn sig_store(cachedir, name, key, source, etext, sighash) {
-  file.mkdir_p(cachedir)
-  let header = str.concat("TASIG5 ",
-  str.concat(str.from_int(str.length(source)),
-  str.concat(" ", str.concat(str.from_int(sighash), "\n"))))
-  let body = str.concat(source, str.concat("\n", str.concat(etext, "\n")))
-  file.write(sig_path(cachedir, name, key), str.concat(header, body))
+  if file.mkdir_p(cachedir) != 1 {
+    0
+  } else {
+    let header = str.concat("TASIG5 ",
+    str.concat(str.from_int(str.length(source)),
+    str.concat(" ", str.concat(str.from_int(sighash), "\n"))))
+    let body = str.concat(source, str.concat("\n", str.concat(etext, "\n")))
+    file.write(sig_path(cachedir, name, key), str.concat(header, body))
+  }
 }
 
 // ============================================================
@@ -271,38 +283,21 @@ pub fn unit_bindings(ownforms, mod, env, acc) {
   if null?(ownforms) {
     acc
   } else {
-    let f = car(ownforms)
-    if cons?(f) == false {
-      unit_bindings(cdr(ownforms), mod, env, acc)
+    let items = form.items(car(ownforms))
+    let head = form.nth(items, 0)
+    let rest = unit_bindings(cdr(ownforms), mod, env, acc)
+    if form.is_sym(head, 'define_pub) || form.is_sym(head, 'define) {
+      let name = form.sym_at(form.nth(form.items(form.nth(items, 1)), 0))
+      def_binding(mod, name, env, rest)
+    } else if form.is_sym(head, 'const) {
+      def_binding(mod, form.sym_at(form.nth(items, 1)), env, rest)
+    } else if form.is_sym(head, 'type) {
+      // 类型名本身也要进签名：'typedecl 条目是 match 穷尽性检查的索引。
+      let name = form.sym_at(form.nth(items, 1))
+      ctor_bindings(form.items(form.nth(items, 2)), env,
+      def_binding_val(name, env, rest))
     } else {
-      let head = car(f)
-      if head == 'define_pub {
-        let base = car(car(cdr(f)))
-        unit_bindings(cdr(ownforms), mod, env,
-        def_binding(mod, base, env, acc))
-      } else {
-        if head == 'define {
-          let base = car(car(cdr(f)))
-          unit_bindings(cdr(ownforms), mod, env,
-          def_binding(mod, base, env, acc))
-        } else {
-          if head == 'const {
-            let base = car(cdr(f))
-            unit_bindings(cdr(ownforms), mod, env,
-            def_binding(mod, base, env, acc))
-          } else {
-            if head == 'type {
-              // 类型名本身也要进签名：'typedecl 条目（类型名 -> 变体表）是
-              // match 穷尽性检查的索引，跨单元也必须能查到（issue #462）。
-              let variants = cdr(cdr(cdr(f)))
-              unit_bindings(cdr(ownforms), mod, env,
-              ctor_bindings(variants, env, def_binding_val(car(cdr(f)), env, acc)))
-            } else {
-              unit_bindings(cdr(ownforms), mod, env, acc)
-            }
-          }
-        }
-      }
+      rest
     }
   }
 }
@@ -334,8 +329,13 @@ fn ctor_bindings(variants, env, acc) {
   if null?(variants) {
     acc
   } else {
-    let v = car(variants)
-    let cname = if car(v) == 'quote { car(cdr(v)) } else { car(v) }
+    let items = form.items(car(variants))
+    let head = form.nth(items, 0)
+    let cname = if form.is_sym(head, 'quote) {
+      form.sym_at(form.nth(items, 1))
+    } else {
+      form.sym_at(head)
+    }
     ctor_bindings(cdr(variants), env, def_binding_val(cname, env, acc))
   }
 }
@@ -352,31 +352,27 @@ pub fn unit_dep_names(ownforms, self, acc) {
   if null?(ownforms) {
     rev(acc, nil)
   } else {
-    let f = car(ownforms)
-    if cons?(f) {
-      if car(f) == 'import {
-        // the import form's module name is a STRING (parser output), used
-        // as-is — sym_to_str on a string would return nil
-        let name = car(cdr(f))
-        if name == self {
-          unit_dep_names(cdr(ownforms), self, acc)
-        } else {
-          if vm.is_builtin_module(name) {
-            unit_dep_names(cdr(ownforms), self, acc)
-          } else {
-            if dep_in(name, acc) {
-              unit_dep_names(cdr(ownforms), self, acc)
-            } else {
-              unit_dep_names(cdr(ownforms), self, cons(name, acc))
-            }
-          }
-        }
+    let items = form.items(car(ownforms))
+    let acc2 = if form.is_sym(form.nth(items, 0), 'import) {
+      // the import form's module name is a STRING (parser output), used
+      // as-is — sym_to_str on a string would return nil
+      let name = form_str(form.nth(items, 1))
+      if name == self || vm.is_builtin_module(name) || dep_in(name, acc) {
+        acc
       } else {
-        unit_dep_names(cdr(ownforms), self, acc)
+        cons(name, acc)
       }
     } else {
-      unit_dep_names(cdr(ownforms), self, acc)
+      acc
     }
+    unit_dep_names(cdr(ownforms), self, acc2)
+  }
+}
+
+fn form_str(f) {
+  match f {
+    form.FAtom(ast.CStr(s)) -> s
+    _ -> ""
   }
 }
 
@@ -405,11 +401,9 @@ fn dep_key_text(dep_pairs) {
   }
 }
 
-fn alist_assoc(key, lst) {
-  if null?(lst) {
-    nil
-  } else {
-    if car(car(lst)) == key { car(lst) }
-    else { alist_assoc(key, cdr(lst)) }
+fn alist_assoc(key, env) {
+  match typecheck.env_find(env, key) {
+    option.Some(e) -> e
+    option.None -> nil
   }
 }
