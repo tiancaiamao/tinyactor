@@ -24,6 +24,8 @@
  *   str.from_float(f)    -> String
  *   str.from_base(s, b)  -> Int   (-1 on bad base/digit)
  *   str.to_base(n, b)    -> String ("" on bad base)
+ *   str.char_length(s)   -> Int   (rune count: continuation bytes don't count)
+ *   str.char_slice(s,st,n) -> String (rune-indexed slice; "" on bad range)
  *
  * Registration follows the buffer-module lazy-dylib convention (see
  * lib/buffer.c): the primitives are declared with bare names and
@@ -39,12 +41,13 @@
  * available without `import str` and are deliberately not redeclared in
  * lib/str.ta (an external-fn signature would shadow the precise promise).
  *
- * ASCII scope (v1): strings are byte arrays and "codepoint" counts are
- * byte counts. Everything below that transforms or measures characters
- * (trim/upper/lower/pad, empty-sep split) works on the ASCII range only
- * — bytes >= 0x80 pass through unchanged (upper/lower) or count as one
- * codepoint each (pad/length). Full UTF-8 semantics are deferred to the
- * planned unicode module.
+ * Byte semantics (v1): strings are byte arrays and the primitives below
+ * that transform or measure "characters" (char_at/length/substr,
+ * trim/upper/lower/pad, empty-sep split) work on bytes — the ASCII range
+ * for case mapping (bytes >= 0x80 pass through unchanged or count as one
+ * codepoint each in pad/length). The two rune-caliber functions
+ * char_length/char_slice (see below) are the escape hatch for non-ASCII
+ * text; full grapheme/iteration semantics remain out of scope.
  *
  * Semantics of the new functions:
  *   split: non-overlapping left-to-right sep matches; consecutive seps
@@ -73,6 +76,15 @@
  *     magnitude and wraps it into int48 (>= 2^47 wraps negative). No
  *     sign character accepted. Digits are lowercase; from_base also
  *     accepts uppercase. Bad base or bad digit -> -1 / "".
+ *   char_length/char_slice: the rune-caliber pair. A character boundary
+ *     is a byte that is not a UTF-8 continuation byte (0x80..0xBF);
+ *     continuation bytes belong to the preceding boundary. On legal
+ *     UTF-8 this is exactly rune semantics (utf8.RuneCountInString); on
+ *     illegal bytes each leading byte counts 1 and orphan continuation
+ *     bytes attach to the preceding rune. char_length counts boundaries;
+ *     char_slice takes at most n runes from rune `start` — n <= 0 ->
+ *     "", start out of range -> "". A rune index always lands on a rune
+ *     start by construction, so a legal character is never split.
  *
  * GC note: C module callbacks run with the GC gate closed by the VM
  * (do_ccall) and their allocations routed to the chunk arena, so
@@ -719,6 +731,59 @@ static Val str_to_base(VM *vm, Proc *p, Val *args, int nargs) {
     return val_string(p, buf + i, 49 - i);
 }
 
+/* A character boundary in the rune-caliber pair below: any byte that is
+ * not a UTF-8 continuation byte (0x80..0xBF). */
+static inline int is_utf8_cont(unsigned char b) { return (b & 0xC0) == 0x80; }
+
+/* rune count: continuation bytes don't count; each leading byte does. */
+static Val str_char_length(VM *vm, Proc *p, Val *args, int nargs) {
+    if (!val_is_string(args[0]))
+        return val_int(0);
+    HeapString *hs = val_get_string(args[0]);
+    int64_t n = 0;
+    for (int i = 0; i < hs->len; i++)
+        if (!is_utf8_cont((unsigned char)hs->data[i]))
+            n++;
+    return val_int(n);
+}
+
+/* at most n runes from rune `start`; n <= 0 or start out of range -> "".
+ * The rune walk always lands on a rune start, so a legal character is
+ * never split; orphan continuation bytes attach to the preceding rune. */
+static Val str_char_slice(VM *vm, Proc *p, Val *args, int nargs) {
+    if (!val_is_string(args[0]) || !val_is_int(args[1]) || !val_is_int(args[2]))
+        return val_string(p, "", 0);
+    HeapString *hs = val_get_string(args[0]);
+    int64_t start = val_get_int(args[1]);
+    int64_t n = val_get_int(args[2]);
+    if (n <= 0 || start < 0)
+        return val_string(p, "", 0);
+    int64_t i = 0;
+    for (int64_t k = 0; k < start; k++) {
+        if (i >= hs->len)
+            return val_string(p, "", 0);
+        i++;
+        while (i < hs->len && is_utf8_cont((unsigned char)hs->data[i]))
+            i++;
+    }
+    if (i >= hs->len)
+        return val_string(p, "", 0);
+    int64_t end = i;
+    for (int64_t k = 0; k < n && end < hs->len; k++) {
+        end++;
+        while (end < hs->len && is_utf8_cont((unsigned char)hs->data[end]))
+            end++;
+    }
+    int64_t slen = end - i;
+    char *tmp = malloc((size_t)slen);
+    if (!tmp)
+        return val_string(p, "", 0);
+    memcpy(tmp, hs->data + i, (size_t)slen);
+    Val result = val_string(p, tmp, (int)slen);
+    free(tmp);
+    return result;
+}
+
 TaFunc str_funcs[] = {{"char_at", str_char_at, 2},
                       {"chr", str_chr_fn, 1},
                       {"length", str_length, 1},
@@ -746,6 +811,8 @@ TaFunc str_funcs[] = {{"char_at", str_char_at, 2},
                       {"from_float", str_from_float, 1},
                       {"from_base", str_from_base, 2},
                       {"to_base", str_to_base, 2},
+                      {"char_length", str_char_length, 1},
+                      {"char_slice", str_char_slice, 3},
                       {NULL, NULL, 0}};
 
 void vm_load_self(VM *vm) {

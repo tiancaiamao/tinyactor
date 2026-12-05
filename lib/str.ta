@@ -116,3 +116,16 @@ external fn str.to_base(n : Int, base : Int) -> String
 external fn str.index_of_char(s : String, i : Int, c : Int) -> Int
 external fn str.index_of_ctrl(s : String, i : Int) -> Int
 external fn str.cmp(a : String, b : String) -> Int
+
+// rune 口径字符数：UTF-8 续字节（0x80..0xBF）不计数。
+// 合法 UTF-8 下等于 Go 的 utf8.RuneCountInString；非法字节每个前导字节计 1。
+//
+// 命名警示：char_* 前缀在这里指 **rune 口径**，但低层原语 str.char_at(s, i)
+// 返回的是**字节**（按字节下标取字节值）——读作 byte_at。两套口径不要混用；
+// char_at 改名属 breaking change，另案处理。
+external fn str.char_length(s : String) -> Int
+
+// rune 下标截取：从第 start 个字符起取至多 n 个字符；n <= 0 -> ""；
+// start 越界 -> ""。rune 下标按构造必落在字符起点上（见 lib/str.c），
+// 合法 UTF-8 永不切出半个字符；非法字节上的孤儿续字节归前一个字符。
+external fn str.char_slice(s : String, start : Int, n : Int) -> String
