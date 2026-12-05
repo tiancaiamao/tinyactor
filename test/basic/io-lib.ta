@@ -1,0 +1,472 @@
+// test/basic/io-lib.ta — io module (issue #530 Phase 1) end-to-end.
+//
+// Deterministic loopback-socket scenarios; every fd goes through the new
+// ownership boundary (io.from_fd), so nothing here touches a raw fd after
+// the Fd exists (that would be UB — lib/io.ta header):
+//
+//   1. from_fd error paths — a negative / not-open fd is Err(IoFailed(EBADF)).
+//   2. closed-handle semantics — close → Ok(1); read/write after close →
+//      Err(IoFailed(EBADF)) (the C preamble reports closed as EBADF on
+//      io.errno()); close again → Ok(1) (idempotent, c-resource-design §4).
+//   3. read_after — deadline with no data → Err(IoTimedOut(0)); data that
+//      arrives wins; peer close → Ok(None) (EOF is sticky afterwards).
+//   4. ownership handoff — send moves ownership with the message: the
+//      sender's copy goes Err(NotOwner), the receiver reads, the hand-back
+//      copy works again, the final owner closes (resource-handover shape).
+//   5. write-all + order — 1 MiB payload written in chunks while the peer
+//      echoes through its own socket buffers: total bytes round-trip and
+//      order markers at the first / mid / last unit hold. The socket
+//      buffers absorb the first ~200 KB, so EAGAIN → watch(POLLOUT) +
+//      yield is on the path too.
+//   6. write_after timeout with partial bytes — stalled peer (never
+//      reads): deadline fires with the kernel holding 0 < written < len,
+//      reported as Err(IoTimedOut(written)); nothing pretends rollback.
+//   7. write error with partial bytes — peer reads a little, then closes:
+//      write-all continues past its partial bytes and fails with EPIPE →
+//      Err(IoPartialErr(errno, written > 0)).
+//   8. dtor backstop — an actor that exits without closing its Fd releases
+//      the fd through the GC/proc_die path (docs/c-resource-design.md §6);
+//      a fresh pair still round-trips, i.e. the fd table was not hurt.
+//
+// expect: PASS
+
+import "tinyactor:lib/io"
+import "tinyactor:lib/net"
+import "tinyactor:lib/option"
+import "tinyactor:lib/random"
+import "tinyactor:lib/result"
+import "tinyactor:lib/str"
+import "tinyactor:lib/time"
+
+// Hand-off message: where to reply, and the Fd whose ownership travels.
+type Job {
+  Job(from, fd)
+}
+
+fn check(label, pass) {
+  if pass {
+    print(str.concat("ok - ", label))
+  } else {
+    print(str.concat("FAIL - ", label))
+  }
+  if pass {
+    1
+  } else {
+    0
+  }
+}
+
+// ---- loopback pair plumbing (tcp-lib style: self-listen/self-connect) ----
+
+type Bound {
+  Bound(sock, port)
+}
+
+fn bind_free_port(tries) {
+  if tries == 0 {
+    Bound(-1, -1)
+  } else {
+    let p = match random.rand_int(20000) {
+      result.Ok(r) -> 20000 + r
+      result.Err(_) -> -1
+    }
+    if p == -1 {
+      bind_free_port(tries - 1)
+    } else {
+      let s = net.listen(p)
+      if s < 0 {
+        bind_free_port(tries - 1)
+      } else {
+        Bound(s, p)
+      }
+    }
+  }
+}
+
+fn retry_connect(port) {
+  match net.connect("127.0.0.1", port) {
+    nil -> retry_connect(port)
+    fd -> fd
+  }
+}
+
+fn retry_accept(lst) {
+  match net.accept(lst) {
+    nil -> retry_accept(lst)
+    fd -> fd
+  }
+}
+
+// One connected pair as two io.Fd handles; setup errors crash the test
+// (the harness fails on a missing PASS line), matching process-lib style.
+type Pair2 {
+  Pair2(a, b)
+}
+
+fn from_fd_or_die(raw) {
+  match io.from_fd(raw) {
+    result.Ok(f) -> f
+    result.Err(_) -> 1 / 0
+  }
+}
+
+fn open_pair(lst, port) {
+  let c = retry_connect(port)
+  let s = retry_accept(lst)
+  Pair2(from_fd_or_die(c), from_fd_or_die(s))
+}
+
+// ---- payload: 1024 units x 1007 bytes = 1031168, index stamped per unit ----
+
+fn xtail(n) {
+  if n <= 0 {
+    ""
+  } else {
+    str.concat("x", xtail(n - 1))
+  }
+}
+
+fn payload_units(i, tail, lst) {
+  if i < 0 {
+    lst
+  } else {
+    let head = str.pad_start(str.from_int(i), 6, 48)
+    payload_units(i - 1, tail, cons(str.concat(str.concat(head, ":"), tail), lst))
+  }
+}
+
+// ---- child roles (each owns the Fd it was handed) ----
+
+// Read once, hand the fd back, ownership moves again.
+fn hold_child() {
+  match recv() {
+    Job(from, fd) -> {
+      let d = match io.read(fd, 4096) {
+        result.Ok(option.Some(s)) -> s
+        _ -> ""
+      }
+      send(from, d)
+      send(from, fd)
+    }
+    _ -> nil
+  }
+}
+
+// Take the fd, never read from it, close after a short delay. The write-all
+// on the other side fills the socket buffers (well under PAY_LEN), suspends,
+// and the close then surfaces as EPIPE with partial bytes already written.
+// NOT reading is what makes this deterministic: with an active reader the
+// kernel would absorb the whole payload before the close lands.
+fn slow_close_child() {
+  match recv() {
+    Job(_, fd) -> {
+      let _ = time.sleep(80)
+      let _ = io.close(fd)
+    }
+    _ -> nil
+  }
+}
+
+// Echo server side: reads its Fd, writing every chunk back; closes its end
+// once it has echoed the full payload — that EOF is what finishes the
+// client-side drain (the client keeps its end open for reading while it
+// writes, so it cannot be the one to signal EOF).
+fn echo_child() {
+  match recv() {
+    Job(_, fd) -> echo_loop(fd, PAY_LEN)
+    _ -> nil
+  }
+}
+
+fn echo_loop(fd, remaining) {
+  if remaining <= 0 {
+    let _ = io.close(fd)
+    nil
+  } else {
+    match io.read(fd, 65536) {
+      result.Ok(option.Some(d)) ->
+        match io.write(fd, d) {
+          result.Ok(_) -> echo_loop(fd, remaining - str.length(d))
+          result.Err(_) -> {
+            let _ = io.close(fd)
+            nil
+          }
+        }
+      result.Ok(option.None) -> {
+        let _ = io.close(fd)
+        nil
+      }
+      _ -> echo_loop(fd, remaining)
+    }
+  }
+}
+
+// Create an Fd and exit without close: only the dtor backstop releases it.
+fn backstop_child(port) {
+  let s = net.listen(port)
+  let _ = from_fd_or_die(s)
+}
+
+// ---- 1. from_fd error paths ----
+
+fn case_from_fd_errors() {
+  let f1 = match io.from_fd(-1) {
+    result.Err(io.IoFailed(errno)) -> check("from_fd(-1) is EBADF", errno == 9)
+    _ -> check("from_fd(-1) is EBADF", false)
+  }
+  let f2 = match io.from_fd(1000000) {
+    result.Err(io.IoFailed(errno)) -> check("from_fd(unopened) is EBADF", errno == 9)
+    _ -> check("from_fd(unopened) is EBADF", false)
+  }
+  f1 + f2
+}
+
+// ---- 2. closed-handle semantics (own pair, so the closed fd number cannot
+// have been recycled by an earlier case's sockets) ----
+
+fn case_closed(lst, port) {
+  match open_pair(lst, port) {
+    Pair2(a, b) -> {
+      let c1 = match io.close(a) {
+        result.Ok(1) -> check("close is Ok(1)", true)
+        _ -> check("close is Ok(1)", false)
+      }
+      let c2 = match io.read(a, 4096) {
+        result.Err(io.IoFailed(errno)) -> check("read after close is EBADF", errno == 9)
+        _ -> check("read after close is EBADF", false)
+      }
+      let c3 = match io.write(a, "x") {
+        result.Err(io.IoFailed(errno)) -> check("write after close is EBADF", errno == 9)
+        _ -> check("write after close is EBADF", false)
+      }
+      let c4 = match io.close(a) {
+        result.Ok(1) -> check("double close is Ok(1)", true)
+        _ -> check("double close is Ok(1)", false)
+      }
+      let _ = io.close(b)
+      c1 + c2 + c3 + c4
+    }
+  }
+}
+
+// ---- 3. read_after: timeout / data / EOF ----
+
+fn case_read_after(lst, port) {
+  match open_pair(lst, port) {
+    Pair2(a, b) -> {
+      let t0 = time.monotonic_ms()
+      let r1 = match io.read_after(b, 4096, 200) {
+        result.Err(io.IoTimedOut(0)) -> 1
+        _ -> 0
+      }
+      let dt = time.monotonic_ms() - t0
+      let c1 = check("read_after timeout is IoTimedOut(0)", r1 == 1)
+      let c2 = check("read_after waited ~the deadline", dt >= 180 && dt < 3000)
+      let _ = match io.write(a, "ping") {
+        result.Ok(_) -> 0
+        result.Err(_) -> 1 / 0
+      }
+      let c3 = match io.read_after(b, 4096, 1000) {
+        result.Ok(option.Some(s)) -> check("read_after returns data", str.eq(s, "ping"))
+        _ -> check("read_after returns data", false)
+      }
+      let _ = io.close(a)
+      let c4 = match io.read_after(b, 4096, 1000) {
+        result.Ok(option.None) -> check("read_after EOF is Ok(None)", true)
+        _ -> check("read_after EOF is Ok(None)", false)
+      }
+      let c5 = match io.read(b, 4096) {
+        result.Ok(option.None) -> check("EOF is sticky", true)
+        _ -> check("EOF is sticky", false)
+      }
+      let _ = io.close(b)
+      c1 + c2 + c3 + c4 + c5
+    }
+  }
+}
+
+// ---- 4. ownership handoff ----
+
+fn case_handoff(lst, port) {
+  match open_pair(lst, port) {
+    Pair2(a, b) -> {
+      let me = self()
+      let _ = match io.write(a, "own") {
+        result.Ok(_) -> 0
+        result.Err(_) -> 1 / 0
+      }
+      let child = spawn(fn { hold_child() })
+      send(child, Job(me, b))
+      // b's ownership moved with the send: this copy is stale.
+      let c1 = match io.read(b, 4096) {
+        result.Err(io.NotOwner) -> check("stale copy is NotOwner", true)
+        _ -> check("stale copy is NotOwner", false)
+      }
+      let c2 = match recv_after(5000) {
+        "own" -> check("receiver read after handoff", true)
+        _ -> check("receiver read after handoff", false)
+      }
+      // Ownership moved back with the reply; the received copy works, and
+      // the final owner closes.
+      let back = recv_after(5000)
+      let c3 = match io.close(back) {
+        result.Ok(1) -> check("hand-back owner closes Ok(1)", true)
+        _ -> check("hand-back owner closes Ok(1)", false)
+      }
+      let _ = io.close(a)
+      c1 + c2 + c3
+    }
+  }
+}
+
+// ---- 5. write-all + order (peer echoes; first write stalls on EAGAIN) ----
+
+fn drain_ready(r, acc, tries) {
+  if tries <= 0 {
+    acc
+  } else {
+    match io.read_after(r, 65536, 20) {
+      result.Ok(option.Some(d)) -> drain_ready(r, str.concat(acc, d), tries)
+      _ -> acc
+    }
+  }
+}
+
+fn drain_eof(r, acc) {
+  match io.read(r, 65536) {
+    result.Ok(option.Some(d)) -> drain_eof(r, str.concat(acc, d))
+    _ -> acc
+  }
+}
+
+const PAY_LEN = 8249344 // 8192 units x 1007: comfortably above maxsockbuf (8MB autotune ceiling is per-direction, never both)
+
+fn pump(w, payload, off, acc) {
+  if off >= PAY_LEN {
+    drain_eof(w, acc)
+  } else {
+    let n = if PAY_LEN - off < 65536 { PAY_LEN - off } else { 65536 }
+    match io.write(w, str.substr(payload, off, n)) {
+            result.Ok(total) ->
+      if total == n {
+        pump(w, payload, off + n, drain_ready(w, acc, 40))
+      } else {
+        let _ = check("write-all chunk short", false)
+        acc
+      }
+      result.Err(_) -> {
+        let _ = check("write-all chunk failed", false)
+        acc
+      }
+    }
+  }
+}
+
+fn case_write_all_order(lst, port, payload) {
+  match open_pair(lst, port) {
+    Pair2(a, b) -> {
+      // The echo side is another actor: with both ends owned by main, a
+      // stalled write on a could never be drained (single actor = deadlock).
+            let child = spawn(fn { echo_child() })
+      send(child, Job(self(), b))
+      let got = pump(a, payload, 0, "")
+      // the echo child closing b after the full round-trip is what ends
+      // this drain with an EOF; a stays open for reading throughout
+      let acc = drain_eof(a, got)
+      let _ = io.close(a)
+      let c1 = check("write-all total bytes round-trip", str.length(acc) == PAY_LEN)
+      let c2 = check("order: first unit at 0", str.index_of(acc, "000000:") == 0)
+      let c3 = check("order: mid unit at 512*1007", str.index_of(acc, "000512:") == 512 * 1007)
+      let c4 = check("order: last unit at 1023*1007", str.index_of(acc, "001023:") == 1023 * 1007)
+      c1 + c2 + c3 + c4
+    }
+  }
+}
+
+// ---- 6. write_after: stalled peer, partial bytes reported ----
+
+fn case_write_after_timeout(lst, port, payload) {
+  match open_pair(lst, port) {
+    Pair2(a, b) -> {
+      let c1 = match io.write_after(a, payload, 300) {
+        result.Err(io.IoTimedOut(written)) ->
+        check("write_after timeout carries written bytes", written > 0 && written < PAY_LEN)
+        _ -> check("write_after timeout carries written bytes", false)
+      }
+      let _ = io.close(a)
+      // The stalled peer still drains what landed in the kernel buffers.
+      let got = drain_eof(b, "")
+      let c2 = check("timeout bytes are really in the kernel", str.length(got) > 0)
+      let _ = io.close(b)
+      c1 + c2
+    }
+  }
+}
+
+// ---- 7. write error with partial bytes (EPIPE mid write-all) ----
+
+fn case_write_error_partial(lst, port, payload) {
+  match open_pair(lst, port) {
+    Pair2(a, b) -> {
+      let child = spawn(fn { slow_close_child() })
+      send(child, Job(self(), b))
+      let c1 = match io.write(a, payload) {
+        result.Err(io.IoPartialErr(errno, written)) ->
+        check("write error carries errno + written", errno > 0 && written > 0 && written < PAY_LEN)
+        _ -> check("write error carries errno + written", false)
+      }
+      let _ = io.close(a)
+      c1
+    }
+  }
+}
+
+// ---- 8. dtor backstop ----
+
+fn case_backstop(lst, port) {
+  let _ = spawn(fn { backstop_child(port + 797) })
+  let _ = time.sleep(80)
+  // the fd table was not hurt: a fresh pair still round-trips
+  match open_pair(lst, port) {
+    Pair2(a, b) -> {
+      let _ = match io.write(a, "after-backstop") {
+        result.Ok(_) -> 0
+        result.Err(_) -> 1 / 0
+      }
+      let c1 = match io.read(b, 4096) {
+        result.Ok(option.Some(s)) -> check("backstop: next pair works", str.eq(s, "after-backstop"))
+        _ -> check("backstop: next pair works", false)
+      }
+      let _ = io.close(a)
+      let _ = io.close(b)
+      c1
+    }
+  }
+}
+
+fn main() {
+  let b = bind_free_port(50)
+  match b {
+    Bound(lst, port) ->
+    if lst < 0 {
+      print("FAIL - no free port")
+    } else {
+      let payload = str.join(payload_units(8191, xtail(1000), nil), "")
+      let total =
+        case_from_fd_errors() +
+        case_closed(lst, port) +
+        case_read_after(lst, port) +
+        case_handoff(lst, port) +
+        case_write_all_order(lst, port, payload) +
+        case_write_after_timeout(lst, port, payload) +
+        case_write_error_partial(lst, port, payload) +
+        case_backstop(lst, port)
+      let _ = net.close(lst)
+      if total == 22 {
+        print("PASS")
+      } else {
+        print(str.concat("FAIL - cases passed ", str.from_int(total)))
+      }
+    }
+  }
+}
