@@ -213,6 +213,10 @@ type TcError {
   // 同一个点分名被两种记录布局使用（同名参数绑了两个不同类型）：槽位表
   // 按名字索引，冲突时不报就会静默取错槽。
   TcFieldClash(name : Symbol)
+  // 构造子模式里的字面量与字段声明类型不符（issue #562）：lit 是字面量
+  // 原文（true / 1 / "x" / 符号名），t 是字段声明类型。字面量臂按值比较
+  // （#521），类型不符的臂永远匹配不上，只能编译期报。
+  TcPatLiteral(ctx : List(Symbol), lit : Symbol, t : Ty)
 }
 
 type Subst { Subst(buckets : List(List(TvBind)), errors : List(TcError),
@@ -2472,28 +2476,126 @@ fn bind_ctor_fields(pats : List(form.Form), ftypes : List(Ty), penv : List(EnvEn
 }
 
 fn bind_ctor_field(pat : form.Form, ft : Ty, penv : List(EnvEntry), s : Subst, counter : Int, level : Int, ctx : List(Symbol)) -> SubstStep {
+  // 字面量臂先按字段声明类型核对（issue #562）；核对不约束，s0 与 s 只差
+  // 可能多出的一条诊断。
+  let s0 = check_field_literal(pat, ft, s, ctx)
   match pat {
     form.FList(_) -> {
       if is_ctor_pat(pat) == 1 {
-        infer_ctor_pat(pat, option.Some(ft), penv, s, counter, level, ctx)
+        infer_ctor_pat(pat, option.Some(ft), penv, s0, counter, level, ctx)
       } else if form.is_sym(form.nth(form.items(pat), 0), 'cons) {
-        infer_list_pat(pat, option.Some(ft), penv, s, counter, level, ctx)
+        infer_list_pat(pat, option.Some(ft), penv, s0, counter, level, ctx)
       } else {
-        SubstStep(s, counter)
+        SubstStep(s0, counter)
       }
     }
     // A lowercase name is the binder and takes ft; `_`, an Uppercase name (a
     // nullary constructor) and any literal atom bind nothing here.
     form.FAtom(ast.CSym(name)) -> {
       if name == wildcard() {
-        SubstStep(s, counter)
+        SubstStep(s0, counter)
       } else if is_uppercase_sym(name) == 1 {
-        SubstStep(s, counter)
+        SubstStep(s0, counter)
       } else {
-        SubstStep(bind_pat_var(pat, ft, penv, s), counter)
+        SubstStep(bind_pat_var(pat, ft, penv, s0), counter)
       }
     }
-    form.FAtom(_) -> SubstStep(s, counter)
+    form.FAtom(_) -> SubstStep(s0, counter)
+  }
+}
+
+// === 模式字面量 × 字段声明类型（issue #562）===
+//
+// 字面量模式按值比较（#521），一条与字段声明类型不符的字面量臂永远命中
+// 不了 —— 值只会静默落进别的臂 / 兜底。字段声明类型落定为具体基型时编
+// 译期核对；tvar、TyApp（`Some(true)` 这类字面量与包装值仍按值命中）以
+// 及不可核对的形状保持 type-loose，不引入新的误报。
+
+// PatLit — 一个可核对的模式字面量：所属具体类型 + 原文（诊断引用）。
+type PatLit { PatLit(ty : Ty, text : Symbol) }
+
+fn plit_ty(p : PatLit) -> Ty { match p { PatLit(t, _) -> t } }
+fn plit_text(p : PatLit) -> Symbol { match p { PatLit(_, x) -> x } }
+
+// pat_lit(pat) -> 模式位置的字面量。Bool 是裸 true/false；Int/String 是
+// 对应常量原子；Symbol 字面量写成 (quote 名)。quote 大写名是零参构造子
+// 模式（`Shape(Circle, _)`），不是字面量；CFloat 走数值塔比较，不核对。
+fn pat_lit(pat : form.Form) -> option.Option(PatLit) {
+  match pat {
+    form.FAtom(ast.CSym(name)) -> {
+      if name == 'true || name == 'false {
+        option.Some(PatLit(t_bool(), name))
+      } else {
+        option.None
+      }
+    }
+    form.FAtom(ast.CInt(v)) -> option.Some(PatLit(t_int(), str.to_sym(str.from_int(v))))
+    form.FAtom(ast.CStr(txt)) -> option.Some(PatLit(t_string(), str.to_sym(txt)))
+    form.FAtom(_) -> option.None
+    form.FList(_) -> quote_pat_lit(pat)
+  }
+}
+
+// quote_pat_lit(pat) -> (quote 小写名) 的 Symbol 字面量。
+fn quote_pat_lit(pat : form.Form) -> option.Option(PatLit) {
+  let items = form.items(pat)
+  if form.is_sym(form.nth(items, 0), 'quote) {
+    match form.nth(items, 1) {
+      form.FAtom(ast.CSym(name)) -> {
+        if is_uppercase_sym(name) == 1 {
+          option.None
+        } else {
+          option.Some(PatLit(t_symbol(), name))
+        }
+      }
+      form.FAtom(_) -> option.None
+      form.FList(_) -> option.None
+    }
+  } else {
+    option.None
+  }
+}
+
+// check_field_literal(pat, ft, s, ctx) -> s：字段声明类型是具体基型而字面
+// 量类型与之不符时记一条 TcPatLiteral。只核对不约束 —— 不动 substitution，
+// 合法程序的推断语义不变。
+fn check_field_literal(pat : form.Form, ft : Ty, s : Subst, ctx : List(Symbol)) -> Subst {
+  let ft2 = apply_subst(ft, s)
+  match ft2 {
+    TyBase(_) -> {
+      match pat_lit(pat) {
+        option.None -> s
+        option.Some(pl) -> {
+          if lit_matches_field(plit_ty(pl), ft2) == 1 {
+            s
+          } else {
+            add_error(s, TcPatLiteral(ctx, plit_text(pl), ft2))
+          }
+        }
+      }
+    }
+    _ -> s
+  }
+}
+
+// lit_matches_field(lit_t, ft) -> 1 当字面量类型与字段声明基型一致。Int
+// 字面量也收 Float 字段：运行期按数值塔比较（test/basic/pattern-float-eq）。
+fn lit_matches_field(lit_t : Ty, ft : Ty) -> Int {
+  match lit_t {
+    TyBase(BBool) -> field_base_is(ft, BBool)
+    TyBase(BInt) -> if field_base_is(ft, BInt) == 1 { 1 } else { field_base_is(ft, BFloat) }
+    TyBase(BString) -> field_base_is(ft, BString)
+    TyBase(BSymbol) -> field_base_is(ft, BSymbol)
+    _ -> 1
+  }
+}
+
+// field_base_is(ft, b) -> 1 当 ft 是与 b 同名的基型。Base 按 base_name 的
+// 符号比较，绕开带载荷变体（BName）的等值问题。
+fn field_base_is(ft : Ty, b : Base) -> Int {
+  match ft {
+    TyBase(fb) -> if base_name(fb) == base_name(b) { 1 } else { 0 }
+    _ -> 0
   }
 }
 
@@ -3347,13 +3449,15 @@ fn bool_lit_completed(lit : form.Form, i : Int, pat : form.Form, arms : List(for
 
 // sibling_pins_complement(want, i, v, arms, env) -> 1 when some arm naming
 // variant v pins the Bool literal `want` at field i and covers all its other
-// fields outright.
+// fields outright. The completion only counts when field i is *declared*
+// Bool (issue #562): a mismatched literal arm cannot even compile
+// (check_field_literal), and must never serve as an exhaustiveness proof.
 fn sibling_pins_complement(want : Symbol, i : Int, v : Symbol, arms : List(form.Form), env) -> Int {
   if null?(arms) {
     0
   } else {
     let pat = form.nth(form.items(car(arms)), 0)
-    if match_arm_ctor(pat) == v && field_is(pat, i, want) == 1 && other_fields_cover(pat, i, env) == 1 {
+    if match_arm_ctor(pat) == v && field_is(pat, i, want) == 1 && field_decl_bool(v, i, env) == 1 && other_fields_cover(pat, i, env) == 1 {
       1
     } else {
       sibling_pins_complement(want, i, v, cdr(arms), env)
@@ -3368,6 +3472,39 @@ fn field_is(pat : form.Form, i : Int, want : Symbol) -> Int {
     form.FAtom(ast.CSym(name)) -> if name == want { 1 } else { 0 }
     form.FAtom(_) -> 0
     form.FList(_) -> 0
+  }
+}
+
+// ctor_field_type(c, i, env) -> the declared type of c's field i; None when
+// the constructor is unknown or i is out of range. Fresh tvars from the
+// one-off instantiate only serve a shape check and never enter a subst.
+fn ctor_field_type(c : Symbol, i : Int, env : List(EnvEntry)) -> option.Option(Ty) {
+  match ctor_binding(c, env) {
+    option.None -> option.None
+    option.Some(binding) -> {
+      let inst = instantiate(entry_scheme(binding), 0, 0)
+      nth_ty(arrow_params(fresh_ty(inst)), i)
+    }
+  }
+}
+
+fn nth_ty(tys : List(Ty), i : Int) -> option.Option(Ty) {
+  if null?(tys) {
+    option.None
+  } else if i == 0 {
+    option.Some(car(tys))
+  } else {
+    nth_ty(cdr(tys), i - 1)
+  }
+}
+
+// field_decl_bool(c, i, env) -> 1 when c's field i is declared Bool (issue
+// #562: the complementary-Bool completion needs the declaration, not just
+// the literal spellings).
+fn field_decl_bool(c : Symbol, i : Int, env) -> Int {
+  match ctor_field_type(c, i, env) {
+    option.None -> 0
+    option.Some(t) -> field_base_is(t, BBool)
   }
 }
 
@@ -5039,6 +5176,7 @@ pub fn tc_ctx(e : TcError) -> List(Symbol) {
     TcFieldType(ctx, _, _) -> ctx
     TcFieldMulti(ctx, _) -> ctx
     TcFieldClash(_) -> nil
+    TcPatLiteral(ctx, _, _) -> ctx
   }
 }
 

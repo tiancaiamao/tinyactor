@@ -403,6 +403,12 @@ match scrutinee {
   scrutinee 已知类型且全是字面量臂时报
   `literal arms cannot exhaust Int — add an explicit _ -> arm`。
   字面量 scrutinee（`match 1 { 1 -> … }`）值静态已知，不做此检查
+- **构造子模式里的字面量按字段声明类型核对**（issue #562）：字段声明类型
+  是具体基型而字面量类型与之不符时报
+  `[E0007] pattern literal 'true' does not match field type 'Symbol'`。
+  字面量臂永远命不中，运行期只会静默落兜底，必须在编译期报。字段类型是
+  类型变量、包装类型（`Some(true)` 仍按值命中）或无法核对的形状时保持宽
+  容；互补 Bool 字面量臂的穷尽补全也只在字段声明为 `Bool` 时成立
 - **穷尽性检查只在 scrutinee 类型可推断为具体 ADT/列表时触发**。
   `recv()` 返回 `'a`：match 臂的构造子会把 `'a` unify 成那个 ADT，
   **此时照常检查**（`match recv() { Add(1) -> … }` 漏 `Sub` 照样 E0005）；

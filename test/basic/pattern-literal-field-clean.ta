@@ -1,0 +1,51 @@
+// POSITIVE test: literals of the right type keep matching by value inside
+// constructor patterns, and the #561 complementary-Bool arms keep compiling
+// and running (issue #562: the new field-type check must not reject legal
+// literal arms).
+// expect: PASS
+// expect-not: FAIL
+
+import "tinyactor:lib/str"
+
+type St { St(flag : Bool, n : Int, s : String) }
+type T { T(s : Symbol, n : Int) }
+
+// 互补 Bool 字面量臂（#561）：两个臂合起来穷尽 St
+fn both(s : St) -> Int {
+  match s {
+    St(true, _, _) -> 1
+    St(false, _, _) -> 2
+  }
+}
+
+// 类型一致的字面量臂：Symbol / Int / String 字段各一个
+fn pick(t : T) -> String {
+  match t {
+    T('a, 1) -> "a1"
+    T('b, 2) -> "b2"
+    _ -> "other"
+  }
+}
+
+fn with_fallback(s : St) -> String {
+  match s {
+    St(_, 7, "tag") -> "hit"
+    _ -> "miss"
+  }
+}
+
+fn check(ok : Bool) -> Int { if ok { 0 } else { 1 } }
+
+fn main() {
+  let bad1 = check(both(St(true, 1, "a")) == 1)
+  let bad2 = bad1 + check(both(St(false, 1, "a")) == 2)
+  let bad3 = bad2 + check(str.eq(pick(T('a, 1)), "a1"))
+  let bad4 = bad3 + check(str.eq(pick(T('b, 2)), "b2"))
+  let bad5 = bad4 + check(str.eq(pick(T('c, 3)), "other"))
+  let bad6 = bad5 + check(str.eq(pick(T('a, 2)), "other"))
+  let bad7 = bad6 + check(str.eq(with_fallback(St(true, 7, "tag")), "hit"))
+  let bad8 = bad7 + check(str.eq(with_fallback(St(false, 7, "tag")), "hit"))
+  let bad9 = bad8 + check(str.eq(with_fallback(St(true, 8, "tag")), "miss"))
+  let bad = bad9 + check(str.eq(with_fallback(St(true, 7, "x")), "miss"))
+  if bad == 0 { print("PASS") } else { print(str.concat("FAIL ", str.from_int(bad))) }
+}
