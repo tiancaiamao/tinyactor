@@ -2,7 +2,7 @@
 // declared type (issue #562). Literals compare by value (#521), so a
 // mismatched literal arm never matches — rejected at compile time instead
 // of silently falling through to another arm / nil at runtime.
-// expect: pattern literal 'true' does not match field type 'Symbol'
+// expect: Bool literal 'true' does not match field type 'Symbol'
 type T { T(s : Symbol, n : Int) }
 
 // issue 原复现：Symbol 字段配 Bool 字面量臂，曾编译通过、运行落兜底
