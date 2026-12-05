@@ -1,0 +1,16 @@
+// foldr-shape-errors.ta — NEGATIVE test (issue #570): pins the foldr branch of
+// the shape hint. fold-shape-errors.ta only exercises the foldl branch, so
+// deleting `arg 1 of list.foldr` in driver.ta left it uncovered. One error per
+// file: expected_pattern reads only the first `// expect:` line. The substring
+// "(element first)" appears only in the foldr branch note (the foldl note
+// mentions foldr but without this parenthetical).
+// expect: (element first)
+
+import "tinyactor:lib/list"
+import "tinyactor:lib/str"
+
+fn foldr_swapped() {
+  // wrong: (acc, item) order; body treats arg1 as acc(Int)
+  let total = list.foldr(fn(acc, item) { acc + str.length(item) }, 0, ["a"])
+  print(total)
+}

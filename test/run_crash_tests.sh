@@ -194,7 +194,7 @@ run_crash_tests() {
   if assert_exit && assert_stderr_has "spawn on non-closure"; then
     crash_ok
   else
-            crash_fail "expected rc=1, stderr 'spawn on non-closure' (issue #469: no 'name special case)"
+    crash_fail "expected rc=1, stderr 'spawn on non-closure' (issue #469: no 'name special case)"
   fi
 
   # ---------------------------------------------------------------
@@ -205,7 +205,7 @@ run_crash_tests() {
   # ---------------------------------------------------------------
   run_crash_case "sym-tostr-type-crash" "$crash_dir/sym-tostr-type-crash.ta" 1
   if assert_exit && assert_stderr_has "expected Symbol, got Int" "'symtostrtype" \
-     && ! grep -qE "tag=0x|raw=0x" "$CRASH_ERRLOG"; then
+     && assert_stderr_lacks "tag=0x" "raw=0x"; then
     crash_ok
   else
     crash_fail "expected rc=1, stderr 'expected Symbol, got Int' + CRASH 'symtostrtype, no tag=/raw= bit-patterns (issue #569)"

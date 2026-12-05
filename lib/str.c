@@ -295,43 +295,6 @@ static Val str_to_sym(VM *vm, Proc *p, Val *args, int nargs) {
     return val_symbol(vm_intern_symbol(vm, buf));
 }
 
-/* val_type_name(v) — NaN-box tag -> human-readable type name (对照 ta.h 的
- * TAG_* 表)。运行期类型错误文案专用：send/recv 边界与 FFI 是动态类型的，
- * 用户看到 tag=0xfff1 读不出任何东西。落在 tag 区间之外的值都是普通
- * double，归为 Float。 */
-static const char *val_type_name(Val v) {
-    switch (val_tag(v)) {
-    case TAG_INT:
-        return "Int";
-    case TAG_NIL:
-        return "Nil";
-    case TAG_TRUE:
-    case TAG_FALSE:
-        return "Bool";
-    case TAG_SYM:
-        return "Symbol";
-    case TAG_PAIR:
-        return "Pair";
-    case TAG_PID:
-        return "Pid";
-    case TAG_CLOS:
-    case TAG_CLOS_ID:
-        return "Closure";
-    case TAG_STRING:
-        return "String";
-    case TAG_BYTES:
-        return "Bytes";
-    case TAG_RESOURCE:
-        return "Resource";
-    case TAG_TUPLE:
-        return "Tuple";
-    case TAG_NATIVE:
-        return "Native";
-    default:
-        return "Float";
-    }
-}
-
 static Val sym_to_str(VM *vm, Proc *p, Val *args, int nargs) {
     if (!val_is_symbol(args[0])) {
         /* Strict, like the cartype/cdrtype opcode errors: silently
