@@ -116,16 +116,26 @@ fn main() {
   let ks = dict.keys(d)
   let w26 = check("object_dict keys ascend", str.eq(car(ks), "a") && str.eq(car(cdr(ks)), "b")
     && str.eq(car(cdr(cdr(ks))), "c"))
-    let w27 = check("object_dict get", json.int_value(option.unwrap_or(nil, dict.get(d, "b"))) == 1)
+        let w27 = check("object_dict get", json.int_value(option.unwrap_or(nil, dict.get(d, "b"))) == 1)
   let w28 = check("object_get O(1) path on dict", json.int_value(json.object_get(obj, "c")) == 3)
+
+  // ---------- JNull / variant mismatch stay nil (data shapes) ----------
+  // issue #571: only a NON-Json value (kind(v) == nil, a program bug)
+  // aborts; JNull and a mismatching variant keep returning nil — the
+  // library's contract is is_*-test first, then take the payload. The
+  // non-Json path is pinned by crash/json-accessor-nonjson-crash.ta.
+    let w29 = check("string_value(JNull) -> nil", json.string_value(json.JNull) == nil)
+  let w30 = check("string_value(JInt) -> nil", json.string_value(json.JInt(42)) == nil)
+  let w31 = check("array_size(JInt) -> 0", json.array_size(json.JInt(42)) == 0)
+  let w32 = check("object_get(JNull) -> nil", json.object_get(json.JNull, "k") == nil)
 
   let total = w1 + w2 + w3 + w4 + w5 + w6 + w7 + w8 + w9 + w10 + w11 + w12 +
               w13 + w14 + w15 + w16 + w17 + w18 + w19 + w20 + w21 + w22 +
-              w23 + w24 + w25 + w26 + w27 + w28
-  if total == 28 {
-    print("PASS json-write (28 checks)")
+              w23 + w24 + w25 + w26 + w27 + w28 + w29 + w30 + w31 + w32
+  if total == 32 {
+    print("PASS json-write (32 checks)")
   } else {
-    print(str.concat("FAIL json-write: ", str.concat(str.from_int(28 - total), " checks failed")))
+    print(str.concat("FAIL json-write: ", str.concat(str.from_int(32 - total), " checks failed")))
     1 / 0
   }
 }

@@ -65,12 +65,15 @@
 //     (double precision), NOT correctly-rounded like C strtod. Underflow
 //     yields 0.0. Overflow (magnitude > ~1.7e308) is a parse error — the
 //     VM cannot represent -Inf, so we refuse both signs symmetrically.
-//   - accessor signatures are unannotated on purpose: annotating the value
-//     parameter (e.g. is_string(v : Json)) makes the typechecker reject
-//     json-mpc.ta with a spurious "cannot unify float with int" at a
-//     distant call site — an unresolved typechecker limitation, not a
-//     signature problem (json.write / csv.write carry full annotations
-//     where the checker accepts them). Revisit when the checker fixes this.
+//   - accessor value parameters are annotated `v : Json`. The historical
+//     "unannotated on purpose" workaround — annotating made the typechecker
+//     reject json-mpc.ta with a spurious "cannot unify float with int" at a
+//     distant call site — no longer reproduces on current main, so the
+//     annotations are back: a non-Json argument is rejected at compile
+//     time ([E0001] arg 1 of json.string_value: cannot unify String with
+//     json.Json). checked_payload stays as the runtime gate for values that
+//     only exist past a dynamic boundary (recv, C cfunc returns), where the
+//     typechecker cannot help — see test/crash/json-accessor-nonjson-crash.
 
 import "tinyactor:lib/mpc"
 import "tinyactor:lib/result"
@@ -1113,74 +1116,80 @@ pub fn kind(v) {
   }
 }
 
-pub fn string_value(v) {
-  if is_string(v) { payload(v) } else { nil }
+// checked_payload(fn_name, matches, v): the payload when `matches` holds;
+// nil on variant mismatch (JNull or a different constructor — a data
+// shape; the library's contract is is_*-test first, then take). But a v
+// that is not a Json value at all (kind(v) == nil — e.g. an unwrapped
+// payload from upstream) is a program bug, not data: it dies loudly
+// parse_or_fail-style instead of masquerading as "no data" and surfacing
+// as an empty page two outputs later (issue #571).
+fn checked_payload(fn_name, matches, v) {
+  if kind(v) == nil {
+    print(str.concat("json.", str.concat(fn_name, ": not a Json value")))
+    1 / 0
+  } else {
+    if matches(v) { payload(v) } else { nil }
+  }
 }
 
-pub fn int_value(v) {
-  if is_int(v) { payload(v) } else { nil }
-}
+pub fn string_value(v : Json) { checked_payload("string_value", is_string, v) }
 
-pub fn float_value(v) {
-  if is_float(v) { payload(v) } else { nil }
-}
+pub fn int_value(v : Json) { checked_payload("int_value", is_int, v) }
+
+pub fn float_value(v : Json) { checked_payload("float_value", is_float, v) }
 
 // number_value: int for JInt, float for JFloat.
-pub fn number_value(v) {
-  if is_number(v) { payload(v) } else { nil }
-}
+pub fn number_value(v : Json) { checked_payload("number_value", is_number, v) }
 
-pub fn bool_value(v) {
-  if is_bool(v) { payload(v) } else { nil }
-}
+pub fn bool_value(v : Json) { checked_payload("bool_value", is_bool, v) }
 
-pub fn array_size(v) {
-  if is_array(v) {
-    list_length(payload(v), 0)
-  } else {
+// array_size: 0 for a non-array Json (an empty array's payload is also
+// Nil, so the same null? test covers both).
+pub fn array_size(v : Json) {
+  let items = checked_payload("array_size", is_array, v)
+  if null?(items) {
     0
-  }
-}
-
-// array_get: 0-based element access; out-of-range returns nil.
-pub fn array_get(v, i) {
-  if is_array(v) {
-    list_nth(payload(v), i)
   } else {
-    nil
+    list_length(items, 0)
   }
 }
 
-pub fn array_items(v) {
-  if is_array(v) { payload(v) } else { nil }
+// array_get: 0-based element access; out-of-range or a non-array Json
+// returns nil.
+pub fn array_get(v : Json, i) {
+  let items = checked_payload("array_get", is_array, v)
+  if null?(items) {
+    nil
+  } else {
+    list_nth(items, i)
+  }
 }
 
-// object_get: field value, or nil when missing or not an object.
+pub fn array_items(v : Json) { checked_payload("array_items", is_array, v) }
+
+// object_get: field value, or nil when missing or not an object (the
+// missing->nil part is documented semantics; only a non-Json v aborts).
 // Duplicate keys: the LAST occurrence wins.
-pub fn object_get(v, key) {
-  if is_object(v) {
-    option.unwrap_or(nil, dict.get(payload(v), key))
-  } else {
+pub fn object_get(v : Json, key) {
+  let d = checked_payload("object_get", is_object, v)
+  if null?(d) {
     nil
+  } else {
+    option.unwrap_or(nil, dict.get(d, key))
   }
 }
 
 // object_dict: the raw Dict(string -> Json) backing an object (nil for a
-// non-object) — O(log n) lookup and ordered fold via the dict API.
-pub fn object_dict(v) {
-  if is_object(v) {
-    payload(v)
-  } else {
-    nil
-  }
-}
+// non-object Json) — O(log n) lookup and ordered fold via the dict API.
+pub fn object_dict(v : Json) { checked_payload("object_dict", is_object, v) }
 
 // fields as Field(key, value) records in ascending key order, the key a JStr
 // value; duplicate keys collapsed (last value wins) — see the module header.
-pub fn object_fields(v) {
-  if is_object(v) {
-    list.map(fn(e) { Field(JStr(dict.entry_key(e)), dict.entry_val(e)) }, dict.to_list(payload(v)))
-  } else {
+pub fn object_fields(v : Json) {
+  let d = checked_payload("object_fields", is_object, v)
+  if null?(d) {
     nil
+  } else {
+    list.map(fn(e) { Field(JStr(dict.entry_key(e)), dict.entry_val(e)) }, dict.to_list(d))
   }
 }

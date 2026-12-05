@@ -1,0 +1,22 @@
+// Crash visibility (issue #571): a json value accessor fed a non-Json
+// value is a program bug, not a data shape. A statically-visible plain
+// String is already rejected at compile time (v : Json annotations); this
+// case pushes the offender through the recv boundary, where the
+// typechecker cannot help, so the accessor must catch it at runtime —
+// parse_or_fail-style "json.string_value: not a Json value" — instead of
+// silently returning nil and letting the bug surface as empty output two
+// prints later. The message rides stdout (print, the same channel as
+// every other json diagnostic, see parse_or_fail); the 1/0 CRASH report
+// rides stderr and main dies non-zero.
+// Expected stdout: json.string_value: not a Json value
+// Expected stderr: ** CRASH pid 0: 'divzero
+// Expected rc: 1
+
+import "tinyactor:lib/json"
+import "tinyactor:lib/str"
+
+fn main() {
+  send(self(), "alice") // plain TA String, not a Json value
+  let v = recv()
+  print(json.string_value(v))
+}

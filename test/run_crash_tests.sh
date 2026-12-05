@@ -211,6 +211,21 @@ run_crash_tests() {
     crash_fail "expected rc=1, stderr 'expected Symbol, got Int' + CRASH 'symtostrtype, no tag=/raw= bit-patterns (issue #569)"
   fi
 
+    # ---------------------------------------------------------------
+  # (b7) a json value accessor fed a non-Json value (a plain TA value,
+  #      e.g. an unwrapped payload): a program bug, not a data shape —
+  #      aborts parse_or_fail-style ("not a Json value", on stdout like
+  #      every other json diagnostic) + 'divzero CRASH on stderr, rc=1,
+  #      not the silent nil + exit 0 (issue #571).
+  # ---------------------------------------------------------------
+  run_crash_case "json-accessor-nonjson-crash" "$crash_dir/json-accessor-nonjson-crash.ta" 1
+  if assert_exit && assert_stderr_has "CRASH pid" "'divzero" \
+     && grep -qF "json.string_value: not a Json value" "$CRASH_OUTLOG"; then
+    crash_ok
+  else
+    crash_fail "expected rc=1, 'not a Json value' on stdout + CRASH on stderr (issue #571)"
+  fi
+
   # ---------------------------------------------------------------
   # (c) normal program: rc=0, no CRASH on stderr
   # ---------------------------------------------------------------
