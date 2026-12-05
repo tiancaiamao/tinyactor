@@ -29,29 +29,60 @@ fn main() {
   let full = file.read(path)
   let lifted = fs.append(path, "three\n")
 
-  let synced = file.write_sync(path, "one\n")
+    let synced = file.write_sync(path, "one\n")
   let after_sync = file.read(path)
   let tmp_left = file.exists(tmp)
 
-  let fd1 = file.lock(lock)
-  let fd2 = file.try_lock(lock)
-  let fd3 = file.try_lock(lock)
-  let _ = file.unlock(fd1)
-  let fd4 = file.try_lock(lock)
-  let _ = file.unlock(fd4)
+  // 失败路径：open 失败与 rename 失败都必须清理 tmp、不破坏目标。
+  let fail_open = fs.append(str.concat(root, "/no-such-dir/x.txt"), "y")
+  let dir = str.concat(root, "/adir")
+  let _ = fs.mkdir_p(dir)
+  let fail_rename = fs.write_sync(dir, "y") // 目标是目录 → rename 必败
+  let fail_tmp = str.concat(dir, ".tmp")
 
-  let total = check("append first", a == 1) +
+  let l1 = fs.lock(lock)
+  let c_lock = match l1 {
+    result.Ok(held) -> {
+      let l2 = fs.try_lock(lock)
+      let l3 = fs.try_lock(lock)
+      let u1 = fs.unlock(held)
+      let l4 = fs.try_lock(lock)
+      let c_tail = match l4 {
+        result.Ok(held2) -> {
+          let u2 = fs.unlock(held2)
+          check("lock released", true) +
+            check("re-unlock ok", match u2 { result.Ok(v) -> v == 1; _ -> false })
+        }
+        result.Err(_) ->
+          check("lock released", false) + check("re-unlock ok", false)
+      }
+      check("lock acquired", true) +
+        check("second writer blocked", match l2 { result.Err(_) -> true; _ -> false }) +
+        check("blocked writer has no lock", match l3 { result.Err(_) -> true; _ -> false }) +
+        check("unlock ok", match u1 { result.Ok(v) -> v == 1; _ -> false }) +
+        c_tail
+    }
+    result.Err(_) ->
+      check("lock acquired", false) +
+        check("second writer blocked", false) +
+        check("blocked writer has no lock", false) +
+        check("unlock ok", false) +
+        check("lock released", false) +
+        check("re-unlock ok", false)
+  }
+    let total = check("append first", a == 1) +
     check("append keeps old bytes", b == 1) +
     check("append order", full == "one\ntwo\n") +
     check("fs.append Ok", match lifted { result.Ok(v) -> v == 1; _ -> false }) +
     check("write_sync ok", synced == 1) +
     check("write_sync replaces", after_sync == "one\n") +
     check("tmp renamed away", tmp_left == 0) +
-    check("lock acquired", fd1 >= 0) +
-    check("second writer blocked", fd2 == -1) +
-    check("blocked writer has no fd", fd3 == -1) +
-    check("lock released", fd4 >= 0)
-  if total == 11 { print("PASS") } else {
-    print(str.concat("FAIL - ", str.concat(str.from_int(11 - total), " of 11 checks failed")))
+    check("append bad dir is Err", match fail_open { result.Err(_) -> true; _ -> false }) +
+    check("write_sync rename fail is Err", match fail_rename { result.Err(_) -> true; _ -> false }) +
+    check("failed tmp cleaned", file.exists(fail_tmp) == 0) +
+    check("rename-fail target unharmed", file.exists(dir) == 1) +
+    c_lock
+  if total == 17 { print("PASS") } else {
+    print(str.concat("FAIL - ", str.concat(str.from_int(17 - total), " of 17 checks failed")))
   }
 }
