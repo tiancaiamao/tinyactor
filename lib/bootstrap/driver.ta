@@ -1984,7 +1984,38 @@ fn disp_names(seq : List(Splice), acc : List(typecheck.Disp)) -> List(typecheck.
     match car(seq) {
       SpliceF(_) -> disp_names(cdr(seq), acc)
       SpliceU(u) -> disp_names(cdr(seq),
-      cons(typecheck.Disp(str.to_sym(unit_prefix(unit_name(u))), unit_name(u)), acc))
+      cons(typecheck.Disp(str.to_sym(unit_prefix(unit_name(u))), unit_name(u), ""), acc))
+    }
+  }
+}
+
+// disp_with_aliases(disp, aliases) — 把主文件 import 行的别名拼法盖到 disp
+// 表上（issue #582）：fix-it 建议等一切用户可见拼写必须用**本文件写得出来**
+// 的名字。显式 `as` 永远赢（含与裸 import 并存时）；无 `as` 的默认别名只填
+// 空位。表里没有的前缀（传递依赖、主文件没 import 的单元）不动，维持短名默认。
+fn disp_with_aliases(disp : List(typecheck.Disp), aliases : List(Alias)) -> List(typecheck.Disp) {
+  if null?(aliases) {
+    disp
+  } else {
+    disp_with_aliases(disp_overlay(disp, car(aliases)), cdr(aliases))
+  }
+}
+
+fn disp_overlay(disp : List(typecheck.Disp), a : Alias) -> List(typecheck.Disp) {
+  match disp {
+    nil -> nil
+    cons(d, rest) -> {
+      match d {
+        typecheck.Disp(p, w, cur) ->
+        if p != alias_prefix(a) {
+          cons(d, disp_overlay(rest, a))
+        } else {
+          // 默认别名（拼写 = 名字末段）只在空位生效；显式 `as` 直接覆盖。
+          let is_default = str.to_sym(last_segment(alias_written(a))) == alias_spelling(a)
+          let next = if is_default && cur != "" { cur } else { str.sym_to_str(alias_spelling(a)) }
+          cons(typecheck.Disp(p, w, next), disp_overlay(rest, a))
+        }
+      }
     }
   }
 }
@@ -3182,7 +3213,7 @@ fn compile_ta(src, out, cache_dir, emit_kl, emit_kl_dir, with_cov) {
     // [E00xx] 明细（含 E0005 non-exhaustive——负例 expect 的文案只在
     // 这里出现）。与阶段名合成一条消息
     // 单次写 stderr（die_msg 的约束）：拆开写会把报告从合并捕获里抹掉。
-    die_msg(str.concat(typecheck_report(tc, text, disp_names(seq, nil), root), "lisp-backend: typecheck\n"))
+    die_msg(str.concat(typecheck_report(tc, text, disp_with_aliases(disp_names(seq, nil), collect_aliases(parsed, nil)), root), "lisp-backend: typecheck\n"))
   }
   // 记录构造/更新：标签 -> 槽位表（从声明里扫出来），在 typecheck 之后、
   // lower 之前把 ('ctor.labels …) 位置化成和位置构造一样的 tuple。

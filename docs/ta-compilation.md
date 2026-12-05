@@ -147,9 +147,8 @@ tag 区间落在 IEEE 754 负 NaN 区（指数全 1、符号位 1），任何有
   `CALL` 的 fn_args 检查响亮 fatal。
 - **内建签名表**：`+ - * /`（`Int -> Int -> Int`）、比较（`-> Bool`）、`==`
   （`forall a. a -> a -> Bool`）、`car/cdr/cons`、谓词族（`forall a. a -> Bool`）、
-  `tuple-ref/tuple-len`、`spawn/self/send/recv` 等。`not` **不在**承诺表——
-  它是 `lib/bool.ta` 的普通函数，签名来自其注解（分层原则：能在库层解决的不
-  hack 编译器 builtin）。
+  `tuple-ref/tuple-len`、`spawn/self/send/recv` 等。`not` 也在承诺表
+  （`Bool -> Bool`，#586：`!e` 糖免 import 可用，lib/bool.ta 模块已删）。
 - **穷尽性检查**：typecheck 层，对 ADT 与 `List(E)` 的 match 做**充分**条件
   判定（不做 Maranget use-tree）；嵌套构造子只算部分覆盖；未知构造子检查对
   大写名字取三条交集（非 scrutinee 变体 ∧ 非内建类型名 ∧ env 无声明），

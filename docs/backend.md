@@ -310,11 +310,11 @@ builtin。`null?` 是 builtin，由 `bytecode.ta` 的 `lib_src()` 返回 **lisp 
 prelude.lisp 的教训仍然成立：lisp 数据是异构的，TA 的类型系统过不了，
 文本拼接不碰类型层。
 
-`not` 曾和 `null?` 一起前置，但这与 TA 分层相悖（`not` 是 lib/bool.ta 的
-库函数，须 import）：用户 import `"tinyactor:lib/bool"`
+`not` 曾和 `null?` 一起前置，但这与 TA 分层相悖（当时 `not` 是 lib/bool.ta
+的库函数，须 import）：用户 import `"tinyactor:lib/bool"`
 之后与 prelude 的 `define not` 撞出 duplicate global（#235）。现 prelude 不含
-`not`，import 该模块即得；
-compile 的 collect_globals 对重名 define 编译期拒绝，双保险。
+`not`；且自 #586 起 `not` 已是核心 builtin（api.c cfunc + typecheck 承诺，
+`!e` 糖免 import 可用），lisp 管线同样解析裸名 `not`。
 
 ## 性能基准
 
@@ -487,9 +487,11 @@ expand_imports 只重写已 import 模块，属已知边界，见 git log
 和 `compile.ta`，其余全部用 TA 的本体。据此，本文件此前描述的多处实现都是
 分叉，且其中一处重犯了 `not` 的教训：
 
-- `prelude.lisp` 把 `(define not ...)` 前置进**每个编译单元**。而 `lib/bool.ta` 的 `not`
+- `prelude.lisp` 把 `(define not ...)` 前置进**每个编译单元**。而当时的 `lib/bool.ta` `not`
   就是个普通 `pub fn`。这与 AGENTS.md 记的教训同类（当年 `not` 被 hack 成
   OP_NOT opcode 60 + typecheck builtin 承诺），性质更坏：不用 import、无法覆盖。
+  （#586 后 `not` 正名为核心 builtin，`!e` 糖免 import 可用——那是明确决策，
+  不是这条老路。）
 - `print` / `println` 是 tavm 自造的，且**语义与 TA 相反**：TA 的 `print`
   换行（`src/api.c` 的 `cfunc_print`），tavm 的不换行。此前代码里"TA 的 print 不换行"
   的注释是错的。凡是比较过输出正确性的结论都要重测。

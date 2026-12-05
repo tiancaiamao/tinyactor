@@ -51,10 +51,10 @@
 新功能 / bug fix 优先落在最外层，能不动下层就不动下层。层级从外到内：**用户层 → 标准库层（lib/*.ta）→ 编译器层（lib/bootstrap/*.ta：tokenizer / parser / typecheck / lower-ast / compile / driver）→ VM 层（ta.h / src/vm.c / src/api.c）**。
 
 1. **能在用户层实现的，就不要动标准库层。**
-2. **应该放到标准库层的，就不要去 hack 编译器层** —— lib/*.ta 能实现的（例如 `not` 用 `pub fn not(x: Bool) -> Bool`），不碰编译器里的 builtin 承诺。
+2. **应该放到标准库层的，就不要去 hack 编译器层** —— lib/*.ta 能实现的，不碰编译器里的 builtin 承诺。
 3. **能编译器层处理掉的，就不要加到 VM 层** —— 编译期能报错（如 `undefined function`）就不加 opcode / VM 指令。
 
-教训：`not` 的修复最初 hack 到 VM 层（OP_NOT opcode 60 + typecheck builtin 承诺），正确方案是 lib/bool.ta 普通库函数 + 编译器撤回承诺。
+教训：`not` 曾被 hack 到 VM 层（OP_NOT opcode + typecheck builtin 承诺），当时正确方案是 lib/bool.ta 普通库函数 + 编译器撤回承诺。后来需求变了（#586：`!e` 糖必须免 import 可用），`not` 又回到了 builtin 家族（api.c cfunc + typecheck 承诺 + 元数表，同 print/cons）——这是**记录在案的例外**：语法级糖合法地需要一个 builtin 层的名字；分层纪律（优先选能用的最高层）本身不变。
 
 ## Build & Test
 

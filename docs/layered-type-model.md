@@ -88,7 +88,7 @@
 | `self` | `pid` | 无参 |
 | `+ - * /` | `Int -> Int -> Int` | |
 | `< > <= >=` | `Int -> Int -> Bool` | |
-| `not` | `Bool -> Bool`（**非 builtin 承诺**：`lib/bool.ta` 里的普通函数，类型由参数注解推导） | |
+| `not` | `Bool -> Bool`（builtin 承诺，#586：`!e` 糖免 import 可用） | |
 
 ---
 

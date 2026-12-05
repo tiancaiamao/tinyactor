@@ -1,17 +1,15 @@
-// test/basic/logic-not-errors.ta — NEGATIVE test: bool.not requires a Bool arg.
-// Purpose: Typecheck must reject non-Bool arguments to bool.not (the : bool
-//          annotation on lib/bool.ta does this) and must reject using a Bool
-//          result where an Int is required.
+// test/basic/logic-not-errors.ta — NEGATIVE test: not requires a Bool arg.
+// Purpose: Typecheck must reject non-Bool arguments to not (the builtin
+//          promise is not : Bool -> Bool, issue #586) and must reject using
+//          a Bool result where an Int is required.
 // Expected: rejected by typecheck ("type error" in output, exit != 0).
 
-import "tinyactor:lib/bool"
-
 fn main() {
-  bool.not(1)          // int arg
-  bool.not("hello")    // string arg
-  bool.not(1 + 2)      // int expression arg
+  not(1)          // int arg
+  not("hello")    // string arg
+  not(1 + 2)      // int expression arg
 
   // Bool result used where Int is required must be rejected
-  let x = bool.not(true)
+  let x = not(true)
   print(x + 1)
 }

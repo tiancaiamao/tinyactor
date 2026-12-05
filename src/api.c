@@ -203,6 +203,7 @@ static int ta_max_procs_env(void) {
 }
 
 static Val cfunc_print(VM *vm, Proc *p, Val *args, int nargs);
+static Val cfunc_not(VM *vm, Proc *p, Val *args, int nargs);
 
 VM *vm_new(void) {
     VM *vm = calloc(1, sizeof(VM));
@@ -265,6 +266,14 @@ VM *vm_new(void) {
      * bare_cfunc compiles (print x) as an ordinary module-cfunc call
      * (op_global + LOP_CALL, run via do_ccall's TAG_NATIVE path in vm.c). */
     vm_register(vm, "print", cfunc_print, 1);
+
+    /* not: boolean negation as a first-class cfunc, same resolution path as
+     * print (issue #586): the `!e` sugar desugars to the bare call (not e),
+     * so `!` needs no import. Typecheck pins not : Bool -> Bool; a non-Bool
+     * value is only reachable through dynamic boundaries, where negation by
+     * truthiness (val_is_true) is the well-defined total reading — the same
+     * strictness convention as the lazy C modules' typed-but-total cfuncs. */
+    vm_register(vm, "not", cfunc_not, 1);
 
     return vm;
 }
@@ -363,6 +372,14 @@ static Val cfunc_print(VM *vm, Proc *p, Val *args, int nargs) {
     printf("\n");
     fflush(stdout);
     return val_nil();
+}
+
+/* not: boolean negation (issue #586). Typecheck pins the argument to Bool;
+ * through dynamic boundaries any other value is negated by truthiness
+ * (TAG_NIL / TAG_FALSE are false, everything else true — val_is_true),
+ * so the cfunc is total like the lazy C modules' typed cfuncs. */
+static Val cfunc_not(VM *vm, Proc *p, Val *args, int nargs) {
+    return val_is_true(args[0]) ? val_false() : val_true();
 }
 
 void vm_register(VM *vm, const char *name, TaCFunc fn, int nargs) {
