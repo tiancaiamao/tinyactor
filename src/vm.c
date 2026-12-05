@@ -695,8 +695,7 @@ op_car:
      * 能静态证明的 nil 实参在 typecheck 就被拒（check_pair_arg），
      * 这里兜住只有运行期才出现的 nil。 */
     if (val_tag(acc) != TAG_PAIR) {
-        fprintf(stderr, "error: car: expected pair, got tag=0x%04llx\n",
-                (unsigned long long)val_tag(acc));
+        fprintf(stderr, "error: car: expected pair, got %s\n", val_type_name(acc));
         PROC_DIE_ISOLATED("cartype");
     }
     acc = val_get_car(acc);
@@ -705,8 +704,7 @@ op_car:
 op_cdr:
     /* 同 op_car：nil 也不再宽容（issue #236） */
     if (val_tag(acc) != TAG_PAIR) {
-        fprintf(stderr, "error: cdr: expected pair, got tag=0x%04llx\n",
-                (unsigned long long)val_tag(acc));
+        fprintf(stderr, "error: cdr: expected pair, got %s\n", val_type_name(acc));
         PROC_DIE_ISOLATED("cdrtype");
     }
     acc = val_get_cdr(acc);
@@ -744,13 +742,11 @@ op_tuple_ref:
     {
         Val tv = *vsp;
         if (val_tag(tv) != TAG_TUPLE) {
-            fprintf(stderr, "error: tuple-ref: expected tuple, got tag=0x%04llx\n",
-                    (unsigned long long)val_tag(tv));
+            fprintf(stderr, "error: tuple-ref: expected tuple, got %s\n", val_type_name(tv));
             PROC_DIE_ISOLATED("tuplereftype");
         }
         if (!val_is_int(acc)) {
-            fprintf(stderr, "error: tuple-ref: expected int index, got tag=0x%04llx\n",
-                    (unsigned long long)val_tag(acc));
+            fprintf(stderr, "error: tuple-ref: expected int index, got %s\n", val_type_name(acc));
             PROC_DIE_ISOLATED("tuplerefidx");
         }
         long long i = (long long)val_get_int(acc);
@@ -766,8 +762,7 @@ op_tuple_ref:
     NEXT();
 op_tuple_len:
     if (val_tag(acc) != TAG_TUPLE) {
-        fprintf(stderr, "error: tuple-len: expected tuple, got tag=0x%04llx\n",
-                (unsigned long long)val_tag(acc));
+        fprintf(stderr, "error: tuple-len: expected tuple, got %s\n", val_type_name(acc));
         PROC_DIE_ISOLATED("tuplelentype");
     }
     acc = val_int(val_tuple_len(acc));
