@@ -450,6 +450,31 @@ fn case_backstop(lst, port) {
 
 // ---- 9. write_after poll (ms<=0): one attempt, no waiting ----
 
+// read_after returns at most what is ready now (one read(2) per call), and
+// a TCP stream may hand us any prefix of the byte stream — so one call can
+// legitimately return just "poll" even though "neg" is already in flight.
+// Accumulate until the full payload is in (or eof / budget out); an
+// exhausted budget keeps the accumulated value, so a real loss (bytes never
+// reaching the peer) still fails the check below.
+fn read_all(b, acc, tries) {
+  if tries == 0 {
+    acc
+  } else {
+    match io.read_after(b, 4096, 500) {
+      result.Ok(option.Some(s)) -> {
+        let acc2 = str.concat(acc, s)
+        if str.eq(acc2, "pollneg") {
+          acc2
+        } else {
+          read_all(b, acc2, tries - 1)
+        }
+      }
+      result.Ok(option.None) -> acc
+      _ -> read_all(b, acc, tries - 1)
+    }
+  }
+}
+
 fn case_write_poll(lst, port) {
   match open_pair(lst, port) {
     Pair2(a, b) -> {
@@ -461,10 +486,7 @@ fn case_write_poll(lst, port) {
         result.Ok(n) -> check("write_after ms<0 poll writes", n == 3)
         _ -> check("write_after ms<0 poll writes", false)
       }
-            let c3 = match io.read_after(b, 4096, 500) {
-        result.Ok(option.Some(s)) -> check("poll bytes reach the peer", str.eq(s, "pollneg"))
-        _ -> check("poll bytes reach the peer", false)
-      }
+                  let c3 = check("poll bytes reach the peer", str.eq(read_all(b, "", 5), "pollneg"))
       let _ = io.close(a)
       let _ = io.close(b)
       c1 + c2 + c3
