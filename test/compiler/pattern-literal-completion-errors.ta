@@ -1,0 +1,18 @@
+// Test: the complementary-Bool completion needs the field *declared* Bool
+// (issue #562). Wrap's field is a bare type variable, so true/false literal
+// arms cannot prove exhaustiveness — the match must ask for an explicit
+// `_ ->` arm. (Before the fix the literal spellings alone completed the
+// Bool axis and the match compiled.)
+// expect: cannot prove exhaustive match: nested patterns cover only part of Wrap — add an explicit `_ ->` arm
+type Wrap { Wrap(v) }
+
+fn f(w : Wrap) -> Int {
+  match w {
+    Wrap(true) -> 1
+    Wrap(false) -> 2
+  }
+}
+
+fn main() {
+  print(0)
+}

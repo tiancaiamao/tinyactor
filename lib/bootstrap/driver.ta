@@ -2208,6 +2208,14 @@ fn tc_error_line(err : typecheck.TcError, loc, detail, disp : List(typecheck.Dis
       str.concat("  [E0007] ", str.concat("field access '", str.concat(str.sym_to_str(cname),
       "' is used on two different record layouts; rename the variable or match first")))
     }
+    typecheck.TcPatLiteral(_, lit, lt) -> {
+      // 模式字面量与构造子字段声明类型不符（issue #562）：字面量臂按值
+      // 比较（#521），类型不符的臂永远匹配不上，编译期就该报。lit 由
+      // typecheck 带出种类，`B('no)` 与 `B("no")` 不再共用同一条消息。
+      let msg = str.concat(str.sym_to_str(lit),
+      str.concat(" does not match field type '", str.concat(typecheck.type_format(lt, typecheck.empty_subst(), disp), "'")))
+      str.concat("  [E0007] ", str.concat(loc, with_detail(detail, msg)))
+    }
     typecheck.TcUndefinedFn(uname, _) -> {
       str.concat("  [E0002] ", str.concat(loc, str.concat("undefined function '", str.concat(str.sym_to_str(uname), "'"))))
     }

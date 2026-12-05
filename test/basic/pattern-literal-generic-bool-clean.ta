@@ -1,0 +1,34 @@
+// POSITIVE test: a generic ADT instantiated at Bool keeps the #561
+// complementary-Bool exhaustiveness completion. Field types resolve through
+// the scrutinee's actual type arguments — Wrap(Bool) makes `v : a` read as
+// Bool, so Wrap(true) / Wrap(false) still partition the whole type (follow-up
+// to issue #562: the declaration check must not reject instantiated Bool).
+// expect: PASS
+// expect-not: FAIL
+
+type Wrap(a) { Wrap(v : a) }
+
+// 互补 Bool 字面量臂穷尽 Wrap(Bool)：两个臂合起来就是整个类型
+fn pick(w : Wrap(Bool)) -> Int {
+  match w {
+    Wrap(true) -> 1
+    Wrap(false) -> 0
+  }
+}
+
+// scrutinee 是构造子调用本身时同样成立（Wrap(true) 推得 Wrap(Bool)）
+fn pick_direct() -> Int {
+  match Wrap(false) {
+    Wrap(true) -> 2
+    Wrap(false) -> 3
+  }
+}
+
+fn check(ok : Bool) -> Int { if ok { 0 } else { 1 } }
+
+fn main() {
+  let bad = check(pick(Wrap(true)) == 1)
+  let bad1 = bad + check(pick(Wrap(false)) == 0)
+  let bad2 = bad1 + check(pick_direct() == 3)
+  if bad2 == 0 { print("PASS") } else { print("FAIL") }
+}
