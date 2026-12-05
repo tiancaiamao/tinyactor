@@ -42,6 +42,14 @@
 // Return types are `a`: the return is one of several atomic signals (nil /
 // -1 / 'eof / symbol / value) and no arrow type can express that union. The
 // lift happens exactly once, in lib/tcp.ta.
+//
+// Programming-model constraint (issue #572): the blocking primitives
+// (accept / read / write in their suspending forms) suspend the WHOLE actor —
+// the VM parks the proc until the fd is ready. Never call them inside a
+// `receive` branch: while the receive waits on the mailbox no one is calling
+// accept, and an arriving connection hangs the loop forever. The idiom
+// (bare-recursive accept loop, close-driven shutdown) and the anti-pattern
+// live in docs/backend.md §「net 挂起原语的编程模型约束（惯用法）」.
 
 //
 // Parameter types are written out (only the return stays `a`). A bare
