@@ -119,6 +119,37 @@ fi
 grep -Fqx "error: TinyActor source file not found: $WORK/missing.ta" "$WORK/missing.out"
 echo "ok missing source diagnostic"
 
+# issue #541: 空 / 只有注释的 .ta lower 出空 Top 树，必须在编译期被拒绝
+# （exit 非 0 + 报错提到 (main) entry），不得静默写出 0 字节 .kl / .tabc
+# 再被 run 当空程序跑过。有声明但无 main 的库单元是合法 build（module
+# gate A 半），不在此列。
+: > "$WORK/empty.ta"
+if (cd "$WORK" && "$TINYACTOR" build --emit-kl empty.ta empty.kl) >"$WORK/empty.out" 2>&1; then
+  echo "CLI TEST FAIL: build on an empty .ta unexpectedly succeeded" >&2
+  exit 1
+fi
+grep -Fq "no top-level entry expr (expect (begin (main) nil))" "$WORK/empty.out" || {
+  echo "CLI TEST FAIL: empty .ta rejection does not name the missing entry" >&2
+  cat "$WORK/empty.out" >&2
+  exit 1
+}
+[ ! -e "$WORK/empty.kl" ] || { echo "CLI TEST FAIL: emit-kl wrote a .kl for an empty program" >&2; exit 1; }
+echo "ok empty source diagnostic"
+
+printf '// just a comment\n' > "$WORK/comment-only.ta"
+if (cd "$WORK" && "$TINYACTOR" build comment-only.ta comment-only.tabc) >"$WORK/comment-only.out" 2>&1; then
+  echo "CLI TEST FAIL: build on a comment-only .ta unexpectedly succeeded" >&2
+  exit 1
+fi
+grep -Fq "no top-level entry expr" "$WORK/comment-only.out" || {
+  echo "CLI TEST FAIL: comment-only .ta rejection does not name the missing entry" >&2
+  cat "$WORK/comment-only.out" >&2
+  exit 1
+}
+echo "ok comment-only source diagnostic"
+
+
+
 if (cd "$WORK" && "$TINYACTOR" fmt --check missing.ta) >"$WORK/missing-fmt.out" 2>&1; then
   echo "CLI TEST FAIL: missing fmt source unexpectedly succeeded" >&2
   exit 1

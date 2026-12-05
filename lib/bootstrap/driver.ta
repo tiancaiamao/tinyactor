@@ -3151,6 +3151,14 @@ fn compile_ta(src, out, cache_dir, emit_kl, emit_kl_dir, with_cov) {
     ParseBad(msg) -> die(msg)
     ParseOk(ps) -> ps
   }
+  // issue #541：入口文件一个顶层 form 都没有（0 字节 / 只有注释的截断文件）
+  // 曾一路「编译成功」：emit-kl 写出 0 字节 .kl，run exit 0。编译期响亮
+  // 拒绝，文案与 Go 后端（tinyactor-go）逐字对齐，parity 矩阵不再被同款
+  // 噪声淹没。有声明但无 main 的库单元（lib/*.ta 独立 build，module gate
+  // A 半的明文契约）有真实产物语义，不在拒绝之列。
+  if null?(parsed) {
+    die("no top-level entry expr (expect (begin (main) nil))")
+  }
   // 根 = 入口文件向上第一个含 vendor/ 的祖先（一次构建算一次）。没有根而
   // 程序真有 import 时在这里响亮拒绝，不把它留到解析器深处。
   let root = match need_root(src, parsed) {
