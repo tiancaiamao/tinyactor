@@ -447,7 +447,7 @@ fn parse_operand(toks, pos) -> Step {
     // parse error, never silently kept literal (issue #567).
     match tokenizer.unescape(val) {
       option.Some(s) -> Step(form.from_untyped(s), pos + 1)
-      option.None -> mk_parse_error("unknown escape in string literal; supported: \\n \\r \\t \\0 \\\\ \\\" \\' \\xNN", pos + 1)
+      option.None -> mk_parse_error_at("unknown escape in string literal; supported: \\n \\r \\t \\0 \\\\ \\\" \\' \\xNN", pos)
     }
   } else if typ == 'kw {
     // nil/true/false keywords, then form keywords
@@ -1434,7 +1434,7 @@ fn parse_pattern(toks, pos) -> Step {
   } else if typ == 'string {
     match tokenizer.unescape(val) {
       option.Some(s) -> Step(form.from_untyped(s), pos + 1)
-      option.None -> mk_parse_error("unknown escape in string literal; supported: \\n \\r \\t \\0 \\\\ \\\" \\' \\xNN", pos + 1)
+      option.None -> mk_parse_error_at("unknown escape in string literal; supported: \\n \\r \\t \\0 \\\\ \\\" \\' \\xNN", pos)
     }
   } else if typ == 'kw {
     if val == "nil" {
