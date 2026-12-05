@@ -1,0 +1,86 @@
+// test/fixtures/io-fd0.ta — io.Fd blocking-stdin acceptance (issue #530).
+//
+// Driven by test/run_io_fd_tests.sh, which feeds fd 0 from a pipe:
+//   - 0.6s of silence first: a heartbeat actor must keep printing while main
+//     is suspended in io.read on a fd the parent handed us in BLOCKING mode.
+//     io.from_fd(0) normalizes it to non-blocking at the ownership boundary,
+//     and EAGAIN suspends the actor — a blocking read(0, ...) would freeze
+//     the VM's only OS thread, so no HEARTBEAT could appear before the
+//     request is read. This is the issue #530 core scenario; the child
+//     walks the new io.read path, not os.raw_stdin_read.
+//   - one NDJSON request line, then the writer closes: io.read returns the
+//     line (Ok(Some)), then Ok(None) on EOF, and the post-EOF read is again
+//     Ok(None) — EOF is sticky, not a one-shot.
+//   - the reply is written out through io.write on a from_fd(1) handle, so
+//     the write path is exercised in the same run.
+// The harness counts HEARTBEAT lines preceding the REPLY marker in stdout.
+// Not in a run_category directory because it needs a timed pipe on fd 0.
+// expect: PASS
+
+import "tinyactor:lib/io"
+import "tinyactor:lib/option"
+import "tinyactor:lib/result"
+import "tinyactor:lib/str"
+import "tinyactor:lib/time"
+
+// time.sleep rides the same poller as io.read: it stops only when the OS
+// thread is genuinely blocked.
+fn heartbeat(n) {
+  if n > 0 {
+    let _ = time.sleep(20)
+    print("HEARTBEAT")
+    heartbeat(n - 1)
+  } else {
+    0
+  }
+}
+
+// One read report line: DATA <line> / EOF / ERR <errno>.
+fn read_report(f) {
+    match io.read(f, 4096) {
+    result.Ok(option.Some(s)) -> str.concat("DATA ", s)
+        result.Ok(option.None) -> "EOF"
+    result.Err(io.IoFailed(errno)) -> str.concat("ERR ", str.from_int(errno))
+    result.Err(io.NotOwner) -> "ERR notowner"
+    result.Err(io.IoTimedOut(_)) -> "ERR timeout"
+        result.Err(io.IoPartialErr(_, _)) -> "ERR partial"
+    _ -> "ERR ?"
+  }
+}
+
+fn run(f, out) {
+  print("READY")
+  let first = read_report(f)
+  let second = read_report(f)
+
+  // The reply goes out through the io.write path (write-all over the
+  // redirected stdout file — a from_fd'd descriptor, not print).
+  let reply = str.concat("REPLY ", first)
+  let w = match io.write(out, str.concat(reply, "\n")) {
+    result.Ok(n) -> n
+    result.Err(_) -> -1
+  }
+
+  let ok_data = str.index_of(first, "\"jsonrpc\":\"2.0\"") >= 0
+  let ok_eof = str.eq(second, "EOF")
+  let ok_write = w == str.length(reply) + 1
+  if ok_data && ok_eof && ok_write {
+    print("PASS")
+  } else {
+    print(str.concat("FAIL ", str.concat(first, str.concat(" | ", second))))
+  }
+  let _ = io.close(f)
+  let _ = io.close(out)
+}
+
+fn main() {
+  let _ = spawn(fn { heartbeat(40) })
+  match io.from_fd(1) {
+    result.Ok(out) ->
+    match io.from_fd(0) {
+      result.Ok(f) -> run(f, out)
+      result.Err(_) -> print("FAIL from_fd 0")
+    }
+    result.Err(_) -> print("FAIL from_fd 1")
+  }
+}

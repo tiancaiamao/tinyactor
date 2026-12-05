@@ -333,6 +333,9 @@ OS_MODS = lib/os.$(HTTP_EXT) lib/os_asan.$(HTTP_EXT) lib/os_tsan.$(HTTP_EXT) lib
 # TEST_DEPS——测试程序运行期的首次 net.* 调用走懒加载，COV 等变体构建
 # 只建 TEST_DEPS 闭包，缺了就是 CI 上 "cannot load C module 'net'"
 NET_MODS = lib/net.$(HTTP_EXT) lib/net_asan.$(HTTP_EXT) lib/net_tsan.$(HTTP_EXT) lib/net_cov.$(HTTP_EXT)
+# io 模块（issue #530 Phase 1）——同 net：编译半程（driver.ta）无 io.* 引用，
+# 只进 TEST_DEPS；测试程序运行期的首次 io.* 调用走懒加载。
+IO_MODS = lib/io.$(HTTP_EXT) lib/io_asan.$(HTTP_EXT) lib/io_tsan.$(HTTP_EXT) lib/io_cov.$(HTTP_EXT)
 TIMER_MODS = lib/timer.$(HTTP_EXT) lib/timer_asan.$(HTTP_EXT) lib/timer_tsan.$(HTTP_EXT) lib/timer_cov.$(HTTP_EXT)
 COV_MODS = lib/cov.$(HTTP_EXT) lib/cov_asan.$(HTTP_EXT) lib/cov_tsan.$(HTTP_EXT) lib/cov_cov.$(HTTP_EXT)
 # int / float — 数值塔的跨界转换（int.to_float / float.to_int）。编译器自己
@@ -460,6 +463,12 @@ $(OS_MODS): lib/os.c $(HDRS)
 # `import net` 是 host-module no-op（api.c is_builtin_module 硬编码），
 # 运行期首次 net.* 引用走懒加载。
 $(NET_MODS): lib/net.c $(HDRS)
+	$(CC) $(MOD_CFLAGS) -fPIC -shared $(UNDEF_OK) -o $@ $< $(MOD_LDLIBS)
+
+# io module (issue #530 Phase 1) — lazy dylib like net; the shared fd
+# Resource ABI lives in lib/io_fd.h (stdlib layer, not ta.h/VM); Phase 2
+# migrating modules list it in their own rule the same way.
+$(IO_MODS): lib/io.c lib/io_fd.h $(HDRS)
 	$(CC) $(MOD_CFLAGS) -fPIC -shared $(UNDEF_OK) -o $@ $< $(MOD_LDLIBS)
 
 # timer module — lazy dylib like net; the 3 primitives + the poller hooks
@@ -606,7 +615,7 @@ benchmark-clean:
 # 的第一个 sexp.* 调用就 fatal（`cannot load C module 'sexp' from
 # lib/sexp.so: <dlerror>`，见 main.c find_cfunc_autoload）——以前是静默压 nil，劣化成无限分配（arena exhausted abort）
 # 或符号表缺项（undefined: null?）。
-TEST_DEPS = tinyactor vendor $(DRIVER_DEPS) lib/bootstrap.tabc $(DEMO_MODS) $(MATH_MODS) $(TIME_MODS) $(BUFFER_MODS) $(PROCESS_MODS) $(ENCODING_MODS) $(RANDOM_MODS) $(TLS_MODS) $(SHA256_MODS) $(NET_MODS) $(TIMER_MODS) $(COV_MODS) $(INT_MODS) $(FLOAT_MODS)
+TEST_DEPS = tinyactor vendor $(DRIVER_DEPS) lib/bootstrap.tabc $(DEMO_MODS) $(MATH_MODS) $(TIME_MODS) $(BUFFER_MODS) $(PROCESS_MODS) $(ENCODING_MODS) $(RANDOM_MODS) $(TLS_MODS) $(SHA256_MODS) $(NET_MODS) $(IO_MODS) $(TIMER_MODS) $(COV_MODS) $(INT_MODS) $(FLOAT_MODS)
 
 test-basic: $(TEST_DEPS)
 	@bash test/run_basic_tests.sh

@@ -1,0 +1,219 @@
+// io module: typed facade over the shared fd Resource (issue #530 Phase 1).
+//
+// The fd ownership boundary of the stdlib: an `Fd` wraps ONE OS fd in the
+// shared Resource payload (lib/io_fd.h — magic / dtor / create / open /
+// detach semantics later modules migrate onto). The C side (lib/io.c, lazy
+// dylib like buffer) made the fd non-blocking ONCE, at from_fd's ownership
+// boundary, so the primitives here are blocking for the caller but can never
+// block the VM's only OS thread on an inherited blocking pipe: EAGAIN
+// suspends the actor on the poller (vm_watch_fd + vm_yield), exactly the
+// net.c mechanism.
+//
+//   from_fd(fd)                 -> Ok(Fd) / Err(IoErr(errno)). Takes over a
+//                                 raw fd (inherited stdin, legacy C
+//                                 extensions); on failure the fd is NOT
+//                                 consumed. This is a take-over, not a
+//                                 borrow: after from_fd, using the original
+//                                 raw fd (read/write/close it elsewhere) is
+//                                 UB — the Resource dtor now owns the close.
+//   read(f, n)                  -> Ok(Some(data)) / Ok(None)=eof /
+//                                 Err(IoErr(errno)). Blocking read; n is
+//                                 clamped by the C side to 1..65536
+//                                 (0/negative/larger -> 4096).
+//   read_after(f, n, ms)        -> same shape; ms<=0 is a poll (data ready
+//                                 now still wins), deadline with no data
+//                                 -> Err(IoTimeout(0)). A read returns data
+//                                 or nothing — no partial-count bookkeeping.
+//   write(f, s)                 -> Ok(total). Write-ALL: EAGAIN and short
+//                                 writes are retried until every byte is
+//                                 out. Err(IoPartialErr(errno, written)) when
+//                                 the fd fails mid-stream after `written`
+//                                 bytes already went out (never pretended
+//                                 rolled back); Err(IoErr(errno)) before the
+//                                 first byte.
+//   write_after(f, s, ms)       -> bounded write-all: Ok(total) when done in
+//                                 time; Err(IoTimedOut(written)) at the
+//                                 deadline with the bytes already written;
+//                                 Err(IoPartialErr(errno, written)) /
+//                                 Err(IoErr(errno)) as write. ms<=0 is a
+//                                 poll (one attempt, no waiting).
+//   close(f)                    -> Ok(1); idempotent (double close is
+//                                 Ok(1)). Forgetting close never leaks: the
+//                                 dtor runs on GC / actor death / VM
+//                                 teardown (docs/c-resource-design.md).
+//
+// Error ADT (one lift, docs/c-module.md §4 vocabulary — the C side speaks
+// nil / -1 / -2 / 'eof / 'timeout):
+//   IoFailed(errno)             syscall failure (a closed handle surfaces as
+//                               EBADF through io.errno())
+//   NotOwner                    the Fd was sent to another actor; this copy
+//                               is stale (ownership moved with the send)
+//   IoTimedOut(written)         write_after deadline; `written` bytes are
+//                               already in the kernel
+//   IoPartialErr(errno, written) write failed after `written` bytes
+//
+// EOF: read/read_after map the 'eof signal to Ok(None) — the same shape as
+// tcp.read. Suspension is handled entirely in the VM: on EAGAIN do_ccall
+// parks the proc and re-executes the whole ccall on wake, so nil never
+// reaches the lifts below.
+//
+// EINTR is handled in C (immediate retry) and never surfaces here.
+//
+// Phase 1 scope: only this module sits on io_fd.h; file/net/tls/process
+// keep their existing public APIs until Phase 2 migrates them onto Fd.
+
+import "tinyactor:lib/option"
+import "tinyactor:lib/result"
+import "tinyactor:lib/str"
+import "tinyactor:lib/time"
+
+// Raw io C ABI (lib/io.c). Params are written out (bare names would erase
+// the concrete promise, see lib/net.ta); returns stay `a` — the raw signal
+// union (nil / -1 / -2 / 'eof / 'timeout / value) has no TA arrow type, so
+// the lift below is the one place it becomes honest. raw_write_after with
+// a negative budget is the unbounded mode (waits on POLLOUT forever);
+// ms >= 0 is bounded, ms = 0 a one-shot poll.
+external fn io.raw_from_fd(fd : Int) -> a
+external fn io.raw_read(h : Resource, n : Int) -> a
+external fn io.raw_read_after(h : Resource, n : Int, ms : Int) -> a
+external fn io.raw_write_after(h : Resource, s : String, ms : Int) -> a
+external fn io.raw_close(h) -> Int
+external fn io.raw_errno() -> Int
+
+pub type Fd {
+  Fd(Resource)
+}
+
+pub type IoErr {
+  IoFailed(errno : Int)
+  NotOwner
+  IoTimedOut(written : Int)
+  IoPartialErr(errno : Int, written : Int)
+}
+
+// from_fd: take over a raw fd. raw_from_fd returns the Resource on success
+// and Int -1 on failure (int? dispatches — there is no resource? predicate
+// by design, docs/c-resource-design.md §7).
+pub fn from_fd(fd : Int) -> result.Result(Fd, IoErr) {
+  let r = io.raw_from_fd(fd)
+  if int?(r) {
+    result.Err(IoFailed(io.raw_errno()))
+  } else {
+    result.Ok(Fd(r))
+  }
+}
+
+// read: at most n bytes. Ok(None) ONLY on eof; the fd not being ready is
+// not visible here — on EAGAIN the VM parks the proc and re-executes the
+// whole ccall on wake (do_ccall), so nil never reaches this match.
+pub fn read(f : Fd, n : Int) -> result.Result(option.Option(String), IoErr) {
+  match f {
+    Fd(h) -> read_fd(h, n)
+  }
+}
+
+fn read_fd(h, n) -> result.Result(option.Option(String), IoErr) {
+  match io.raw_read(h, n) {
+    'eof -> result.Ok(option.None)
+    -2 -> result.Err(NotOwner)
+    -1 -> result.Err(IoFailed(io.raw_errno()))
+    data -> result.Ok(option.Some(data))
+  }
+}
+
+// read_after: bounded read. IoTimedOut carries 0 — a read either got data
+// or did not; there is no partial-read bookkeeping (unlike write_after).
+pub fn read_after(f : Fd, n : Int, ms : Int) -> result.Result(option.Option(String), IoErr) {
+  match f {
+    Fd(h) -> read_after_fd(h, n, ms)
+  }
+}
+
+fn read_after_fd(h, n, ms) -> result.Result(option.Option(String), IoErr) {
+  match io.raw_read_after(h, n, ms) {
+    'eof -> result.Ok(option.None)
+    'timeout -> result.Err(IoTimedOut(0))
+    -2 -> result.Err(NotOwner)
+    -1 -> result.Err(IoFailed(io.raw_errno()))
+    data -> result.Ok(option.Some(data))
+  }
+}
+
+// write: write-all — retries suspension and partial writes until every byte
+// of s is out, then returns the total. Byte counting follows the v1 string
+// convention (codepoint == byte, same as tcp.write).
+pub fn write(f : Fd, s : String) -> result.Result(Int, IoErr) {
+  match f {
+    Fd(h) -> write_loop(h, s, 0, -1)
+  }
+}
+
+// write_after: bounded write-all (含多次部分写，deadline 是总时限，与
+// tcp.write_timeout 同形)。ms<=0 退化为 poll：一次尝试，不等待。
+pub fn write_after(f : Fd, s : String, ms : Int) -> result.Result(Int, IoErr) {
+  match f {
+    Fd(h) ->
+    if ms <= 0 {
+      // poll: a deadline already in the past — write_loop clamps the
+      // budget to 0, so exactly one write attempt happens, no waiting.
+      write_loop(h, s, 0, 0)
+    } else {
+      write_loop(h, s, 0, time.monotonic_ms() + ms)
+    }
+  }
+}
+
+// One write-all loop for all three shapes: `deadline` is an absolute
+// monotonic ms stamp, -1 = unbounded (EAGAIN waits on POLLOUT forever),
+// 0 = poll (see write_after). The write attempt always comes first — a
+// deadline that has already passed clamps the budget to 0 (a one-shot
+// poll) instead of skipping the attempt. The clamp is not just cosmetic:
+// lib/io.c treats a negative budget in raw_write_after as "no deadline",
+// so a plain `deadline - now` would silently turn an expired deadline
+// into an unbounded wait.
+fn write_loop(h, s, total, deadline) -> result.Result(Int, IoErr) {
+  let now = time.monotonic_ms()
+  let budget = if deadline < 0 {
+    -1
+  } else if now >= deadline {
+    0
+  } else {
+    deadline - now
+  }
+  match io.raw_write_after(h, s, budget) {
+    'timeout -> result.Err(IoTimedOut(total))
+    -2 -> result.Err(NotOwner)
+    -1 -> write_err(io.raw_errno(), total)
+    n ->
+    if n >= str.length(s) {
+      result.Ok(total + n)
+    } else if deadline >= 0 && time.monotonic_ms() >= deadline {
+      result.Err(IoTimedOut(total + n))
+    } else {
+      write_loop(h, str.substr(s, n, str.length(s) - n), total + n, deadline)
+    }
+  }
+}
+
+// -1 after some bytes already went out is a mid-stream failure: the errno
+// alone would hide the partial progress, so it becomes IoPartialErr.
+fn write_err(errno, written) -> result.Result(Int, IoErr) {
+  if written > 0 {
+    result.Err(IoPartialErr(errno, written))
+  } else {
+    result.Err(IoFailed(errno))
+  }
+}
+
+// close: deterministic release. Always Ok(1) on an owned handle (also on an
+// already-released one — idempotent, unlike tcp's raw close(2)).
+pub fn close(f : Fd) -> result.Result(Int, IoErr) {
+  match f {
+    Fd(h) ->
+    match io.raw_close(h) {
+      1 -> result.Ok(1)
+      -2 -> result.Err(NotOwner)
+      _ -> result.Err(IoFailed(io.raw_errno()))
+    }
+  }
+}
