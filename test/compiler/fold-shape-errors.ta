@@ -1,0 +1,17 @@
+// fold-shape-errors.ta — NEGATIVE test (issue #570): foldl/foldr take the
+// lambda as (acc, item) resp. (item, acc). Writing the order backwards makes
+// the expected side of the mismatch print as bare tvars ('a -> 'b -> 'a),
+// which carries no position semantics — the type error must therefore carry
+// a shape note naming the expected lambda shape.
+// Expected: rejected by typecheck, with the shape note on stderr.
+// expect: note: list.foldl expects fn(acc, item) -> acc (accumulator first)
+
+import "tinyactor:lib/list"
+import "tinyactor:lib/str"
+
+fn foldl_swapped() {
+  let words = ["a", "bb", "ccc"]
+  // wrong: (item, acc) order; body treats arg1 as acc(Int)
+  let total = list.foldl(fn(item, acc) { acc + str.length(item) }, 0, words)
+  print(total)
+}

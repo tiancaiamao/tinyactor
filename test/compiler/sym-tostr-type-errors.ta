@@ -1,0 +1,13 @@
+// sym-tostr-type-errors.ta — NEGATIVE test (issue #569, static path): the
+// statically-typed call path must keep rejecting a non-Symbol at compile
+// time with E0001. The runtime 'symtostrtype death (see
+// test/crash/sym-tostr-type-crash.ta) is only for values that cross the
+// dynamically-typed send/recv boundary.
+// Expected: rejected by typecheck.
+// expect: cannot unify Int with Symbol
+
+import "tinyactor:lib/str"
+
+fn int_to_str(n : Int) {
+  str.sym_to_str(n)
+}

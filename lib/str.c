@@ -300,9 +300,13 @@ static Val sym_to_str(VM *vm, Proc *p, Val *args, int nargs) {
         /* Strict, like the cartype/cdrtype opcode errors: silently
          * returning nil let type errors surface far from their cause
          * (issue #101). Reachable only via dynamically-typed values
-         * (FFI boundaries) — the static path is rejected by typecheck. */
-        fprintf(stderr, "error: str.sym_to_str: expected symbol, got tag=0x%04llx (raw=0x%llx)\n",
-                (unsigned long long)(args[0] >> 48), (unsigned long long)args[0]);
+         * (send/recv boundaries, FFI) — the static path is rejected by
+         * typecheck. A cfunc cannot die itself: set cfunc_die and let
+         * do_ccall collect it as an isolated 'symtostrtype death (crash
+         * report on stderr, non-zero exit when main dies), the same
+         * contract as the opcode type errors (issue #569). */
+        fprintf(stderr, "error: str.sym_to_str: expected Symbol, got %s\n", val_type_name(args[0]));
+        p->cfunc_die = "symtostrtype";
         return val_nil();
     }
     uint32_t idx = (uint32_t)val_get_symbol(args[0]);

@@ -2079,9 +2079,10 @@ notes : List(UndNote)) {
       let used2 = match su { SiteUsed(_, u) -> u }
       let head_line = str.concat(ehead, "\n")
       let out = if site_text == "" { head_line } else { str.concat(head_line, str.concat(site_text, "\n")) }
-      // undefined 类诊断在原文之后追加可 import 提示（issue #536）；查不到
-      // 就是空串，行为与从前逐字节一致。
-      let with_note = str.concat(out, undef_note(err, notes))
+      // 两类 note 都追加在诊断原文之后、查不到就是空串（行为与从前逐字
+      // 节一致）：undefined 类的可 import 提示（issue #536），以及
+      // foldl/foldr 写反参数顺序时的 lambda 形状提示（issue #570）。
+      let with_note = str.concat(out, str.concat(fold_shape_note(err, detail), undef_note(err, notes)))
       str.concat(with_note, tc_errors_text(rest, src, used2, disp, notes))
     }
   }
@@ -2458,6 +2459,36 @@ fn notes_text(name, notes : List(UndNote)) -> String {
         str.concat(line, notes_text(name, cdr(notes)))
       }
     }
+  }
+}
+
+// fold_shape_note(err, detail) — foldl/foldr 的 lambda 实参顺序写反时的形状
+// 提示（issue #570）。失败时期望侧显示为 tvar 化箭头（'a -> 'b -> 'a），
+// 位置语义全丢，而这两个函数的实参顺序恰是跨语言著名混淆点；只有失败参数
+// 是 lambda 位（arg 1）且 head 命中 hint 表的 TcMismatch 才追加 note，其它
+// E0001 不受影响。未来出现第三个非对称高阶函数，在 fold_shape_hint 加一个
+// 分支即可。
+fn fold_shape_note(err : typecheck.TcError, detail) -> String {
+  match err {
+    typecheck.TcMismatch(_, _, _) -> fold_shape_hint(detail)
+    _ -> ""
+  }
+}
+
+// fold_shape_hint(detail) — hint 表：命中返回 note 文本（含结尾换行），
+// 否则空串。detail 是最内层失败点说明（"arg 1 of list.foldl"），nil 或
+// 其它位置都不命中。
+fn fold_shape_hint(detail) -> String {
+  if null?(detail) {
+    ""
+  } else if detail == "arg 1 of list.foldl" {
+    str.concat("note: list.foldl expects fn(acc, item) -> acc (accumulator first); ",
+    "list.foldr expects fn(item, acc) -> acc\n")
+  } else if detail == "arg 1 of list.foldr" {
+    str.concat("note: list.foldr expects fn(item, acc) -> acc (element first); ",
+    "list.foldl expects fn(acc, item) -> acc\n")
+  } else {
+    ""
   }
 }
 
