@@ -814,8 +814,13 @@ ensure_tavm_driver() {
         echo "ensure_tavm_driver: (re)building driver seed" >&2
         # 先建临时文件再原子 mv：`make -j8 test` 时多个测试脚本会同时发现
         # driver 过期，直接写目标路径可能让并发读者拿到半个文件。
+        # 每个 `|| return 1` 都必须先说出原因（issue #507：Linux 上静默
+        # exit 1 只留一句 "(re)building driver seed"，80ms 退出无从排查）。
         local tmpdrv
-        tmpdrv=$(mktemp "$SCRIPT_DIR/lib/.bootstrap.XXXXXX") || return 1
+        tmpdrv=$(mktemp "$SCRIPT_DIR/lib/.bootstrap.XXXXXX") || {
+            echo "ensure_tavm_driver: mktemp failed for $SCRIPT_DIR/lib/.bootstrap.XXXXXX (rc=$?)" >&2
+            return 1
+        }
         # 自重建（路线图 7b-2 自举）：现有 .tabc 编自己——同源码同输出
         # byte-identical；改过源码时产出新源码的编译物（旧编译器编新源码
         # 是 bootstrap 常规）。
@@ -823,11 +828,30 @@ ensure_tavm_driver() {
         # build_tavm 约定；参数已是绝对路径，换 CWD 无副作用）。模块解析的
         # 根由 driver 从入口文件位置推出来，与 cwd / 环境变量无关，所以这里
         # 不需要再钉住任何基准（TA_PROJECT_ROOT 已退役）。
-        (cd "$SCRIPT_DIR" && "$TAVM" -q "$TAVM_DRIVER_BC" "$driver_src" "$tmpdrv" "") || {
+        # tavm 的 stdout/stderr 落进日志文件再带前缀重放：失败原因不依赖
+        # 调用方怎么重定向（CI 只截第一行的场景也能看到前缀行）。
+        local rebuild_log
+        rebuild_log=$(mktemp "${TMPDIR:-/tmp}/tavm-rebuild.XXXXXX") || {
+            echo "ensure_tavm_driver: mktemp failed for rebuild log (TMPDIR=${TMPDIR:-unset}) (rc=$?)" >&2
             rm -f "$tmpdrv"
             return 1
         }
-        mv -f "$tmpdrv" "$TAVM_DRIVER_BC"
+        (cd "$SCRIPT_DIR" && "$TAVM" -q "$TAVM_DRIVER_BC" "$driver_src" "$tmpdrv" "") \
+            >"$rebuild_log" 2>&1
+        local rc=$?
+        if [ "$rc" -ne 0 ]; then
+            echo "ensure_tavm_driver: seed rebuild failed (rc=$rc):" >&2
+            echo "  cmd: (cd $SCRIPT_DIR && $TAVM -q $TAVM_DRIVER_BC $driver_src $tmpdrv '')" >&2
+            sed 's/^/  tavm: /' "$rebuild_log" >&2
+            rm -f "$tmpdrv" "$rebuild_log"
+            return 1
+        fi
+        rm -f "$rebuild_log"
+        mv -f "$tmpdrv" "$TAVM_DRIVER_BC" || {
+            echo "ensure_tavm_driver: mv $tmpdrv -> $TAVM_DRIVER_BC failed (rc=$?)" >&2
+            rm -f "$tmpdrv"
+            return 1
+        }
     fi
 }
 
