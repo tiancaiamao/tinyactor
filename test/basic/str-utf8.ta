@@ -1,0 +1,82 @@
+// Test: rune-based string functions str.char_length / str.char_slice.
+//
+// The low-level str primitives are byte-semantics (str.length counts
+// bytes, str.char_at indexes bytes). These two upper functions are the
+// rune-caliber counterpart:
+//   * char_length: UTF-8 continuation bytes (0x80..0xBF) don't count.
+//     On legal UTF-8 this equals Go's utf8.RuneCountInString; on illegal
+//     bytes each leading (non-continuation) byte counts 1.
+//   * char_slice: rune-indexed slice, at most n runes from rune `start`.
+//     n <= 0 -> "". start out of range -> "". A rune index lands on a
+//     rune start by construction (see lib/str.c), so the result never
+//     splits a legal character; orphan continuation bytes on illegal
+//     input attach to the preceding rune.
+//
+// Expected: "ok - <label>" for every check, then PASS.
+// expect: PASS
+
+import "tinyactor:lib/str"
+
+fn check(label, got, want) {
+  let pass = str.eq(got, want)
+  if pass {
+    print(str.concat("ok - ", label))
+  } else {
+    print(str.concat("FAIL - ", str.concat(label, str.concat(": got ", str.concat(got, str.concat(", want ", want))))))
+  }
+  if pass { 1 } else { 0 }
+}
+
+fn check_int(label, got, want) {
+  check(label, str.from_int(got), want)
+}
+
+fn main() {
+  // ---- char_length ----
+  let ok1 = check_int("char_length ascii", str.char_length("abc"), "3")
+  let ok2 = check_int("char_length ellipsis", str.char_length("…"), "1")
+  let ok3 = check_int("char_length cjk+ascii mix", str.char_length("中a中"), "3")
+  let ok4 = check_int("char_length empty", str.char_length(""), "0")
+  // CRLF are separate runes; emoji is F0 9F 8E 89 = 1 rune.
+  let ok5 = check_int("char_length crlf+emoji", str.char_length("a\r\n🎉中"), "5")
+  let ok6 = check_int("char_length vs byte length", str.length("…"), "3")
+
+  // ---- char_slice ----
+  let ok7 = check("char_slice basic", str.char_slice("a…中b", 1, 2), "…中")
+  let ok8 = check("char_slice n overshoot takes to end", str.char_slice("a…中b", 2, 99), "中b")
+  let ok9 = check("char_slice start out of range", str.char_slice("a…中b", 4, 1), "")
+  let ok10 = check("char_slice start past range", str.char_slice("a…中b", 99, 1), "")
+  let ok11 = check("char_slice n zero", str.char_slice("a…中b", 0, 0), "")
+  let ok12 = check("char_slice n negative", str.char_slice("a…中b", 0, -2), "")
+  let ok13 = check("char_slice start negative", str.char_slice("a…中b", -1, 2), "")
+  let ok14 = check("char_slice empty string", str.char_slice("", 0, 3), "")
+  let ok15 = check("char_slice whole string", str.char_slice("a…中b", 0, 4), "a…中b")
+  let ok16 = check("char_slice emoji kept whole", str.char_slice("🎉中", 0, 1), "🎉")
+
+  // ---- illegal-byte pinning: each leading byte counts 1, an orphan
+  // continuation byte attaches to the preceding rune. E4 B8 alone is an
+  // incomplete character: char_length = 1, slice(0,1) = both bytes,
+  // start = 1 is out of range -> "". (A rune index can never land
+  // mid-character — boundaries are rune starts by construction.)
+  let bad = str.concat(str.chr(228), str.chr(184)) // E4 B8: incomplete char
+  let ok17 = check_int("char_length incomplete char", str.char_length(bad), "1")
+  let ok18 = check("char_slice incomplete char kept whole", str.char_slice(bad, 0, 1), bad)
+  let ok19 = check("char_slice past incomplete char", str.char_slice(bad, 1, 1), "")
+
+  // ---- round-trip invariant: slice(0, char_length(s)) == s ----
+  let samples = cons("abc", cons("…", cons("中a中", cons("a\r\n🎉中", cons("", nil)))))
+  let ok20 = check("roundtrip abc", str.char_slice("abc", 0, str.char_length("abc")), "abc")
+  let ok21 = check("roundtrip ellipsis", str.char_slice("…", 0, str.char_length("…")), "…")
+  let ok22 = check("roundtrip cjk mix", str.char_slice("中a中", 0, str.char_length("中a中")), "中a中")
+  let ok23 = check("roundtrip crlf emoji", str.char_slice("a\r\n🎉中", 0, str.char_length("a\r\n🎉中")), "a\r\n🎉中")
+  let ok24 = check("roundtrip empty", str.char_slice("", 0, str.char_length("")), "")
+
+  let total = ok1 + ok2 + ok3 + ok4 + ok5 + ok6 + ok7 + ok8 + ok9 + ok10 +
+              ok11 + ok12 + ok13 + ok14 + ok15 + ok16 + ok17 + ok18 + ok19 +
+              ok20 + ok21 + ok22 + ok23 + ok24
+  if total == 24 {
+    print("PASS")
+  } else {
+    print(str.concat("FAIL - ", str.concat(str.from_int(24 - total), " of 24 checks failed")))
+  }
+}

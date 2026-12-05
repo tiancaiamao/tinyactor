@@ -520,7 +520,16 @@ x |> { show(7) }// parse error
 - **高层函数**——`import "tinyactor:lib/str" as str` 后可用：
   `str.split(s, sep)`、`str.join(lst, sep)`、`str.trim(s)`、`str.replace(s, o, n)`、
   `str.upper(s)`、`str.lower(s)`、`str.parse_float(s)`、`str.from_float(f)`、
-  `str.from_base(s, base)`、`str.to_base(n, base)`、`str.cmp(a, b)`
+  `str.from_base(s, base)`、`str.to_base(n, base)`、`str.cmp(a, b)`、
+  `str.char_length(s)`、`str.char_slice(s, start, n)`
+
+  **字节语义**：上表低层原语全是**字节口径**——`str.length` 数字节、
+  `str.char_at(s, i)` 按字节下标取字节值（读作 byte_at，改名另案）、
+  `str.substr` 按字节切。非 ASCII 文本用高层 rune 口径的两个函数：
+  `str.char_length` 数字符（UTF-8 续字节 0x80..0xBF 不计数，合法 UTF-8
+  等于 Go 的 `utf8.RuneCountInString`，非法字节每个前导字节计 1）；
+  `str.char_slice(s, start, n)` 按字符下标截取至多 n 个字符
+  （`n <= 0` → `""`，`start` 越界 → `""`，合法 UTF-8 永不切出半个字符）。
 
   **别名规则**：`import "…:lib/str" as X` 之后，本文件里裸名 `str`
   就被遮蔽——`X` 不是 `str` 时低层 `str.length` 等**全部不可用**
