@@ -62,6 +62,10 @@ Commands:
                                generated, never committed
   vendor --update [tree]       Re-resolve one (or every) git tree against
                                its ref's current head and refresh the lock
+  --version                    Print the toolchain identity: stamped commit
+                               + TA_ABI_VERSION / TA_BC_VERSION (same line
+                               as `tavm --version`; the install root is
+                               versioned as one unit, not per binary)
   init                         Scaffold ./tinyactor.deps with this
                                installation as a tree (then run `vendor`)
   help                         Show this help
@@ -1120,6 +1124,13 @@ case "$CMD" in
         if [ $# -gt 0 ]; then usage; fi
         cmd_init
         exit $?
+        ;;
+    --version)
+        # 版本身份（issue #573）：真身在 tavm 的烙印（TOOLCHAIN_VERSION 进
+        # CFLAGS），这里只转述——同一安装根的两个入口永远报同一个版本，
+        # 非 git 环境（make install 的安装根）也成立，不另养一套 git 探测。
+        require_tavm || exit 1
+        exec "$TAVM" --version
         ;;
     help|--help|-h)
         usage
