@@ -1,0 +1,9 @@
+// test/compiler/string-escape-parse-errors.ta — issue #567: an unknown escape
+// sequence in a string literal must be a compile-time error, not silently kept
+// as backslash + char. Supported: \n \r \t \0 \\ \" \' \xNN.
+// expect: parse error
+
+fn main() {
+  let a = "bad\qescape"
+  let b = "keep\xZZraw"
+}
