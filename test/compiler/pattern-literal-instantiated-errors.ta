@@ -1,0 +1,18 @@
+// Test: on a generic ADT instantiated at Bool, a mismatched literal arm is
+// still rejected (E0007, issue #562 check runs through the instantiation)
+// and mismatched literal pairs cannot prove exhaustiveness — the #561
+// completion requires the field to be Bool at this use, and `1`/`0` are not
+// Bool values, so the match still needs an explicit `_ ->` arm.
+// expect: Int literal '1' does not match field type 'Bool'
+type WrapB(a) { WrapB(v : a) }
+
+fn f(w : WrapB(Bool)) -> Int {
+  match w {
+    WrapB(1) -> 1
+    WrapB(0) -> 2
+  }
+}
+
+fn main() {
+  print(0)
+}

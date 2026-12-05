@@ -32,6 +32,13 @@
 //   reader_close(r)   -> Result(int)           Ok(1), or Err("closed") on
 //                                             repeat close
 //
+// File locks — multi-writer exclusion via flock on a persistent lock file:
+//
+//   lock(path)      -> Result(FileLock)       blocking exclusive lock
+//   try_lock(path)  -> Result(FileLock)       Err("io") on immediate conflict
+//   unlock(l)       -> Result(int)            Ok(1); Err("not owner") /
+//                                             Err("closed") same as Reader
+//
 // Semantics chosen here (also documented in lib/file.ta):
 // - Out of range: SHORT READ, not an error. The window [offset,
 //   offset+length) is clamped at EOF; an offset at or past EOF yields
@@ -62,9 +69,9 @@ external fn file.raw_reader_read_range(h : Resource, offset : Int, length : Int)
 external fn file.raw_reader_close(h) -> Int
 external fn file.append(String, String) -> Int
 external fn file.write_sync(String, String) -> Int
-external fn file.lock(String) -> Int
-external fn file.try_lock(String) -> Int
-external fn file.unlock(Int) -> Int
+external fn file.lock(path : String) -> a
+external fn file.try_lock(path : String) -> a
+external fn file.unlock(h : Resource) -> Int
 
 fn lift_code(code) {
 
@@ -75,10 +82,39 @@ fn lift_code(code) {
 pub fn append(path, text) { lift_code(file.append(path, text)) }
 pub fn write_sync(path, text) { lift_code(file.write_sync(path, text)) }
 
-// lock/try_lock 返回 fd；-1 表示冲突或 IO 错误。unlock 必须是配对的 fd。
-pub fn lock(path) { lift_code(file.lock(path)) }
-pub fn try_lock(path) { lift_code(file.try_lock(path)) }
-pub fn unlock(fd) { lift_code(file.unlock(fd)) }
+// FileLock: 同 FileReader——ADT 构造器即能力证明，裸 Resource 伪造不出来。
+// 锁文件持久存在（0600），锁本身随句柄释放（unlock / GC / actor 死亡 /
+// VM teardown 任一路径关掉 fd）而消亡；多进程互斥由 flock 保证。
+type FileLock {
+  FL(Resource)
+}
+
+// lock/try_lock: Ok(FileLock) 独占持有；Err("io") = 冲突（try_lock）或
+// 打开/flock 失败。阻塞与立即拒绝的差异在 C 侧 lock_fd 的 LOCK_NB。
+pub fn lock(path : String) {
+  lift_lock(file.lock(path))
+}
+
+pub fn try_lock(path : String) {
+  lift_lock(file.try_lock(path))
+}
+
+// lift_lock: Resource | -1（冲突或 IO 错误）→ Result(FileLock)。
+fn lift_lock(h) {
+  if int?(h) {
+    result.Err("io")
+  } else {
+    result.Ok(FL(h))
+  }
+}
+
+// unlock: 释放锁并关闭锁文件 fd。Ok(1)；Err("not owner")（句柄被 send 走）；
+// Err("closed")（重复解锁 / 已释放）。
+pub fn unlock(l : FileLock) {
+  match l {
+    FL(h) -> lift_reader_int(file.unlock(h))
+  }
+}
 
 // read_range: Err("io") 表示文件缺失/非法参数；Ok 的字符串可能比请求的
 

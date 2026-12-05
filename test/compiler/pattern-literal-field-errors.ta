@@ -1,0 +1,60 @@
+// Test: a literal in a constructor pattern is checked against the field's
+// declared type (issue #562). Literals compare by value (#521), so a
+// mismatched literal arm never matches — rejected at compile time instead
+// of silently falling through to another arm / nil at runtime.
+// expect: Bool literal 'true' does not match field type 'Symbol'
+type T { T(s : Symbol, n : Int) }
+
+// issue 原复现：Symbol 字段配 Bool 字面量臂，曾编译通过、运行落兜底
+fn f(t : T) -> Int {
+  match t {
+    T(true, _) -> 1
+    T(false, _) -> 2
+  }
+}
+
+// Symbol 字段配 Int 字面量
+fn m(t : T) -> Int {
+  match t {
+    T(1, _) -> 1
+    T(2, _) -> 2
+  }
+}
+
+type B { B(flag : Bool) }
+
+// Bool 字段配 Int / String / Symbol 字面量
+fn g(b : B) -> Int {
+  match b {
+    B(1) -> 1
+    B(0) -> 2
+  }
+}
+
+fn h(b : B) -> Int {
+  match b {
+    B("yes") -> 1
+    B("no") -> 2
+  }
+}
+
+fn q(b : B) -> Int {
+  match b {
+    B('yes) -> 1
+    B('no) -> 2
+  }
+}
+
+type P { P(n : Int, s : String) }
+
+// Int 字段配 Bool 字面量
+fn k(p : P) -> Int {
+  match p {
+    P(true, _) -> 1
+    P(false, _) -> 2
+  }
+}
+
+fn main() {
+  print(0)
+}
