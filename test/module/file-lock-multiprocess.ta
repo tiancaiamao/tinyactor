@@ -1,0 +1,86 @@
+// test/module/file-lock-multiprocess.ta — flock 跨进程互斥：真实两个进程。
+//
+// 子进程（helpers/lock-holder.ta）持锁期间，父进程的 fs.try_lock 必须
+// 立即冲突拒绝；子进程退出（wait 收尸 → fd 关闭 → 锁消亡）后 try_lock
+// 重新可得。同进程的重入/互斥（file-append-lock.ta）不算数：flock 挂在
+// open file description 上，只有另一个进程才能真正钉死多写者语义。
+//
+// Every check helper prints "ok - <label>" or a "FAIL - <label>" detail
+// line and returns 1/0. PASS is printed only when ALL checks passed (same
+// contract as file-append-lock.ta).
+//
+// Expected: "ok - <label>" for every check, then PASS.
+// expect: PASS
+
+import "tinyactor:lib/fs"
+import "tinyactor:lib/net"
+import "tinyactor:lib/process"
+import "tinyactor:lib/result"
+import "tinyactor:lib/str"
+import "tinyactor:lib/vm"
+
+fn check(label, pass) {
+  if pass {
+    print(str.concat("ok - ", label))
+  } else {
+    print(str.concat("FAIL - ", label))
+  }
+  if pass { 1 } else { 0 }
+}
+
+// 读子进程 stdout 直到 marker 出现（500ms 一轮，总上限 4s 超时即放弃），
+// 返回累计输出。nil = not ready → retry，'eof / 'timeout / -1 就地截断。
+fn read_until(fd, acc, marker, rounds) {
+  if rounds <= 0 { acc } else {
+    match net.read_timeout(fd, 4096, 500) {
+      d when null?(d) -> read_until(fd, acc, marker, rounds - 1)
+      'eof -> acc
+      'timeout -> read_until(fd, acc, marker, rounds - 1)
+      -1 -> acc
+      d -> {
+        let next = str.concat(acc, d)
+        if str.index_of(next, marker) >= 0 { next } else {
+          read_until(fd, next, marker, rounds - 1)
+        }
+      }
+    }
+  }
+}
+
+fn main() {
+  let lock = str.concat("/tmp/ta_lock_multiproc_",
+    str.concat(str.from_int(vm.time_us()), ".lock"))
+  match process.run("./tinyactor",
+    ["run", "test/module/helpers/lock-holder.ta", lock]) {
+    result.Err(e) -> {
+      print(str.concat("FAIL - spawn child: ", e))
+      print("FAIL")
+    }
+    result.Ok(p) -> {
+      let rd = process.stdout_r(p)
+      let out = read_until(rd, "", "locked", 8)
+      let c1 = check("child acquired lock", str.index_of(out, "locked") >= 0)
+      let conflict = fs.try_lock(lock)
+      let c2 = check("cross-process try_lock rejected",
+        match conflict { result.Err(_) -> true; _ -> false })
+      let code = process.wait(p)
+      let c3 = check("child exit 0", code == 0)
+      // wait 已收尸：子进程的锁 fd 随进程消亡，锁此时必然空闲。
+      let c4 = match fs.try_lock(lock) {
+        result.Ok(l) -> {
+          let u = fs.unlock(l)
+          check("lock re-acquired after child exit", true) +
+            check("final unlock ok",
+              match u { result.Ok(v) -> v == 1; _ -> false })
+        }
+        result.Err(_) -> {
+          check("lock re-acquired after child exit", false) +
+            check("final unlock ok", false)
+        }
+      }
+            if c1 + c2 + c3 + c4 == 5 { print("PASS") } else {
+        print(str.concat("FAIL - ", str.concat(str.from_int(5 - c1 - c2 - c3 - c4), " of 5 checks failed")))
+      }
+    }
+  }
+}

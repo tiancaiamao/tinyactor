@@ -1,0 +1,28 @@
+// test/module/helpers/lock-holder.ta — flock 跨进程测试的持锁子进程。
+//
+// 用法: ./tinyactor run test/module/helpers/lock-holder.ta <lockpath>
+// 拿到锁 → 打印 "locked"（print 自带 flush）→ 睡 2s（父进程在此窗口
+// 验证 try_lock 冲突拒绝）→ 释放并退出。拿不到锁打印 "lock-failed"
+// 并 exit 1，父进程的 wait 退出码能区分这条失败路径。
+
+import "tinyactor:lib/fs"
+import "tinyactor:lib/list"
+import "tinyactor:lib/os"
+import "tinyactor:lib/result"
+import "tinyactor:lib/time"
+
+fn main() {
+  let argv = os.args()
+  let path = list.nth(argv, 1)
+  match fs.lock(path) {
+    result.Ok(l) -> {
+      print("locked")
+      let _ = time.sleep(2000)
+      let _ = fs.unlock(l)
+    }
+    result.Err(_) -> {
+      print("lock-failed")
+      os.exit(1)
+    }
+  }
+}

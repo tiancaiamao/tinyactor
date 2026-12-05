@@ -20,8 +20,9 @@
  *   file.raw_reader_close(h) -> 1 | -1 | -2     (deterministic release)
  *   file.append(path, data)     -> Int (1 ok, -1 error; O_APPEND + fsync)
  *   file.write_sync(path, data) -> Int (1 ok, -1 error; tmp + fsync + rename)
- *   file.lock(path)/file.try_lock(path) -> fd | -1 (flock LOCK_EX)
- *   file.unlock(fd)             -> Int (1 ok, -1 error; unlock + close)
+ *   file.lock(path)/file.try_lock(path) -> Resource | -1 (flock LOCK_EX)
+ *   file.unlock(h)              -> Int (1 ok, -1 released, -2 not owner)
+ *                               (unlock + close; the lock dies with the fd)
  *
  * Status convention: file.write/file.mkdir_p keep their historical 1/0/-1
  * status. The newer filesystem functions follow the unified signal
@@ -143,16 +144,17 @@ static Val file_read_range(VM *vm, Proc *p, Val *args, int nargs) {
     return result;
 }
 
-/* Reader handle: the fd lives in a heap-external payload owned by one
- * Resource header (docs/c-resource-design.md). No module table, no lock.
- * lseek + read advance the fd's own position; each call seeks to the
- * requested byte offset explicitly. */
+/* Owned-fd payload: the Reader handle and the file lock share it — both are
+ * "one open fd, released deterministically" (unlock / close / GC / actor
+ * death / VM teardown). No module table, no lock. The Reader advances the
+ * fd's own position with lseek + read; each call seeks to the requested
+ * byte offset explicitly. */
 typedef struct {
     int fd;
-} ReaderState;
+} FdState;
 
-static void reader_dtor(void *p) {
-    ReaderState *s = (ReaderState *)p;
+static void fd_dtor(void *p) {
+    FdState *s = (FdState *)p;
     if (s->fd >= 0)
         close(s->fd);
     free(s);
@@ -166,13 +168,13 @@ static Val file_raw_reader_open(VM *vm, Proc *p, Val *args, int nargs) {
     int fd = open(hs->data, O_RDONLY | O_CLOEXEC);
     if (fd < 0)
         return val_int(-1);
-    ReaderState *s = (ReaderState *)malloc(sizeof(ReaderState));
+    FdState *s = (FdState *)malloc(sizeof(FdState));
     if (!s) {
         close(fd);
         return val_int(-1);
     }
     s->fd = fd;
-    return ta_resource_new(p, s, reader_dtor);
+    return ta_resource_new(p, s, fd_dtor);
 }
 
 /* raw_reader_read_range(h, offset, length) -> String | -1 | -2.
@@ -191,7 +193,7 @@ static Val file_raw_reader_read_range(VM *vm, Proc *p, Val *args, int nargs) {
     if (offset < 0 || length < 0 || length > INT_MAX - 1)
         return val_int(-1);
 
-    ReaderState *s = (ReaderState *)r->res->ptr;
+    FdState *s = (FdState *)r->res->ptr;
     if (lseek(s->fd, (off_t)offset, SEEK_SET) == (off_t)-1)
         return val_int(-1);
 
@@ -410,38 +412,48 @@ static Val file_write_sync(VM *vm, Proc *p, Val *args, int nargs) {
     return val_int(-1);
 }
 
-/* flock: 与原版 pkg/session/session.go 同语义——锁文件持久存在，
- * 锁本身随 fd 关闭/进程退出释放；另一个写者阻塞等待。 */
-static int lock_fd(Val path, int nonblock) {
+/* lock_fd: 与原版 pkg/session/session.go 同语义——锁文件持久存在（0600），
+ * 锁本身随 fd 关闭/进程退出释放；另一个写者阻塞（try_lock 则立即失败）。
+ * fd 以 Resource 交付而非裸 int：裸 int 一次误传就能 close 任意 fd，
+ * Resource 让 unlock 只可能作用于本模块开出的 fd。 */
+static Val lock_fd(VM *vm, Proc *p, Val path, int nonblock) {
     if (!val_is_string(path))
-        return -1;
+        return val_int(-1);
     HeapString *hs = val_get_string(path);
     int fd = open(hs->data, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
     if (fd < 0)
-        return -1;
+        return val_int(-1);
     int op = LOCK_EX | (nonblock ? LOCK_NB : 0);
     if (flock(fd, op) != 0) {
         close(fd);
-        return -1;
-    }
-    return fd;
-}
-
-static Val file_lock(VM *vm, Proc *p, Val *args, int nargs) { return val_int(lock_fd(args[0], 0)); }
-
-static Val file_try_lock(VM *vm, Proc *p, Val *args, int nargs) {
-    return val_int(lock_fd(args[0], 1));
-}
-
-static Val file_unlock(VM *vm, Proc *p, Val *args, int nargs) {
-    if (!val_is_int(args[0]) || val_get_int(args[0]) < 0)
         return val_int(-1);
-    int fd = (int)val_get_int(args[0]);
-    if (flock(fd, LOCK_UN) != 0) {
+    }
+    FdState *s = (FdState *)malloc(sizeof(FdState));
+    if (!s) {
         close(fd);
         return val_int(-1);
     }
-    return val_int(close(fd) == 0 ? 1 : -1);
+    s->fd = fd;
+    return ta_resource_new(p, s, fd_dtor);
+}
+
+static Val file_lock(VM *vm, Proc *p, Val *args, int nargs) { return lock_fd(vm, p, args[0], 0); }
+
+static Val file_try_lock(VM *vm, Proc *p, Val *args, int nargs) {
+    return lock_fd(vm, p, args[0], 1);
+}
+
+/* unlock(h) -> 1 | -1 | -2：显式 LOCK_UN 后释放句柄（dtor 关 fd，
+ * 锁随之消亡）。-1 = 已释放/非法句柄，-2 = 非属主（句柄被 send 走）。 */
+static Val file_unlock(VM *vm, Proc *p, Val *args, int nargs) {
+    HeapResource *r;
+    int st = ta_resource_open(args[0], p, &r, -1);
+    if (st < 0)
+        return val_int(st);
+    FdState *s = (FdState *)r->res->ptr;
+    int ok = flock(s->fd, LOCK_UN) == 0;
+    ta_resource_release(r);
+    return val_int(ok ? 1 : -1);
 }
 
 TaFunc file_funcs[] = {{"read", file_read, 1},
