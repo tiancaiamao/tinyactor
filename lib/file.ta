@@ -22,17 +22,18 @@
 //
 // No runtime lift lives here; this file is the signature layer only.
 
-// append/write_sync/lock/try_lock/unlock: 返回 1（成功）/ fd ≥ 0 / -1（失败）；
-// fs.ta 把 -1 抬为 Err("io")。append 内部 O_APPEND + fsync；write_sync 内部
-// tmp + fsync + rename；lock 用 flock(LOCK_EX)，try_lock 用 LOCK_EX|LOCK_NB。
+// append/write_sync: 返回 1（成功）/ -1（失败）；fs.ta 把 -1 抬为 Err("io")。
+// append 内部 O_APPEND + fsync；write_sync 内部 tmp + fsync + rename。
+// lock/try_lock: 成功返回 Resource 锁句柄，-1 = 冲突（try_lock）或 IO 错误；
+// unlock(h): 1 | -1（已释放）| -2（非属主）。fs.ta 抬为 Result(FileLock)。
 external fn file.mkdir_p(String) -> Int
 
 external fn file.read_range(String, Int, Int) -> String
 external fn file.append(String, String) -> Int
 external fn file.write_sync(String, String) -> Int
-external fn file.lock(String) -> Int
-external fn file.try_lock(String) -> Int
-external fn file.unlock(Int) -> Int
+external fn file.lock(path : String) -> a
+external fn file.try_lock(path : String) -> a
+external fn file.unlock(h : Resource) -> Int
 
 // C signatures (lib/file.c): list_dir String -> List(String)|-1,
 // cwd -> String|-1, stat String -> List(Int)|-1 (fixed [size, mtime]).
