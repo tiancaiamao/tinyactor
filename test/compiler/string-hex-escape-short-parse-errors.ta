@@ -1,0 +1,8 @@
+// test/compiler/string-hex-escape-short-parse-errors.ta — issue #567: a
+// truncated \x escape (fewer than two hex digits before the string ends) must
+// be a compile-time error, not silently kept literal as "\x4".
+// expect: parse error
+
+fn main() {
+  let a = "bad\x4"
+}

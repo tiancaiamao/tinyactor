@@ -1,0 +1,7 @@
+// test/compiler/string-hex-escape-digit-parse-errors.ta — issue #567: a bad
+// hex digit in \xNN must be a compile-time error, not silently kept literal.
+// expect: parse error
+
+fn main() {
+  let a = "bad\xZZ"
+}

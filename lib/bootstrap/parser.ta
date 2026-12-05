@@ -1,5 +1,6 @@
 import "tinyactor:lib/str"
 import "tinyactor:lib/list" as list
+import "tinyactor:lib/option"
 import "tinyactor:lib/vm"
 import "tinyactor:lib/bootstrap/tokenizer" as tokenizer
 import "tinyactor:lib/bootstrap/ast" as ast
@@ -442,8 +443,12 @@ fn parse_operand(toks, pos) -> Step {
     Step(form.lst([form.sym('float), form.from_untyped(val)]), pos + 1)
   } else if typ == 'string {
     // String literal: the token carries the raw source text; decode it here
-    // with the same escape table char literals use.
-    Step(form.from_untyped(tokenizer.unescape(val)), pos + 1)
+    // with the same escape table char literals use. An unknown escape is a
+    // parse error, never silently kept literal (issue #567).
+    match tokenizer.unescape(val) {
+      option.Some(s) -> Step(form.from_untyped(s), pos + 1)
+      option.None -> mk_parse_error_at("unknown escape in string literal; supported: \\n \\r \\t \\0 \\\\ \\\" \\' \\xNN", pos)
+    }
   } else if typ == 'kw {
     // nil/true/false keywords, then form keywords
     if val == "nil" {
@@ -1427,7 +1432,10 @@ fn parse_pattern(toks, pos) -> Step {
     // with a clear parse error so the program fails at compile time.
     mk_parse_error("float literals cannot be used in patterns", pos + 1)
   } else if typ == 'string {
-    Step(form.from_untyped(tokenizer.unescape(val)), pos + 1)
+    match tokenizer.unescape(val) {
+      option.Some(s) -> Step(form.from_untyped(s), pos + 1)
+      option.None -> mk_parse_error_at("unknown escape in string literal; supported: \\n \\r \\t \\0 \\\\ \\\" \\' \\xNN", pos)
+    }
   } else if typ == 'kw {
     if val == "nil" {
       Step(form.FAtom(ast.CNil), pos + 1)

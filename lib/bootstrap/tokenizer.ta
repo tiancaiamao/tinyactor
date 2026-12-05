@@ -355,9 +355,9 @@ type CharLit {
 // read_string_lit: scan the content of a string literal from `i` (first
 // content char), keeping the raw source text (escapes NOT decoded) as the
 // token payload. `unescape` below decodes it with the same escape_value table
-// as char literals, at the parser layer where the AST is built. Keeping NUL
-// out of the token payload matters: vm.tok_val reads a C string, so a byte 0
-// there would truncate the token value before the parser ever sees it.
+// as char literals, at the parser layer where the AST is built. Keeping the
+// payload raw also keeps bytes 0 out of the token payload entirely — only
+// escape spellings can put a NUL in a string.
 // An escaped quote does NOT terminate the string. Unterminated strings report
 // the raw content for error reporting.
 // line_delta is the number of '\n' consumed inside the literal, so callers
@@ -437,39 +437,40 @@ fn hex_digit(c) {
 
 // unescape(s): decode the RAW payload of a string token. escape_value and
 // hex_digit are the one escape table shared with char literals; the parser
-// calls this when it builds a string AST node. Unknown escapes keep backslash
-// + char, as string literals always have.
-pub fn unescape(s) {
+// calls this when it builds a string AST node. An unknown escape (or a
+// malformed \xNN) returns None — the parser reports it as a parse error
+// (issue #567); escapes are never silently kept literal.
+pub fn unescape(s) -> option.Option(String) {
   unescape_at(s, 0, str.length(s), "")
 }
 
-fn unescape_at(s, i, len, acc) {
+fn unescape_at(s, i, len, acc) -> option.Option(String) {
   if i >= len {
-    acc
+    option.Some(acc)
   } else {
     let c = str.char_at(s, i)
     if c == '\\' {
       if i + 1 >= len {
-        str.concat(acc, str.chr(c))
+        // A lone backslash at the end is not a supported escape either.
+        option.None
       } else {
         let e = str.char_at(s, i + 1)
         if e == 'x' {
-          // A full hex pair is needed; otherwise "\x" stays literal and the
-          // following digits are ordinary characters.
-          let raw_x = str.concat(acc, "\\x")
+          // A full hex pair is required; a malformed \xNN is an error, not
+          // a literal "\x" followed by ordinary characters.
           if i + 3 < len {
             let hi = hex_digit(str.char_at(s, i + 2))
             let lo = hex_digit(str.char_at(s, i + 3))
             if hi >= 0 {
               if lo >= 0 {
                 unescape_at(s, i + 4, len, str.concat(acc, str.chr(hi * 16 + lo)))
-              } else { unescape_at(s, i + 2, len, raw_x) }
-            } else { unescape_at(s, i + 2, len, raw_x) }
-          } else { unescape_at(s, i + 2, len, raw_x) }
+              } else { option.None }
+            } else { option.None }
+          } else { option.None }
         } else {
           let v = escape_value(e)
           if v < 0 {
-            unescape_at(s, i + 2, len, str.concat(acc, str.concat(str.chr(c), str.chr(e))))
+            option.None
           } else {
             unescape_at(s, i + 2, len, str.concat(acc, str.chr(v)))
           }

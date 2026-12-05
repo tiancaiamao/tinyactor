@@ -599,6 +599,7 @@ typedef struct {
     int64_t num;
     int64_t at; /* 0-based source offset of the token's first char */
     char *str;
+    int str_len; /* byte length of str — payloads may contain NUL (#566) */
 } TokEntry;
 
 typedef struct {
@@ -683,6 +684,7 @@ static Val vm_make_tok_vec_fn(VM *vm, Proc *p, Val *args, int nargs) {
                 } else if (val_is_string(payload)) {
                     HeapString *hs = val_get_string(payload);
                     e->val_type = 2;
+                    e->str_len = (int)hs->len;
                     e->str = malloc((size_t)hs->len + 1);
                     memcpy(e->str, hs->data, (size_t)hs->len);
                     e->str[hs->len] = '\0';
@@ -727,7 +729,7 @@ static Val vm_tok_val_fn(VM *vm, Proc *p, Val *args, int nargs) {
     case 1:
         return val_int(e->num);
     case 2:
-        return val_string(p, e->str, (int)strlen(e->str));
+        return val_string(p, e->str, e->str_len);
     default:
         return val_nil();
     }

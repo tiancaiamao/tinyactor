@@ -1,0 +1,25 @@
+// test/basic/nul-string-literal.ta — issues #566 + #567(\0 alias): NUL bytes
+// survive the whole literal pipeline. TA strings are char* + len, so a byte 0
+// is an ordinary character: \x00 and \0 literals keep it, and concatenation
+// does not treat it as a terminator.
+// expect: PASS nul-string-literal
+
+import "tinyactor:lib/str"
+
+fn check(label, got, want) {
+  if got == want {
+    print(str.concat("ok - ", label))
+  } else {
+    print(str.concat("FAIL - ", label))
+  }
+}
+
+fn main() {
+  check("NUL at start (\\0)", str.length("\0abcd"), 5)
+  check("NUL in middle (\\0)", str.length("ab\0cd"), 5)
+  check("NUL at end (\\0)", str.length("abcd\0"), 5)
+  check("NUL via \\x00", str.length("abc\x00defg"), 8)
+  check("concat keeps NUL", str.length(str.concat("a\0", "b\0c")), 5)
+  check("char_at over NUL", str.char_at("ab\0cd", 2), 0)
+  print("PASS nul-string-literal")
+}
