@@ -53,7 +53,9 @@
 //   IoPartialErr(errno, written) write failed after `written` bytes
 //
 // EOF: read/read_after map the 'eof signal to Ok(None) — the same shape as
-// tcp.read. Suspension (nil) is retried here, never visible to callers.
+// tcp.read. Suspension is handled entirely in the VM: on EAGAIN do_ccall
+// parks the proc and re-executes the whole ccall on wake, so nil never
+// reaches the lifts below.
 //
 // EINTR is handled in C (immediate retry) and never surfaces here.
 //
@@ -68,7 +70,9 @@ import "tinyactor:lib/time"
 // Raw io C ABI (lib/io.c). Params are written out (bare names would erase
 // the concrete promise, see lib/net.ta); returns stay `a` — the raw signal
 // union (nil / -1 / -2 / 'eof / 'timeout / value) has no TA arrow type, so
-// the lift below is the one place it becomes honest.
+// the lift below is the one place it becomes honest. raw_write_after with
+// a negative budget is the unbounded mode (waits on POLLOUT like
+// raw_write); ms >= 0 is bounded, ms = 0 a one-shot poll.
 external fn io.raw_from_fd(fd : Int) -> a
 external fn io.raw_read(h : Resource, n : Int) -> a
 external fn io.raw_read_after(h : Resource, n : Int, ms : Int) -> a
@@ -100,8 +104,9 @@ pub fn from_fd(fd : Int) -> result.Result(Fd, IoErr) {
   }
 }
 
-// read: at most n bytes. Ok(None) ONLY on eof; an empty read never happens
-// otherwise (not-ready is the nil retry arm).
+// read: at most n bytes. Ok(None) ONLY on eof; the fd not being ready is
+// not visible here — on EAGAIN the VM parks the proc and re-executes the
+// whole ccall on wake (do_ccall), so nil never reaches this match.
 pub fn read(f : Fd, n : Int) -> result.Result(option.Option(String), IoErr) {
   match f {
     Fd(h) -> read_fd(h, n)
@@ -110,7 +115,6 @@ pub fn read(f : Fd, n : Int) -> result.Result(option.Option(String), IoErr) {
 
 fn read_fd(h, n) -> result.Result(option.Option(String), IoErr) {
   match io.raw_read(h, n) {
-    nil -> read_fd(h, n)
     'eof -> result.Ok(option.None)
     -2 -> result.Err(NotOwner)
     -1 -> result.Err(IoFailed(io.raw_errno()))
@@ -128,7 +132,6 @@ pub fn read_after(f : Fd, n : Int, ms : Int) -> result.Result(option.Option(Stri
 
 fn read_after_fd(h, n, ms) -> result.Result(option.Option(String), IoErr) {
   match io.raw_read_after(h, n, ms) {
-    nil -> read_after_fd(h, n, ms)
     'eof -> result.Ok(option.None)
     'timeout -> result.Err(IoTimedOut(0))
     -2 -> result.Err(NotOwner)
@@ -142,20 +145,7 @@ fn read_after_fd(h, n, ms) -> result.Result(option.Option(String), IoErr) {
 // convention (codepoint == byte, same as tcp.write).
 pub fn write(f : Fd, s : String) -> result.Result(Int, IoErr) {
   match f {
-    Fd(h) -> write_all(h, s, 0)
-  }
-}
-
-fn write_all(h, s, total) -> result.Result(Int, IoErr) {
-  match io.raw_write(h, s) {
-    nil -> write_all(h, s, total)
-    -2 -> result.Err(NotOwner)
-    -1 -> write_err(io.raw_errno(), total)
-    n -> if n >= str.length(s) {
-      result.Ok(total + n)
-    } else {
-      write_all(h, str.substr(s, n, str.length(s) - n), total + n)
-    }
+    Fd(h) -> write_loop(h, s, 0, -1)
   }
 }
 
@@ -165,43 +155,32 @@ pub fn write_after(f : Fd, s : String, ms : Int) -> result.Result(Int, IoErr) {
   match f {
     Fd(h) ->
     if ms <= 0 {
-      write_poll(h, s, 0)
+      // poll: the deadline is "now", so the budget check fires on the
+      // very first EAGAIN after writing whatever the fd accepts.
+      write_loop(h, s, 0, time.monotonic_ms())
     } else {
-      write_deadline(h, s, 0, time.monotonic_ms() + ms)
+      write_loop(h, s, 0, time.monotonic_ms() + ms)
     }
   }
 }
 
-// poll variant: one raw attempt, no waiting (raw_write_after with ms=0
-// still writes what the fd accepts right now).
-fn write_poll(h, s, total) -> result.Result(Int, IoErr) {
-  match io.raw_write_after(h, s, 0) {
-    nil -> write_poll(h, s, total)
-    'timeout -> result.Err(IoTimedOut(total))
-    -2 -> result.Err(NotOwner)
-    -1 -> write_err(io.raw_errno(), total)
-    n -> if n >= str.length(s) {
-      result.Ok(total + n)
-    } else {
-      write_poll(h, str.substr(s, n, str.length(s) - n), total + n)
-    }
-  }
-}
-
-fn write_deadline(h, s, total, deadline) -> result.Result(Int, IoErr) {
+// One write-all loop for all three shapes: `deadline` is an absolute
+// monotonic ms stamp, -1 = unbounded (EAGAIN waits on POLLOUT forever —
+// lib/io.c treats a negative budget in raw_write_after as no deadline).
+fn write_loop(h, s, total, deadline) -> result.Result(Int, IoErr) {
   let now = time.monotonic_ms()
-  if now >= deadline {
+  if deadline >= 0 && now >= deadline {
     result.Err(IoTimedOut(total))
   } else {
-    match io.raw_write_after(h, s, deadline - now) {
-      nil -> write_deadline(h, s, total, deadline)
+    // now < deadline in this branch, so the budget is always positive.
+    match io.raw_write_after(h, s, if deadline < 0 { -1 } else { deadline - now }) {
       'timeout -> result.Err(IoTimedOut(total))
       -2 -> result.Err(NotOwner)
       -1 -> write_err(io.raw_errno(), total)
       n -> if n >= str.length(s) {
         result.Ok(total + n)
       } else {
-        write_deadline(h, str.substr(s, n, str.length(s) - n), total + n, deadline)
+        write_loop(h, str.substr(s, n, str.length(s) - n), total + n, deadline)
       }
     }
   }

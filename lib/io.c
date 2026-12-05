@@ -127,6 +127,13 @@ static Val io_read(VM *vm, Proc *p, Val *args, int nargs) {
     int bounded = nargs >= 3;
     int max_len = io_clamp_len(args[1]);
 
+    /* Clear any stale deadline from a previous wait (fresh entry point,
+     * lib/net.c convention): a bounded wait arms p->wait_deadline_ms; the
+     * VM only inits it once per proc, so an unbounded read after a
+     * timed-out read_after would otherwise register with an expired
+     * deadline and spin worker+poller until data arrives. */
+    atomic_store(&p->wait_deadline_ms, -1);
+
     char *buf = malloc((size_t)max_len);
     if (!buf) {
         p->last_errno = ENOMEM;
@@ -169,7 +176,9 @@ static Val io_read(VM *vm, Proc *p, Val *args, int nargs) {
  * tcp.ta's write_all). Unbounded: EAGAIN suspends on POLLOUT. Bounded:
  * 'timeout when the deadline fires with the fd still not writable; the
  * write-all loop in TA keeps the partial count, so no bytes are hidden or
- * pretended rolled back. */
+ * pretended rolled back. ms < 0 means no budget at all (lib/io.ta's
+ * write_loop routes the unbounded io.write through raw_write_after): wait
+ * on POLLOUT like the 2-arg raw_write. */
 static Val io_write(VM *vm, Proc *p, Val *args, int nargs) {
     IoFd *f;
     int st = io_begin(p, args[0], &f);
@@ -182,6 +191,9 @@ static Val io_write(VM *vm, Proc *p, Val *args, int nargs) {
     }
     HeapString *hs = val_get_string(args[1]);
 
+    /* Clear any stale deadline from a previous wait (see io_read). */
+    atomic_store(&p->wait_deadline_ms, -1);
+
     ssize_t n;
     do {
         n = write(f->fd, hs->data, (size_t)hs->len);
@@ -189,7 +201,7 @@ static Val io_write(VM *vm, Proc *p, Val *args, int nargs) {
     if (n < 0) {
         int err = errno;
         if (err == EAGAIN || err == EWOULDBLOCK) {
-            if (bounded) {
+            if (bounded && val_get_int(args[2]) >= 0) {
                 if (io_deadline_arm(f, (int64_t)val_get_int(args[2])))
                     return io_sym(vm, "timeout");
                 atomic_store(&p->wait_deadline_ms, f->wait_deadline_ms);
