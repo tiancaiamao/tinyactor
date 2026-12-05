@@ -1,0 +1,16 @@
+// Crash visibility (issue #569): str.sym_to_str on a non-Symbol that only
+// exists at runtime (the recv boundary is dynamically typed, so typecheck
+// cannot reject it) must die isolated with 'symtostrtype — printing the
+// offender as a type name, not a raw tag bit-pattern — instead of handing
+// nil back to the caller and letting the program exit 0.
+// Expected stderr: error: str.sym_to_str: expected Symbol, got Int
+//                  ** CRASH pid 0: 'symtostrtype
+// Expected rc: 1
+
+import "tinyactor:lib/str"
+
+fn main() {
+  send(self(), 42)
+  let v = recv()
+  print(str.sym_to_str(v))
+}
