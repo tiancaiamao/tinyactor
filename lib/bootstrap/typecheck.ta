@@ -1643,6 +1643,7 @@ fn builtin_arity(sym : Symbol) -> Int {
   else if sym == 'cdr { 1 }
   else if sym == 'cons { 2 }
   else if sym == 'print { 1 }
+  else if sym == 'not { 1 }
   else if sym == 'null? { 1 }
   else if sym == 'cons? { 1 }
   else if sym == 'int? { 1 }
@@ -4729,9 +4730,13 @@ fn make_builtin_env(counter : Int) -> EnvC {
   let print_t = t_forall(cons(0, cons(2, nil)),
   t_arrow(t_var(0, 0), t_var(2, 0)))
   let e4 = extend(e3, 'print, print_t)
+  // not: Bool -> Bool — core cfunc (api.c, next to print; issue #586): the
+  // `!` sugar desugars to the bare call (not e), so negation is always
+  // available, import-free. No forall: the domain is exactly Bool.
+  let e4b = extend(e4, 'not, t_arrow(t_bool(), t_bool()))
   // null?: forall(a, a -> bool)
   let nb_t = t_forall(cons(0, nil), t_arrow(t_var(0, 0), t_bool()))
-  let e5 = extend(e4, 'null?, nb_t)
+  let e5 = extend(e4b, 'null?, nb_t)
   // cons?: forall(a, a -> bool)
   let e6 = extend(e5, 'cons?, nb_t)
   // int?: forall(a, a -> bool)
@@ -5031,8 +5036,9 @@ fn tvar_name_of(id : Int, assigned : List(TvarName)) -> option.Option(String) {
 // 类型名在 env 里是 `<内部单元前缀>.Name`，前缀带 `~` 哈希（qual_prefix），直接
 // 打出来没人认得（issue #462 P4，docs/ux-log.md）。Disp 是「内部前缀 → 它在
 // import 行里写出来的名字」的一条：凡是内部符号要变成用户写得出来的拼写，都从
-// 这张表过一遍。
-type Disp { Disp(prefix : Symbol, written : String) }
+// 这张表过一遍。alias 是本文件 import 行 `as` 声明的拼法（"" = 没有）：短名
+// 有它用时它，没有才退回写出名末段（issue #582 —— 建议必须能原样贴回源码）。
+type Disp { Disp(prefix : Symbol, written : String, alias : String) }
 
 // disp_written(disp, prefix) -> 该前缀在 import 行写出的全名，未登记为 None。
 // E0004 的「哪个模块」用它 —— 用户得照着它去补 import 行。
@@ -5043,14 +5049,16 @@ pub fn disp_written(disp : List(Disp), prefix : Symbol) -> option.Option(String)
   }
 }
 
-fn written_of(d : Disp) -> String { match d { Disp(_, written) -> written } }
+fn written_of(d : Disp) -> String { match d { Disp(_, written, _) -> written } }
+
+fn alias_of(d : Disp) -> String { match d { Disp(_, _, alias) -> alias } }
 
 fn disp_find(disp : List(Disp), prefix : Symbol) -> option.Option(Disp) {
   match disp {
     nil -> option.None
     cons(d, rest) -> {
       match d {
-        Disp(p, _) -> if p == prefix { option.Some(d) } else { disp_find(rest, prefix) }
+        Disp(p, _, _) -> if p == prefix { option.Some(d) } else { disp_find(rest, prefix) }
       }
     }
   }
@@ -5063,13 +5071,21 @@ fn short_segment(path : String) -> String {
   if i < 0 { path } else { short_segment(str.substr(path, i + 1, str.length(path) - i - 1)) }
 }
 
-// disp_short(disp, prefix) -> 该前缀的短名（写出名的末段 = import 的默认
-// 别名），未登记为 None。fix-it 建议要用户能原样贴回源码的拼写，所以那里用
+// disp_short(disp, prefix) -> 该前缀的短名：本文件 `as` 声明的拼法优先
+// （issue #582），没有才退回写出名的末段（import 的默认别名），未登记为
+// None。fix-it 建议要用户能原样贴回源码的拼写，所以那里用
 // 它而不是 disp_written 的全名。
 pub fn disp_short(disp : List(Disp), prefix : Symbol) -> option.Option(String) {
   match disp_find(disp, prefix) {
     option.None -> option.None
-    option.Some(d) -> option.Some(short_segment(written_of(d)))
+    option.Some(d) -> {
+      let a = alias_of(d)
+      if a == "" {
+        option.Some(short_segment(written_of(d)))
+      } else {
+        option.Some(a)
+      }
+    }
   }
 }
 

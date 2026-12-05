@@ -14,7 +14,6 @@
 //
 // expect: PASS
 
-import "tinyactor:lib/bool"
 import "tinyactor:lib/net"
 import "tinyactor:lib/process"
 import "tinyactor:lib/result"
@@ -42,7 +41,7 @@ fn one_round(tag : String) -> String {
       let code = process.wait(p)
       if code != 0 {
         str.concat("wait: ", str.from_int(code))
-      } else if bool.not(str.eq(out, str.concat(tag, "\n"))) {
+      } else if not(str.eq(out, str.concat(tag, "\n"))) {
         str.concat("corrupt: got ", out)
       } else {
         ""

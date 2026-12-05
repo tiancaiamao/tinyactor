@@ -161,11 +161,11 @@ match v {
 
 **没有**一元负号表达式、`**` 幂。取反写 `0 - x`。
 
-一元 `!` 是布尔取反，**脱糖为标准库调用** `bool.not(e)`（`lib/bool.ta` 的
-`pub fn not(x : Bool) -> Bool`）：
+一元 `!` 是布尔取反，**脱糖为裸内置调用** `not(e)`（`not` 是核心 cfunc，
+api.c 注册，typecheck 承诺 `not : Bool -> Bool`，#586）：
 
 ```ta
-!true        // false —— 等价于 bool.not(true)
+!true        // false —— 等价于 not(true)
 !a && b      // 读作 (!a) && b：`!` 优先级最高（§5.6）
 !!x          // 等价于 x（Bool）
 ```
@@ -176,12 +176,10 @@ match v {
 - **`!=` 优先**：tokenizer 先扫出两字符 token `!=`，`a != b` 是比较；
 - 标识符**中部**可以含 `!`（§3.1 `a!b` 是一个标识符）——是否前缀按
   字符位置区分，模式等非表达式位置出现 `!` 仍是语法错误；
-- **需自行 `import "tinyactor:lib/bool"`**（无别名）：脱糖目标是普通调用
-  `bool.not(e)`，import 只暴露限定名（modules.md §5），编译器不注入
-  import、不加 builtin 承诺（#536）；漏 import 报 `module 'bool' has no
-  export 'not'`；
-- 类型检查走 `not : Bool -> Bool` 的签名：`!1`、`!"x"` 报常规类型错误；
-  `!nil` 与手写 `bool.not(nil)` 同形，走既有的 `==` nil 比较特例。
+- **无需 import**：脱糖目标是裸名内置 `not(e)`，与 `print` 同一条
+  bare_cfunc 解析路，任何文件直接可用；`lib/bool.ta` 模块已删（`not`
+  曾是其唯一导出）；
+- 类型检查走 `not : Bool -> Bool` 的签名：`!1`、`!"x"` 报常规类型错误。
 
 ### 3.3 关键字
 
@@ -462,7 +460,7 @@ fn main() {
 
 | 优先级（高→低） | 运算符 | 说明 |
 |------|------|------|
-| 1 | `!`（一元） | 布尔取反，脱糖为 `bool.not(e)`（§3.2），最高优先级：`!a && b` 读作 `(!a) && b` |
+| 1 | `!`（一元） | 布尔取反，脱糖为内置 `not(e)`（§3.2），最高优先级：`!a && b` 读作 `(!a) && b` |
 | 2 | `*` `/` `%` | 算术，严格同型（§7）；`%` 仅 Int |
 | 3 | `+` `-` `<>` | 算术 + 字符串拼接（`<>` 脱糖为 `str.concat`） |
 | 4 | `<` `>` `<=` `>=` `==` `!=` | 比较，严格同型（§7.2）；**右结合** |
@@ -1033,7 +1031,6 @@ fn main() {
 
 | 模块 | 职责 | 代表函数 |
 |------|------|------|
-| `bool` | 逻辑 | `bool.not(x)` |
 | `buffer` | 可变字节缓冲（大量拼接） | `buffer.new()` / `buffer.push_str(b, s)` / `buffer.to_string(b)`（均返回 Result） |
 | `strconv` | 进制转换 | `strconv.int_to_str(n, base)` / `strconv.str_to_int(s, base)` |
 | `math` | 浮点数学 | |
@@ -1176,7 +1173,7 @@ match recv() {
 - [ ] 整数 48 位，溢出静默回绕；除零/模零杀死当前进程
 - [ ] Int 与 Float 严格同型运算，跨塔走 `int.to_float` / `float.to_int`
 - [ ] `==` 同型比较，仅与 nil 的比解放行
-- [ ] `&&` / `||` 短路；一元 `!` 脱糖为 `bool.not(e)`（需 import bool）
+- [ ] `&&` / `||` 短路；一元 `!` 脱糖为内置 `not(e)`（无需 import）
 - [ ] 谓词 `x?` 返回 Bool，`if` 里裸用
 - [ ] `nil` 不是 cons；取元素用 `list.nth`
 - [ ] `str.concat` 恰好 2 参；`<>` 两侧留空格；循环拼接用 buffer

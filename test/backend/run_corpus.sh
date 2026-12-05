@@ -32,7 +32,7 @@ command -v timeout >/dev/null 2>&1 || TO=gtimeout
 scan_one() {
   local name="$1" f="test/basic/$1"
   # 先展开 import 树成单文件再喂管线：lisp 管线是单命名空间，不展开的
-  # 话 dotted 调用（bool.not…）被编成模块 cfunc，运行期宿主 miss 返回
+  # 话 dotted 调用（str.concat…）被编成模块 cfunc，运行期宿主 miss 返回
   # nil —— 那测的是管线的缺陷，不是 tavm 的语义。
   python3 tools/expand_imports.py "$f" "$CORPUS/src/$name" > /dev/null 2>&1
   # 单行输入文件每个语料一份：并发 worker 共写一个 corpus.one 会互相覆盖。

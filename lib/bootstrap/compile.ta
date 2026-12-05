@@ -261,6 +261,7 @@ fn op_kind(name : Symbol) -> OpKind {
 pub fn bare_cfunc(name : Symbol) -> Bool {
   match name {
     'print -> true
+    'not -> true
     'int? -> true
     'string? -> true
     'bytes? -> true

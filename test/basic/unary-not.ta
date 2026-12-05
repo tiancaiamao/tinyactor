@@ -1,12 +1,10 @@
-// test/basic/unary-not.ta — unary `!` desugars to the stdlib call bool.not(e).
-// Covers: !true / !false truth table, double negation, precedence
+// test/basic/unary-not.ta — unary `!` desugars to the BARE builtin call
+// (not e). Covers: !true / !false truth table, double negation, precedence
 // (!a && b reads (!a) && b — verified over the full a/b truth combination),
 // != staying binary next to prefix !, use in if conditions.
-// Requires `import "tinyactor:lib/bool"`: `not` is a library function, the
-// compiler only desugars the syntax, it does not inject the import.
+// `not` is a core builtin (api.c cfunc + typecheck promise, issue #586):
+// no import is needed, the sugar works in every file.
 // Expected output: truth values ending with "PASS"
-
-import "tinyactor:lib/bool"
 
 fn main() {
   // truth table

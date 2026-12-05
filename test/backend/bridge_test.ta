@@ -76,8 +76,8 @@ fn cases() {
     cons("cfunc-print", cons("fn f() { print(42) } f()", cons("42|nil", nil))),
     // 尾调用位置的 extern：原生不建帧，结果留在 acc，随后本函数 RET 正常返回
     cons("cfunc-tail", cons("fn f(x) { if x { print(1) } else { 2 } } f(true)", cons("1|nil", nil))),
-        // prelude 只提供 TA 真 builtin（null?）；not 是 lib/bool.ta 的库函数，
-    // 走 import——对齐分层后 prelude 不再白送，这里自带定义等价测 def+调用
+        // prelude 只提供 TA 真 builtin（null?）；not 也是 builtin（#586），
+    // 这里测的是用户自定义取反的 def+调用（与 builtin 同形不同名）
         cons("prelude-nullp", cons("fn f(x) { if null?(x) { 1 } else { 0 } } f(nil)", cons("1", nil))),
         cons("lib-not", cons("fn mynot(x) { if x { false } else { true } } fn f(x) { mynot(x) } f(false)", cons("true", nil))),
     // 两个 def 各带内层匿名 lambda：lambda fnid 计数器必须跨 def 续传，

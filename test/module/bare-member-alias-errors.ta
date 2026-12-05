@@ -1,0 +1,19 @@
+// bare-member-alias-errors.ta — NEGATIVE test (issue #582): the bare-member
+// fix-it must spell the module with the alias THIS file declared. After
+// `import "tinyactor:lib/option" as opt` the real module name `option` is
+// illegal here — only `opt.Some` compiles — so suggesting `option.Some`
+// would trade one error for another.
+import "tinyactor:lib/option" as opt
+
+fn unwrap_or(o : opt.Option(Int), d : Int) -> Int {
+  match o {
+    opt.Some(v) -> v
+    opt.None -> d
+  }
+}
+
+fn main() {
+  print(unwrap_or(Some(1), 0))
+}
+
+// expect: 'Some' is not in scope; did you mean 'opt.Some'?
