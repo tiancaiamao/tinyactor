@@ -61,6 +61,20 @@ trap 'rm -rf "$WORK" "$NOVENDOR"' EXIT
 [ -x "$TAVM" ] || { echo "CLI TEST FAIL: tavm not executable: $TAVM" >&2; exit 1; }
 [ -s "$TAVM_DRIVER_BC" ] || { echo "CLI TEST FAIL: lisp backend driver missing: $TAVM_DRIVER_BC" >&2; exit 1; }
 
+# 版本身份（issue #573）：tavm 把 commit + ABI/BC 烙进二进制，--version 如实
+# 打印；tinyactor --version 只转述同一个烙印（安装根是版本单位，两个入口永远
+# 报同一行）。commit 是 git describe 产物（短 sha，可带 -dirty），只要求非空。
+"$TAVM" --version | grep -Eq '^tavm \S+ \(TA_ABI_VERSION [0-9]+, TA_BC_VERSION [0-9]+\)$' || {
+  echo "CLI TEST FAIL: tavm --version missing commit + ABI/BC stamp" >&2
+  "$TAVM" --version >&2 || true
+  exit 1
+}
+[ "$("$TINYACTOR" --version)" = "$("$TAVM" --version)" ] || {
+  echo "CLI TEST FAIL: tinyactor --version disagrees with tavm --version" >&2
+  exit 1
+}
+echo "ok --version reports toolchain identity"
+
 # 模块解析的根 = 入口源文件向上第一个含 vendor/ 的祖先，候选恒一条
 # （docs/modules.md §2/§3）。$WORK 就是一个"用户项目"，用
 # `tinyactor init` 给它一条 vendor/<发行树名> -> 安装树的链接 —— 这既是下面

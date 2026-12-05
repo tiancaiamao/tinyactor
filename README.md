@@ -65,6 +65,25 @@ usage: tinyactor <command> [args...]
 
 Zero-install tinkering in the browser: [Playground](docs/playground.html) (WASM build — see `scripts/build-wasm.sh`).
 
+## Using tinyactor from another project
+
+The distribution unit is the **installation root**, not a single binary:
+`tinyactor` (script) finds `tavm` next to itself, module dylibs are found next
+to the host executable, and compilation is seeded by `lib/bootstrap.tabc` —
+they only work as one tree. Never copy `tavm` alone.
+
+```console
+$ git clone <tinyactor-url> && cd tinyactor && git checkout <ref>   # pin
+$ make && make install PREFIX=$HOME/tools/ta   # full tree at PREFIX, same layout
+$ $HOME/tools/ta/tinyactor --version           # tavm <commit> (TA_ABI_VERSION n, TA_BC_VERSION n)
+```
+
+To pin the toolchain the same way you pin libraries, list it in your
+`tinyactor.deps` as `tinyactor git+<url> <ref>` and run `tinyactor vendor` —
+the resolved commit is written to `tinyactor.lock` (committed to git, so every
+machine vendors the identical toolchain); then `make -C vendor/tinyactor`.
+Upgrade with `tinyactor vendor --update tinyactor` (see docs/modules.md §10).
+
 ## Project layout
 
 | Path | Contents |

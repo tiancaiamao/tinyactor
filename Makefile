@@ -103,6 +103,12 @@ else
   LDLIBS    =
 endif
 
+# Toolchain identity, stamped into the tavm binary (issue #573): printed by
+# `tavm --version` / `tinyactor --version`. A new commit therefore triggers a
+# full rebuild (~1 min) — expected; partial stamping was rejected in the issue.
+TOOLCHAIN_VERSION := $(shell git describe --always --tags --dirty 2>/dev/null || echo unknown)
+CFLAGS += -DTA_TOOLCHAIN_VERSION=\"$(TOOLCHAIN_VERSION)\"
+
 # Shared module output — one per build config (plain / _asan / _tsan / _cov),
 # so a sanitizer/coverage build never overwrites the module the plain VM loads.
 # MOD_SUFFIX is the single source of truth for the loader's per-config module
@@ -241,15 +247,19 @@ OBJ     = $(SRC:src/%.c=$(OBJ_DIR)/%.o)
         test-asan test-tsan test-cov coverage test-1m-actor test-gc-long \
         test-unit-gate test-kl-link test-kl-sem \
         bootstrap benchmark benchmark-regression \
-        benchmark-clean fmt fmt-version-check kernfuzz-fast \
-        test-fmt-guard test-tour wasm \
+                benchmark-clean fmt fmt-version-check kernfuzz-fast \
+        test-fmt-guard test-tour wasm install \
         kernfuzz-nightly kernfuzz-snapshot-check kernfuzz-minimize
 
 # Default build ships the complete C-module set: a bare `make clean; make`
 # must leave a runtime where scripts can actually call demo/math/time/
 # buffer/process (the dylibs are lazy-loaded; a missing one makes the call
 # silently push nil instead of erroring).
-all: tavm $(DEMO_LIB) $(MATH_LIB) $(TIME_LIB) $(BUFFER_LIB) $(PROCESS_LIB) $(SEXP_LIB) $(ENCODING_LIB) $(RANDOM_LIB) $(STR_LIB) $(TLS_LIB) $(SHA256_LIB) $(FILE_LIB) $(OS_LIB) $(NET_LIB) $(TIMER_LIB) $(COV_LIB) $(INT_LIB) $(FLOAT_LIB)
+MOD_LIBS := $(DEMO_LIB) $(MATH_LIB) $(TIME_LIB) $(BUFFER_LIB) $(PROCESS_LIB) \
+            $(SEXP_LIB) $(ENCODING_LIB) $(RANDOM_LIB) $(STR_LIB) $(TLS_LIB) \
+            $(SHA256_LIB) $(FILE_LIB) $(OS_LIB) $(NET_LIB) $(TIMER_LIB) \
+            $(COV_LIB) $(INT_LIB) $(FLOAT_LIB)
+all: tavm $(MOD_LIBS)
 
 # vendor/ 是生成物，tinyactor.deps 才是入 git 的那份（唯一真相）：
 # import "<树名>:<路径>" 只解析到 <根>/vendor/<树名>/<路径>.ta，所以仓库根
@@ -258,6 +268,37 @@ all: tavm $(DEMO_LIB) $(MATH_LIB) $(TIME_LIB) $(BUFFER_LIB) $(PROCESS_LIB) $(SEX
 .PHONY: vendor
 vendor:
 	@./tinyactor vendor
+
+# ============================================================
+# make install PREFIX=<dir> — 安装根（issue #573）
+# ============================================================
+#
+# 分发单位是「安装根」，不是单个可执行文件：tinyactor 脚本按 SCRIPT_DIR 找
+# tavm，dylib 按宿主可执行文件旁兜底查找（main.c host_module_path），编译
+# 半程的种子是 lib/bootstrap.tabc——四者必须同树配套，单拷 tavm 没有意义。
+# PREFIX 内保持与仓库一致的相对布局（纯拷贝，无路径改写），所以安装根可以直接
+# `tinyactor init` 给下游项目当 vendor 树。PREFIX 未给时报用法，不默认写
+# /usr/local；cp 覆盖语义即幂等。bootstrap.tabc 最后拷：种子必须比它编译自的
+# lib/bootstrap/*.ta 新，否则 ensure_tavm_driver 会在安装根里触发自重建。
+.PHONY: install
+install: all
+ifndef PREFIX
+	$(error usage: make install PREFIX=<dir> — no default prefix; refusing to guess (/usr/local etc.))
+endif
+		mkdir -p $(PREFIX)/lib/bootstrap
+	cp tavm tinyactor $(PREFIX)/
+# dylibs 按 issue 的「lib/*.dylib|*.so」glob 拷：all: 集合之外、已在本树构建过
+# 的 plain 模块（如 make test 顺手建的 lib/io.dylib）也一并带走；sanitizer /
+# coverage 变体（MOD_SUFFIX 中缀）是同源的另一套构建配置，不进安装根。
+	for f in lib/*.$(HTTP_EXT); do \
+	  case $$f in *_asan.*|*_tsan.*|*_cov.*) ;; \
+	    *) cp $$f $(PREFIX)/lib/ ;; \
+	  esac; \
+	done
+	cp lib/*.ta $(PREFIX)/lib/
+	cp lib/bootstrap/*.ta $(PREFIX)/lib/bootstrap/
+	cp lib/bootstrap.tabc $(PREFIX)/lib/
+	@echo "installed toolchain root: $(PREFIX)"
 
 # tavm: the VM binary — loader + main in src/main.c，随 SRC 进
 # $(OBJ)（D3：与运行时对象同一编译单元集合），链接 TA 运行时（values、

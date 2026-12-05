@@ -295,6 +295,16 @@ error: no vendor/ directory above /tmp/x.ta
 9. **项目自己的模块要能被自己 import，就写一行自指**：`myproj  .`。
    `tinyactor init` 只替你把工具链那一行写进新描述文件（项目的树名工具链猜不
    出来），其余的行是作者的事。
+10. **工具链本身也是一棵 vendor 树**（issue #573）：tinyactor 的分发单位是
+    **安装根**——`tavm` + `tinyactor` 脚本 + 同 ABI 的 dylib + `lib/*.ta` +
+    `bootstrap.tabc` 必须同树配套（脚本按 `SCRIPT_DIR` 找 tavm，dylib 按宿主
+    旁兜底），单拷 tavm 没有意义；`make install PREFIX=<dir>` 产出的就是按
+    本文件布局摆好的安装根。给工具链钉版不需要新机制：写一行
+    `tinyactor git+<url> <ref>`，lock 里那行 sha 就是工具链 pin（§10.2 的
+    lock 语义原样适用）；clone 之后 `make -C vendor/tinyactor`（或 `make
+    install` 到本地 PREFIX）即得与 lock 一致的工具链。升级 =
+    `tinyactor vendor --update tinyactor`。`tavm --version` 打印烙印的
+    commit + ABI/BC，与 lock 行互为印证（ABI/BC 错配另有装载期响亮校验）。
 
 ## 11. 测试锚点
 

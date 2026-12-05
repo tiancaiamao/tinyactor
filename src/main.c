@@ -17,9 +17,16 @@
 // 无 locals 数组、无返回栈；每函数 maxd 编译期算好。栈容量由 TA 的
 // proc_push 自动增长兜底（栈堆相撞时扩 arena），不再有 stack_cap 检查。
 //
-// 用法: tavm [-q] [--profile[=base]] file.tabc [目标程序参数...]
+// 用法: tavm [-q] [--profile[=base]] [--version] file.tabc [目标程序参数...]
 #include "ta.h"
 #include "ta_inline.h"
+
+// 工具链烙印（issue #573）：Makefile 经 -DTA_TOOLCHAIN_VERSION 传入
+// `git describe --always --tags --dirty`。非 Makefile 构建（如 wasm 的
+// emcc 直编）没有烙印 → 退回 unknown，--version 仍如实打印。
+#ifndef TA_TOOLCHAIN_VERSION
+#define TA_TOOLCHAIN_VERSION "unknown"
+#endif
 
 #include <dlfcn.h>
 #ifdef __APPLE__
@@ -695,6 +702,13 @@ int main(int argc, char **argv) {
         if (strcmp(argv[i], "-q") == 0) {
             quiet = 1;
             argi = i + 1;
+        } else if (strcmp(argv[i], "--version") == 0) {
+            /* 版本身份（issue #573）：烙印的 commit + ABI/BC。ABI/BC 是
+             * 安装根配套的判定锚（dylib / .tabc 装载期各自校验），随 commit
+             * 一起印出来，别的项目钉版时一眼可对。早退分支：不进 VM。 */
+            printf("tavm %s (TA_ABI_VERSION %d, TA_BC_VERSION %d)\n", TA_TOOLCHAIN_VERSION,
+                   TA_ABI_VERSION, TA_BC_VERSION);
+            return 0;
         } else if (strncmp(argv[i], "--profile", 9) == 0) {
             /* tavm 同款 --profile[=base]：预算边界采样（每 1000 条指令），prof_finish 写
              * <base>.json（speedscope）+ <base>.folded（折叠栈）。 */

@@ -9,6 +9,37 @@ lib/bootstrap/，C 解释器在 src/vm.c（宿主装载/CLI 在 src/main.c）。
   都**不**通用——那部分一律继承 TA，不在这里重做。
 - **字节码/调用协议是新的**，只服务这个 VM 层。
 
+## net 挂起原语的编程模型约束（惯用法）
+
+`net.accept(fd)`（以及 read/write 的阻塞形态）挂起的是**整个 actor**：VM 把
+proc 挂起等 fd 可读，不是挂起那一次调用。因此 accept 循环不能套在
+`receive` 分支里——
+
+```ta
+// 反面教材（真实踩坑，ai6 W2-3，测试 120s 超时）：
+receive {
+  StopAccept -> 0
+  _ -> match net.accept(fd) { ... }   // 永远到不了：外层 receive 先阻塞在邮箱上，
+}                                      // 连接到达时没有 actor 在调 accept
+```
+
+连接到达时邮箱还是空的，receive 挂在邮箱上，`_ -> accept` 分支永远轮不到——
+**没有人调 accept**，监听 socket 上的连接永远无人接走。Erlang/OTP 同构：
+OTP 四十年也不提供 fd + mailbox 的 select，这里同样不做（要动 VM 最内层，
+第二套挂起语义是负债）。
+
+正确惯用法（范例锚点：`test/basic/net-unix.ta` 的 `retry_accept`）：
+
+1. **accept 循环 = 裸递归**：`net.accept(fd)` 返回 `nil`（尚未就绪；VM 已挂起，
+   不忙等）→ 继续递归；`-1`（listener 已关）→ 退出。
+2. **优雅停止不发消息**：由 closer/owner actor 调 `net.close(fd)`，挂起的
+   accept 被唤醒返回 -1 自然退出（`net.accept_after` 的 `'eof` 即「listener
+   已关」语义）。
+3. **accept 要同时响应控制面**：把控制面放**另一个 actor**（closer/owner），
+   用 `monitor`/`'DOWN` 监督 acceptor 存活——不是把 accept 塞进 receive。
+   多个 fd 的关闭请求由单 owner closer actor 串行化去重（防 double-close
+   命中复用后的 fd）。
+
 ## 定位：VM 层的验证台，不是替代实现（2026-09 重定向）
 
 **唯一目标：让 TA 的 VM 层变得更快。** 做法是给 TA 上层（tokenizer / parser /
