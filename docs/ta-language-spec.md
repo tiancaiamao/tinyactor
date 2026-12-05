@@ -901,6 +901,8 @@ const LIMIT = 10               // const 一律导出：mod.LIMIT（没有 pub co
 - 成员非 pub → `[E0004] 'x' is not exported by module 'm'`
 - 成员不存在 → `[E0004] module 'm' has no export 'x'`
 - 两个模块导出同名函数互不遮蔽（都须带前缀）
+- 本地顶层定义遮蔽一切导入符号（issue #524）：裸名已被本单元绑定时不报
+  「did you mean」，程序加不加 import 行为一致
 - **跨模块引用必须带前缀**（函数、类型、构造子、const），没有 prelude：
 
 ```ta

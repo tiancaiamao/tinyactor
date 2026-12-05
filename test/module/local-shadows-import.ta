@@ -1,0 +1,23 @@
+// test/module/local-shadows-import.ta — issue #524 regression test.
+//
+// 本地顶层定义必须稳定遮蔽一切导入符号，改名不应是修复手段。触发形状
+// （issue #524 的头号嫌疑）：冲突符号是导入单元的**类型/构造子**而非函数
+// —— helpers/shadow-ctor-lib.ta 导出构造子 Message，本单元自己也有顶层
+// `fn Message`。修复前：本文件去掉 import 单独编译正常；加上 import 后
+// 裸名 `Message` 被当成跨模块成员引用，报 E0004「'Message' is not in
+// scope; did you mean 'shadow-ctor-lib.Message'?」，把用户指向导入符号
+// —— 同一文件加不加 import 编译结果不同。修复后：名字被本地绑定占住时
+// 不再登记跨模块建议，有 import 与没 import 行为一致（大写应用在本语言
+// 里是构造子/标签元组语法，行为与单独编译时逐字相同）。
+
+import "tinyactor:test/module/helpers/shadow-ctor-lib"
+
+fn Message(x) {
+  x
+}
+
+fn main() {
+  print(Message(1))
+}
+
+// expect: (tuple Message 1)
