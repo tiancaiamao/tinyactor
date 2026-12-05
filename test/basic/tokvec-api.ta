@@ -7,6 +7,7 @@
 // tokens are tokenizer.Token values (tuple 'Kind payload? at), as produced
 // by tokenizer.ta
 import "tinyactor:lib/vm"
+import "tinyactor:lib/str"
 import "tinyactor:lib/bootstrap/tokenizer" as tokenizer
 
 fn main() {
@@ -22,6 +23,13 @@ fn main() {
     // values
     let c3 = if vm.tok_val(id, 0) == 42 { 1 } else { 0 };
     let c4 = if vm.tok_val(id, 1) == "hi" { 1 } else { 0 };
+
+    // string payload containing a NUL byte survives the round trip
+    // (issue #566): tok_val is length-aware, not strlen-based
+    let nul_id = vm.make_tok_vec(cons(tokenizer.TString("a\0bc", 4), nil));
+    let c12 = if str.length(vm.tok_val(nul_id, 0)) == 4 { 1 } else { 0 };
+    let c13 = if str.char_at(vm.tok_val(nul_id, 0), 1) == 0 { 1 } else { 0 };
+    vm.free_tok_vec(nul_id);
 
     // source offsets
     let c5 = if vm.tok_at(id, 1) == 5 { 1 } else { 0 };
@@ -49,8 +57,8 @@ fn main() {
     let got = recv();
     let c10 = if got == 7 { 1 } else { 0 };
 
-    let total = c0 + c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9 + c10 + c11;
-    if total == 12 { print("PASS tokvec-api"); } else {
+    let total = c0 + c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9 + c10 + c11 + c12 + c13;
+    if total == 14 { print("PASS tokvec-api"); } else {
         print("FAIL tokvec-api");
     }
 }
