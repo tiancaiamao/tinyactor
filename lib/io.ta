@@ -71,12 +71,11 @@ import "tinyactor:lib/time"
 // the concrete promise, see lib/net.ta); returns stay `a` — the raw signal
 // union (nil / -1 / -2 / 'eof / 'timeout / value) has no TA arrow type, so
 // the lift below is the one place it becomes honest. raw_write_after with
-// a negative budget is the unbounded mode (waits on POLLOUT like
-// raw_write); ms >= 0 is bounded, ms = 0 a one-shot poll.
+// a negative budget is the unbounded mode (waits on POLLOUT forever);
+// ms >= 0 is bounded, ms = 0 a one-shot poll.
 external fn io.raw_from_fd(fd : Int) -> a
 external fn io.raw_read(h : Resource, n : Int) -> a
 external fn io.raw_read_after(h : Resource, n : Int, ms : Int) -> a
-external fn io.raw_write(h : Resource, s : String) -> a
 external fn io.raw_write_after(h : Resource, s : String, ms : Int) -> a
 external fn io.raw_close(h) -> Int
 external fn io.raw_errno() -> Int
@@ -155,9 +154,9 @@ pub fn write_after(f : Fd, s : String, ms : Int) -> result.Result(Int, IoErr) {
   match f {
     Fd(h) ->
     if ms <= 0 {
-      // poll: the deadline is "now", so the budget check fires on the
-      // very first EAGAIN after writing whatever the fd accepts.
-      write_loop(h, s, 0, time.monotonic_ms())
+      // poll: a deadline already in the past — write_loop clamps the
+      // budget to 0, so exactly one write attempt happens, no waiting.
+      write_loop(h, s, 0, 0)
     } else {
       write_loop(h, s, 0, time.monotonic_ms() + ms)
     }
@@ -165,23 +164,33 @@ pub fn write_after(f : Fd, s : String, ms : Int) -> result.Result(Int, IoErr) {
 }
 
 // One write-all loop for all three shapes: `deadline` is an absolute
-// monotonic ms stamp, -1 = unbounded (EAGAIN waits on POLLOUT forever —
-// lib/io.c treats a negative budget in raw_write_after as no deadline).
+// monotonic ms stamp, -1 = unbounded (EAGAIN waits on POLLOUT forever),
+// 0 = poll (see write_after). The write attempt always comes first — a
+// deadline that has already passed clamps the budget to 0 (a one-shot
+// poll) instead of skipping the attempt. The clamp is not just cosmetic:
+// lib/io.c treats a negative budget in raw_write_after as "no deadline",
+// so a plain `deadline - now` would silently turn an expired deadline
+// into an unbounded wait.
 fn write_loop(h, s, total, deadline) -> result.Result(Int, IoErr) {
   let now = time.monotonic_ms()
-  if deadline >= 0 && now >= deadline {
-    result.Err(IoTimedOut(total))
+  let budget = if deadline < 0 {
+    -1
+  } else if now >= deadline {
+    0
   } else {
-    // now < deadline in this branch, so the budget is always positive.
-    match io.raw_write_after(h, s, if deadline < 0 { -1 } else { deadline - now }) {
-      'timeout -> result.Err(IoTimedOut(total))
-      -2 -> result.Err(NotOwner)
-      -1 -> write_err(io.raw_errno(), total)
-      n -> if n >= str.length(s) {
-        result.Ok(total + n)
-      } else {
-        write_loop(h, str.substr(s, n, str.length(s) - n), total + n, deadline)
-      }
+    deadline - now
+  }
+  match io.raw_write_after(h, s, budget) {
+    'timeout -> result.Err(IoTimedOut(total))
+    -2 -> result.Err(NotOwner)
+    -1 -> write_err(io.raw_errno(), total)
+    n ->
+    if n >= str.length(s) {
+      result.Ok(total + n)
+    } else if deadline >= 0 && time.monotonic_ms() >= deadline {
+      result.Err(IoTimedOut(total + n))
+    } else {
+      write_loop(h, str.substr(s, n, str.length(s) - n), total + n, deadline)
     }
   }
 }

@@ -27,6 +27,10 @@
 //   8. dtor backstop — an actor that exits without closing its Fd releases
 //      the fd through the GC/proc_die path (docs/c-resource-design.md §6);
 //      a fresh pair still round-trips, i.e. the fd table was not hurt.
+//   9. write_after poll — ms<=0 makes exactly ONE write attempt and waits
+//      on nothing: an empty loopback fd accepts immediately (Ok(n), bytes
+//      reach the peer). Regression guard: a deadline-first ordering in the
+//      write loop would return IoTimedOut(0) without ever writing.
 //
 // expect: PASS
 
@@ -444,6 +448,30 @@ fn case_backstop(lst, port) {
   }
 }
 
+// ---- 9. write_after poll (ms<=0): one attempt, no waiting ----
+
+fn case_write_poll(lst, port) {
+  match open_pair(lst, port) {
+    Pair2(a, b) -> {
+      let c1 = match io.write_after(a, "poll", 0) {
+        result.Ok(n) -> check("write_after ms=0 poll writes", n == 4)
+        _ -> check("write_after ms=0 poll writes", false)
+      }
+      let c2 = match io.write_after(a, "neg", -1) {
+        result.Ok(n) -> check("write_after ms<0 poll writes", n == 3)
+        _ -> check("write_after ms<0 poll writes", false)
+      }
+            let c3 = match io.read_after(b, 4096, 500) {
+        result.Ok(option.Some(s)) -> check("poll bytes reach the peer", str.eq(s, "pollneg"))
+        _ -> check("poll bytes reach the peer", false)
+      }
+      let _ = io.close(a)
+      let _ = io.close(b)
+      c1 + c2 + c3
+    }
+  }
+}
+
 fn main() {
   let b = bind_free_port(50)
   match b {
@@ -460,9 +488,10 @@ fn main() {
         case_write_all_order(lst, port, payload) +
         case_write_after_timeout(lst, port, payload) +
         case_write_error_partial(lst, port, payload) +
+        case_write_poll(lst, port) +
         case_backstop(lst, port)
       let _ = net.close(lst)
-      if total == 22 {
+      if total == 25 {
         print("PASS")
       } else {
         print(str.concat("FAIL - cases passed ", str.from_int(total)))
