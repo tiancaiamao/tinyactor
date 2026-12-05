@@ -1,0 +1,11 @@
+// helpers/shadow-ctor-lib.ta — fixture for local-shadows-import.ta (issue #524).
+//
+// 导出与导入方本地顶层定义撞名的**构造子/类型**（Message）和一个同名 fn
+// （msgs）。issue #524 的触发形状：冲突符号是类型/构造子而非函数。
+pub type Message {
+  Message(body)
+}
+
+pub fn msgs(fx, n) {
+  Message("x")
+}

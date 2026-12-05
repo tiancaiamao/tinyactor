@@ -3909,12 +3909,31 @@ fn is_builtin_type_name(name : Symbol) -> Int {
 // —— 用户想写的是别处的成员，只是没带前缀。报 tc_bare_member 并给出建议
 // （建议里的模块名由 driver 用 disp 反 mangle，内部前缀不进给人看的输出）。
 
+// bare_name_bound(name, env) -> 1 当裸名字面本身在 env 里有条目（本单元自己的
+// 顶层 fn / const / 类型 / 构造子，或任一局部绑定）。本地定义遮蔽一切导入
+// 符号（issue #524）：名字被本地绑定占住时，它不是跨模块成员引用——加不加
+// import，程序的行为必须一致。
+fn bare_name_bound(name : Symbol, env : List(EnvEntry)) -> Int {
+  match env_find(env, name) {
+    option.Some(_) -> 1
+    option.None -> 0
+  }
+}
+
 // bare_member_error(name, env, ctx, s) -> s
 // 只在能给出建议时登记：给不出说明这个名字哪儿都没有，留给 E0002 / E0005。
+// 本地已有同名绑定（issue #524）同样不登记：那条「did you mean
+// '<mod>.<name>'?」会把用户指向导入符号，而按遮蔽语义该裸名说的是本地
+// 定义——修复前，同一文件去掉 import 就能编译，加上 import 反而被这条
+// 建议卡死（改成本地函数改名才是一条不该存在的出路）。
 fn bare_member_error(name : Symbol, env : List(EnvEntry), ctx : List(Symbol), s : Subst) -> Subst {
-  match bare_member_hint(name, env) {
-    option.None -> s
-    option.Some(hit) -> add_error(s, TcBareMember(ctx, name, hit))
+  if bare_name_bound(name, env) == 1 {
+    s
+  } else {
+    match bare_member_hint(name, env) {
+      option.None -> s
+      option.Some(hit) -> add_error(s, TcBareMember(ctx, name, hit))
+    }
   }
 }
 
