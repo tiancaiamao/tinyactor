@@ -120,47 +120,59 @@ fn main() {
   let ok13 = check("line completes across chunk",
     decode_text("i\n\n", decode_rest("data: h", st1)), "hi|||0")
 
-  // CR held as pendingCr, resolved by the next chunk
+  // CR held as pendingCr, resolved by the next chunk. The split point sits
+  // exactly between \r and \n: chunk 2's leading LF resolves the held CR as
+  // a CRLF (no early dispatch at chunk 1's end, no lost line).
   let st2 = sse.state_new()
   let ok14 = check("trailing CR held", decode_text("data: a\r", st2), "")
   let ok15 = check("CR+LF across chunks dispatches",
         decode_text("\ndata: b\n\n", decode_rest("data: a\r", st2)), "a\nb|||0")
+  // id field carried over the \r|\n split: a decoder that drops or
+  // early-dispatches the held CR loses the id line (or splits the frame)
+  // and turns red here.
+  let ok16 = check("field line survives the \\r|\\n split",
+    all_str(["id: 1\r", "\ndata: hi\r\n\r\n"]), "hi||1|0")
+
+  // a lone CR held as pendingCr whose next chunk does NOT start with LF:
+  // resolved as a lone-CR terminator at the next chunk's first char
+  let ok17 = check("lone CR across chunks ends the line",
+    decode_text("data: b\n\n", decode_rest("data: a\r", sse.state_new())), "a\nb|||0")
 
   // a lone CR (no following LF) is still a line terminator
-  let ok16 = check("lone CR ends the line",
+  let ok18 = check("lone CR ends the line",
     decode_text("data: a\rdata: b\n\n", sse.state_new()), "a\nb|||0")
 
   // CRLF split mid-pair: the CR alone must not dispatch the line early
   let st3 = sse.state_new()
-  let ok17 = check("CRLF across chunks: CR held, LF dispatches",
+  let ok19 = check("CRLF across chunks: CR held, LF dispatches",
     decode_text("\n\n", decode_rest("data: a\r", st3)), "a|||0")
 
   // ---------- finish(): flush trailing line and buffered data ----------
   let st4 = sse.state_new()
-  let ok18 = check("finish flushes trailing line",
+  let ok20 = check("finish flushes trailing line",
     finish_text(decode_rest("data: tail", st4)), "tail|||0")
   let st5 = sse.state_new()
-  let ok19 = check("finish flushes buffered data",
+  let ok21 = check("finish flushes buffered data",
     finish_text(decode_rest("data: x\ndata: y", st5)), "x\ny|||0")
-  let ok20 = check("finish on clean state emits nothing", finish_text(sse.state_new()), "")
+  let ok22 = check("finish on clean state emits nothing", finish_text(sse.state_new()), "")
 
   // ---------- split invariance: same bytes, any chunking ----------
   let stream = "id: 1\ndata: hello\n\n: c\ndata: world\n\ndata: tail"
-  let ok21 = check("split invariance: whole stream", all_str([stream]),
+  let ok23 = check("split invariance: whole stream", all_str([stream]),
     "hello||1|0,world||1|0,tail||1|0")
-  let ok22 = check("split invariance: one byte per chunk == whole",
+  let ok24 = check("split invariance: one byte per chunk == whole",
     frames_str(sse.decode_all(chars(stream, 0))), all_str([stream]))
-    let ok23 = check("split invariance: split inside CR/LF pairs",
+  let ok25 = check("split invariance: split inside CR/LF pairs",
     all_str(["data: a\r\n", "\r\ndata: b\r\n", "\r\n"]),
     all_str(["data: a\r\n\r\ndata: b\r\n\r\n"]))
 
   let total = ok1 + ok2 + ok3 + ok4 + ok5 + ok6 + ok7 + ok8 + ok9 + ok10 +
               ok11 + ok12 + ok13 + ok14 + ok15 + ok16 + ok17 + ok18 + ok19 +
-              ok20 + ok21 + ok22 + ok23
-  if total == 23 {
+              ok20 + ok21 + ok22 + ok23 + ok24 + ok25
+  if total == 25 {
     print("PASS")
   } else {
-    print(str.concat("FAIL - ", str.concat(str.from_int(23 - total), " of 23 checks failed")))
+    print(str.concat("FAIL - ", str.concat(str.from_int(25 - total), " of 25 checks failed")))
     1 / 0
   }
 }

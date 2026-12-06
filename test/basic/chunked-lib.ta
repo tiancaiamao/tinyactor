@@ -139,9 +139,10 @@ fn main() {
     chunked.Decoded(_, rest) -> check_true("done after trailers", chunked.done(rest))
   }
 
-  // after done, further decode emits nothing
+    // after done, further decode emits nothing and the state stays done
   let ok14 = match d2 {
-    chunked.Decoded(_, rest) -> parts_str(decode_parts("2\r\nzz\r\n", rest))
+    chunked.Decoded(_, rest) -> check("decode after done emits nothing",
+      parts_str(decode_parts("2\r\nzz\r\n", rest)), "")
   }
   let ok15 = match d2 {
     chunked.Decoded(_, rest) -> check_true("state stays done", chunked.done(decode_rest("2\r\nzz\r\n", rest)))
@@ -179,10 +180,10 @@ fn main() {
   let total = ok1a + ok1b + ok1c + ok1d + ok2 + ok3 + ok4 + ok5 + ok6 + ok9 +
               ok10 + ok10b + ok11 + ok12 + ok13 + ok14 + ok15 + ok16 + ok17 +
               ok18 + ok19 + ok20 + ok21 + ok22 + ok23 + ok24 + ok25
-  if total == 26 {
+  if total == 27 {
     print("PASS")
   } else {
-    print(str.concat("FAIL - ", str.concat(str.from_int(26 - total), " of 26 checks failed")))
+    print(str.concat("FAIL - ", str.concat(str.from_int(27 - total), " of 27 checks failed")))
     1 / 0
   }
 }
