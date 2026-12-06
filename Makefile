@@ -411,6 +411,23 @@ backend-gate: $(DRIVER_DEPS) vendor
 
 HDRS = ta.h ta_inline.h
 
+# issue #591: TOOLCHAIN_VERSION 只存在于 CFLAGS 字符串里，make 对它的变化无感知
+# —— pull 新提交后旧的 .o（烙着旧 stamp）不会重编，只重链接，装出错标安装根。
+# 哨兵文件记录上次 stamp：版本变化时 cmp 不同 → mv 更新其 mtime → OBJ 全量重编；
+# 版本没变时 cmp 相同、哨兵 mtime 不动 → 不触发无谓重建。每个 OBJ_DIR 变体
+# （plain / _asan / _tsan / _cov）各有自己的哨兵，互不串扰。
+# 注意：规则必须放在默认目标 all: 之后，否则哨兵自己会变成 make 的默认目标。
+STAMP := $(OBJ_DIR)/.ta-toolchain-version
+
+$(STAMP): FORCE | $(OBJ_DIR)
+	@printf '%s' '$(TOOLCHAIN_VERSION)' > $@.tmp; \
+	  if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; fi
+
+$(OBJ): $(STAMP)
+
+FORCE:
+.PHONY: FORCE
+
 $(OBJ_DIR)/%.o: src/%.c $(HDRS) | $(OBJ_DIR)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
