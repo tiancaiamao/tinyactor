@@ -218,6 +218,10 @@ type TcError {
   // 声明类型。字面量臂按值比较（#521），类型不符的臂永远匹配不上，只能
   // 编译期报；带种类是因为裸文本分不清 `B('no)` 和 `B("no")`。
   TcPatLiteral(ctx : List(Symbol), lit : Symbol, t : Ty)
+  // 类型声明字段类型里嵌套的裸小写名没有命中声明参数表（spec §5.2）：
+  // `T(xs : List(zzz))` 的 zzz、`Some(v : t2)` 拼错的 t2。此前静默落成
+  // 无人约束的 BName 基型，编译期毫无诊断。
+  TcUnboundFieldType(tname : Symbol, name : Symbol)
 }
 
 type Subst { Subst(buckets : List(List(TvBind)), errors : List(TcError),
@@ -3113,32 +3117,48 @@ fn pmap_binds(r : PolyMap) -> List(ParamBind) { match r { PolyMap(binds, _, _) -
 fn pmap_counter(r : PolyMap) -> Int { match r { PolyMap(_, counter, _) -> counter } }
 fn pmap_ids(r : PolyMap) -> List(Int) { match r { PolyMap(_, _, ids) -> ids } }
 
-// poly_field_map(fields, param_map, counter, acc_map, acc_ids) -> PolyMap
-// 把字段里出现的裸小写类型名抬成隐式类型参数（如 Add(a, b) 的 a/b），每个
-// 新名字配一个 tvar，得到的映射接在 acc_map（初值是声明里的参数表）后面。
-fn poly_field_map(fields : List(form.Form), param_map : List(ParamBind), counter : Int, acc_map : List(ParamBind), acc_ids : List(Int)) -> PolyMap {
+// bind_field_params(fields, param_map, counter, acc_map, acc_ids, bare_idx)
+//   -> PolyMap
+// 裸小写字段类型的参数绑定，三条规则按序（spec §5.2）：
+// 1. 按名：裸名命中声明参数表 → 绑该参数（`L(a, b) { L(b, a) }` 的字段 1 : b）。
+// 2. 按位置：第 i 个裸字段（只数裸小写字段；大写裸名与带标注字段不占位）
+//    绑第 i 个声明参数——`Option(t) { Some(value) }` 的 value : t。这条是
+//    spec 明文承诺的「未注解的字段按位置绑参数」，标准库 Option/Result/
+//    Pair 全按此写；实现此前从未兑现，落空的字段被抬成逐构造点弱变量，
+//    结果 Option(String) 标注下 Some(42) 静默通过（弱变量与 t 毫无约束）。
+// 3. 都落空（类型无参数表，或裸字段多于参数）→ 逐构造点弱变量：spec
+//    「隐式小写字段」条目，使用点推成什么就是什么。
+fn bind_field_params(fields : List(form.Form), param_map : List(ParamBind), counter : Int, acc_map : List(ParamBind), acc_ids : List(Int), bare_idx : Int) -> PolyMap {
   if null?(fields) {
     PolyMap(acc_map, counter, acc_ids)
   } else {
-    let field = car(fields)
-    if form.is_sym_form(field) {
-      let name = form.sym_at(field)
+    let ty = car(fields)
+    if form.is_sym_form(ty) {
+      let name = form.sym_at(ty)
       if option.is_some(param_find(param_map, name)) {
-        // 声明里已给的参数：用它，不再新建。
-        poly_field_map(cdr(fields), param_map, counter, acc_map, acc_ids)
+        // 规则 1：按名命中声明参数。
+        bind_field_params(cdr(fields), param_map, counter, acc_map, acc_ids, bare_idx + 1)
       } else if is_uppercase_sym(name) == 1 {
-        // 大写裸名是具体类型（BInt/Pid/…），不是参数。
-        poly_field_map(cdr(fields), param_map, counter, acc_map, acc_ids)
+        // 大写裸名是具体类型（Buf(Resource) 的 Resource），不是参数，不占位。
+        bind_field_params(cdr(fields), param_map, counter, acc_map, acc_ids, bare_idx)
       } else if option.is_some(param_find(acc_map, name)) {
-        poly_field_map(cdr(fields), param_map, counter, acc_map, acc_ids)
+        // 同名裸字段复用先前的绑定（含规则 2 已绑的）。
+        bind_field_params(cdr(fields), param_map, counter, acc_map, acc_ids, bare_idx + 1)
+      } else if bare_idx <= list.length(param_map) {
+        // 规则 2：按位置绑第 bare_idx 个声明参数。参数的 tvar 已在
+        // quantified_ids 里，不新增量化 id。
+        let bound = pb_ty(list.nth(param_map, bare_idx - 1))
+        bind_field_params(cdr(fields), param_map, counter,
+        cons(ParamBind(name, bound), acc_map), acc_ids, bare_idx + 1)
       } else {
+        // 规则 3：逐构造点弱变量。
         let fv = fresh(counter, 0)
-        poly_field_map(cdr(fields), param_map, fresh_counter(fv),
+        bind_field_params(cdr(fields), param_map, fresh_counter(fv),
         cons(ParamBind(name, fresh_ty(fv)), acc_map),
-        cons(tvar_id(fresh_ty(fv)), acc_ids))
+        cons(tvar_id(fresh_ty(fv)), acc_ids), bare_idx + 1)
       }
     } else {
-      poly_field_map(cdr(fields), param_map, counter, acc_map, acc_ids)
+      bind_field_params(cdr(fields), param_map, counter, acc_map, acc_ids, bare_idx)
     }
   }
 }
@@ -3149,6 +3169,72 @@ fn poly_field_map(fields : List(form.Form), param_map : List(ParamBind), counter
 // type param, compound `(Name arg ...)`, or curried `(arrow from to)`.
 fn resolve_field_type(field : form.Form, param_map : List(ParamBind)) -> Ty {
   parse_type_annot(field, param_map)
+}
+
+// scan_unbound_field_names(fields, param_map, tname, s) -> s
+// 字段类型里**嵌套**出现的裸小写名必须命中声明参数表：`T(xs : List(zzz))`
+// 的 zzz、`Some(v : t2)` 拼错的 t2——类型声明没有函数体可供推断，落空的
+// 名字此前静默落进 t_base 变成无人约束的 BName 基型。顶层的裸字段不在此
+// 扫（bind_field_params 按名/按位置绑，落空走 spec §5.2 的弱变量规则）。
+// fields 是标签已丢弃的类型 form 列表（field_types 的产物）；params 是
+// 声明的参数名表（只查名字，不为扫描分配 tvar）。
+fn scan_unbound_field_names(fields : List(form.Form), params : List(Symbol), tname : Symbol, s : Subst) -> Subst {
+  if null?(fields) {
+    s
+  } else {
+    let ty = car(fields)
+    // 顶层裸符号是绑定对象（bind_field_params 按名/按位置绑），不是引用，
+    // 跳过；只有复合类型（List(t) / (arrow a b) …）里的嵌套名字才要查表。
+    let s1 = if form.is_sym_form(ty) { s } else { scan_unbound_type_names(ty, params, tname, s) }
+    scan_unbound_field_names(cdr(fields), params, tname, s1)
+  }
+}
+
+// scan_unbound_type_names(t, params, tname, s) -> s
+// 递归一个复合字段类型的 form（(quote a) / (arrow A B) / (Name arg ...)），
+// 每个裸小写符号都查声明参数表。
+fn scan_unbound_type_names(t : form.Form, params : List(Symbol), tname : Symbol, s : Subst) -> Subst {
+  if form.is_sym_form(t) {
+    let sym = form.sym_at(t)
+    if is_uppercase_sym(sym) == 1 {
+      s
+    } else if sym_in_list(sym, params) == 1 {
+      s
+    } else {
+      add_error(s, TcUnboundFieldType(tname, sym))
+    }
+  } else if form.is_nil_form(t) {
+    s
+  } else {
+    // (Name arg1 ...) / (quote a) / (arrow A B)——头部符号按
+    // collect_annot_params 的既有拼法跳过，只扫参数位。
+    scan_unbound_type_list(cdr(form.items(t)), params, tname, s)
+  }
+}
+
+fn scan_unbound_type_list(items : List(form.Form), params : List(Symbol), tname : Symbol, s : Subst) -> Subst {
+  if null?(items) {
+    s
+  } else {
+    let s1 = scan_unbound_type_names(car(items), params, tname, s)
+    scan_unbound_type_list(cdr(items), params, tname, s1)
+  }
+}
+
+// scan_type_decl_fields(variants, type_params, tname, s) -> s
+// 一个 type 声明的全部变体字段扫一遍（声明期：类型引用必须可解析）。
+fn scan_type_decl_fields(variants : List(form.Form), type_params : List(Symbol), tname : Symbol, s : Subst) -> Subst {
+  if null?(variants) {
+    s
+  } else {
+    let items = form.items(car(variants))
+    let s1 = if form.is_sym(form.nth(items, 0), 'quote) {
+      s
+    } else {
+      scan_unbound_field_names(field_types(cdr(items)), type_params, tname, s)
+    }
+    scan_type_decl_fields(cdr(variants), type_params, tname, s1)
+  }
 }
 
 // collect_variants(variants, type_name, type_params, env, counter) -> EnvC
@@ -3178,10 +3264,12 @@ fn collect_variants_loop(variants : List(form.Form), type_name : Symbol, result_
       // n-ary: (Ctor f1 f2 ...), each field a (label type) pair.
       let ctor_name = form.sym_at(form.nth(vitems, 0))
       let fields = field_types(cdr(vitems))
-      // Lift bare lowercase fields to implicit polymorphic params
-      // (e.g. Add(a, b)), quantified per construction. Start from the
-      // declared param_map so type params stay resolvable.
-      let pr = poly_field_map(fields, param_map, counter, param_map, nil)
+      // Bare lowercase field types bind to declared params by name, then
+      // positionally, then fall to per-construction weak vars (see
+      // bind_field_params — spec §5.2). Nested bare names inside compound
+      // types must hit the declared param table — scanned in
+      // collect_type_decls (scan_type_decl_fields), where the subst lives.
+      let pr = bind_field_params(fields, param_map, counter, param_map, nil, 1)
       let resolved_fields = resolve_field_list(fields, pmap_binds(pr))
       let arrow_t = build_ctor_arrow(resolved_fields, result_t)
       let scheme_ids = list.append(quantified_ids, pmap_ids(pr))
@@ -3214,13 +3302,17 @@ fn collect_type_decls(forms : List(form.Form), env : List(EnvEntry), s : Subst, 
       let type_params = form.syms(form.items(form.nth(items, 2)))
       let variants = cdr(cdr(cdr(items)))
       let ds = dup_scan_decl(type_name, variant_names(variants), s, seen)
+      // 声明期扫描：字段类型里嵌套的裸小写名必须命中参数表（spec §5.2），
+      // 拼错的名字（List(t2)）不留到使用点才炸。s 在这里现成可得，不必为
+      // 了把错误带出 collect_variants 而穿线程。
+      let s_scan = scan_type_decl_fields(variants, type_params, type_name, dup_s(ds))
       let pr = collect_variants(variants, type_name, type_params, env, counter)
       // Also register the type name → variant list so match
       // exhaustiveness checking (issue #118) can find the variants of
       // a scrutinee's ADT, and the per-variant label tables beside it so
       // field access / record update can resolve a label to a slot.
       let env_types = cons(TypeDecl(type_name, variant_names(variants), variant_label_tables(variants)), envc_env(pr))
-      collect_type_decls(cdr(forms), env_types, dup_s(ds), envc_counter(pr), dup_seen(ds))
+      collect_type_decls(cdr(forms), env_types, s_scan, envc_counter(pr), dup_seen(ds))
     } else {
       collect_type_decls(cdr(forms), env, s, counter, seen)
     }
@@ -5266,6 +5358,8 @@ pub fn tc_ctx(e : TcError) -> List(Symbol) {
     TcFieldMulti(ctx, _) -> ctx
     TcFieldClash(_) -> nil
     TcPatLiteral(ctx, _, _) -> ctx
+    // 声明期错误，无调用点上下文（同 TcDuplicate）
+    TcUnboundFieldType(_, _) -> nil
   }
 }
 

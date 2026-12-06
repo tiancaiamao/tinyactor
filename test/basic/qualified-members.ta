@@ -26,7 +26,7 @@ fn unwrap_or(o : option.Option(Int), d) -> Int {
 }
 
 // describe: the alias-qualified spelling reaches the same type/constructors.
-fn describe(r : res.Result(Int, String)) -> String {
+fn describe(r : res.Result(a, String)) -> String {
   match r {
     res.Ok(v) -> "ok"
     res.Err(_) -> "err"
