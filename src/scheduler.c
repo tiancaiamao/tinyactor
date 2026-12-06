@@ -660,6 +660,40 @@ void vm_wait_unregister(VM *vm, Proc *p) {
     vm_wake_poller(vm);
 }
 
+/* Close fd and wake every proc suspended on it (PROC_WAIT_IO, wait_fd==fd).
+ *
+ * Without this, a proc parked in accept/read/write on an fd that someone
+ * closes stays parked on the raw fd NUMBER: the poller re-arms the number on
+ * its next snapshot, and once the number is reused by a fresh open the
+ * sleeper is woken by the WRONG socket — a stale accept worker then steals
+ * connections from the new listener (W15-fix5: writer-stop / backpressure
+ * accept_after timeouts on Linux, waited_ms≈3000 with a genuinely empty
+ * backlog; close() does not wake poll() waiters, so the stale worker's
+ * pending accept survived the close and re-armed onto the reused fd).
+ *
+ * Waking makes the parked syscall re-enter immediately, fail with EBADF,
+ * and surface 'eof / Err to the ta layer — the ownership protocol
+ * (controller closes listener, then sends TAcceptStop) then runs to its
+ * normal exit. Same discipline as the poller's wake path: state transition
+ * + unregister + wake under wait_lock. */
+void vm_close_fd(VM *vm, int fd) {
+    pthread_mutex_lock(&vm->wait_lock);
+    Proc *p = vm->wait_head;
+    while (p) {
+        if (atomic_load(&p->state) == PROC_WAIT_IO && p->wait_registered &&
+            p->wait_fd == fd) {
+            atomic_store(&p->state, PROC_RUNNING);
+            wait_unregister_locked(vm, p);
+            vm_wake_proc(vm, p);
+            p = vm->wait_head; /* list mutated — restart scan */
+            continue;
+        }
+        p = p->wait_next;
+    }
+    pthread_mutex_unlock(&vm->wait_lock);
+    close(fd);
+}
+
 static void *io_poller_thread(void *arg) {
     VM *vm = (VM *)arg;
     while (!atomic_load(&vm->stop)) {

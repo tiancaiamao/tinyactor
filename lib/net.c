@@ -785,7 +785,10 @@ static Val net_connect_unix(VM *vm, Proc *p, Val *args, int nargs) {
 static Val net_close(VM *vm, Proc *p, Val *args, int nargs) {
 
     int fd = (int)val_get_int(args[0]);
-    close(fd);
+    /* vm_close_fd (not bare close): wake procs parked on this fd so a
+     * pending accept/read/write fails with EBADF instead of silently
+     * re-arming onto the next open that reuses the fd number (W15-fix5). */
+    vm_close_fd(vm, fd);
     return val_nil();
 }
 
