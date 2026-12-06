@@ -19,6 +19,10 @@ type Swap(a, b) { Swap(b, a) }
 // 无参数表：裸字段是逐构造点弱变量（spec「隐式小写字段」条目），保持不变
 type Weak { W(x) }
 
+// 带标注字段不占位：x : a 是显式引用，唯一的无标注字段 y 按位置绑第 1 个
+// 参数 a（若标注占位，y 会绑到 b，Pin(Int, String) 下编译直接拒绝）
+type Pin(a, b) { Pin(x : a, y) }
+
 fn opt_int(o : Opt(Int)) -> Int {
   match o {
     Nix -> 0
@@ -44,6 +48,12 @@ fn weak_use(w) -> Int {
   }
 }
 
+fn pin_add(p : Pin(Int, String)) -> Int {
+  match p {
+    Pin(f, s) -> f + s
+  }
+}
+
 fn main() {
   print(opt_int(Some(41)))        // 42 —— 载荷被位置绑定成 Int
   print(opt_int(Nix))             // 0
@@ -51,5 +61,6 @@ fn main() {
   print(swap_int_str(Swap("s", 1)))  // s1 —— 按名命中：Swap(Int, String) 的 a=Int/b=String，
                                   // 字段 1 的裸名 b 绑参数 b=String，字段 2 绑 a=Int
   print(weak_use(W(41)))          // 41 —— 弱变量照旧独立推导
+  print(pin_add(Pin(1, 2)))       // 3 —— y : a=Int（标注不占位）；占位则 y:String 编译拒绝
   print("PASS")
 }
