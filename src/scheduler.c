@@ -660,6 +660,42 @@ void vm_wait_unregister(VM *vm, Proc *p) {
     vm_wake_poller(vm);
 }
 
+/* 关闭 fd 并唤醒所有挂在该 fd 上的 proc（PROC_WAIT_IO, wait_fd==fd）。
+ *
+ * 为什么不能裸 close(fd)：挂起中的 accept/read/write 以裸 fd 号挂在 poller
+ * 的 wait 表上，close() 不会唤醒 poll() waiter；下一轮快照把同一 fd 号重新
+ * 上表，一旦 fd 号被新 open 复用，旧 sleeper 被新 socket 的事件唤醒并在陌生
+ * fd 上成功 accept/read——僵尸 worker 由此抢走新 listener 的连接。
+ *
+ * 锁序与顺序（先 close、后拿 wait_lock 唤醒）：
+ *   1. close(fd) 不取任何 VM 锁，放在 wait_lock 之前不构成锁序倒置；
+ *   2. 先 close 保证被唤醒者重入 syscall 时 fd 必已关闭——若反过来先唤醒，
+ *      被唤醒 worker 可能在 close 前重入拿到 EAGAIN，又把同一 fd 号注册回
+ *      poll 表，回到要修的状态；先 close 则重入确定性 EBADF → 'eof/Err，
+ *      ta 层所有权协议（controller close → 通知 worker 退出）自然走完。
+ *   3. close 与拿锁之间的窗口是安全的：此刻 waiter 仍登记在表上，poller
+ *      快照 poll 到已关闭的 fd 会得到 POLLNVAL，同样在 wait_lock 下按
+ *      「state→RUNNING + unregister + wake」纪律唤醒，重入同样 EBADF；
+ *      本函数随后再扫表时这些 proc 已不在表上，扫到的是剩余 waiter。
+ * 唤醒循环与 poller 唤醒路径同款纪律：wait_lock 下 state→RUNNING +
+ * wait_unregister_locked + vm_wake_proc；摘链改变表结构，故从头重扫。 */
+void vm_close_fd(VM *vm, int fd) {
+    close(fd);
+    pthread_mutex_lock(&vm->wait_lock);
+    Proc *p = vm->wait_head;
+    while (p) {
+        if (atomic_load(&p->state) == PROC_WAIT_IO && p->wait_registered && p->wait_fd == fd) {
+            atomic_store(&p->state, PROC_RUNNING);
+            wait_unregister_locked(vm, p);
+            vm_wake_proc(vm, p);
+            p = vm->wait_head; /* list mutated — restart scan */
+            continue;
+        }
+        p = p->wait_next;
+    }
+    pthread_mutex_unlock(&vm->wait_lock);
+}
+
 static void *io_poller_thread(void *arg) {
     VM *vm = (VM *)arg;
     while (!atomic_load(&vm->stop)) {

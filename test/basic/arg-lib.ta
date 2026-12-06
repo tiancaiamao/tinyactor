@@ -64,21 +64,21 @@ fn check_bool(label, got, want) {
 // int diff when a flag is missing.
 fn get_int(p, name) {
   match arg.get(p, name) {
-    option.Some(v) -> v
+    option.Some(v) -> arg.value(v)
     option.None -> -999999
   }
 }
 
 fn get_str(p, name) {
   match arg.get(p, name) {
-    option.Some(v) -> v
+    option.Some(v) -> arg.value(v)
     option.None -> "<missing>"
   }
 }
 
 fn get_bool(p, name) {
   match arg.get(p, name) {
-    option.Some(v) -> v
+    option.Some(v) -> arg.value(v)
     option.None -> false
   }
 }

@@ -3,7 +3,7 @@
 // unwrap on an Err crashes (1 / 0) — there is no runtime error-reporting
 // mechanism yet; use unwrap_or when a fallback is available.
 //
-// The type params are explicit (`Result(t, e)`, not bare `Result`) so the
+// The type params are explicit (`Result(ok, err)`, not bare `Result`) so the
 // constructors unify with applied annotations. Verified repro (nullary
 // `type Res { Ok(value) Err(err) }` + `fn f() -> Res(int, string) { Ok(1) }`):
 //
@@ -17,7 +17,10 @@
 // `result.Result(symbol, symbol)`; the annotation still unifies because a
 // receive payload is a fresh type var, so it says nothing about the body.)
 
-pub type Result(t, e) {
+// Err 的载荷按名命中参数 err（spec §5.2 绑定规则：按名 → 按位置）；
+// Ok 的 value 按位置落槽 1 绑 ok。参数名与字段名对齐是刻意的：
+// 错位（如旧的 `Result(t, e)` + `Err(err)`）会把 err 载荷绑到 ok 上。
+pub type Result(ok, err) {
   Ok(value)
   Err(err)
 }

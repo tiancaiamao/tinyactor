@@ -779,6 +779,9 @@ void vm_wait_register(VM *vm, Proc *p);
 int vm_wait_count(VM *vm);
 void vm_wait_unregister(VM *vm, Proc *p);
 void vm_wake_poller(VM *vm);
+/* 关闭 fd 并唤醒所有挂在该 fd 上的 proc（PROC_WAIT_IO, wait_fd==fd）：
+ * net_close 等资源关闭方统一走这里，不许裸 close（见 scheduler.c）。 */
+void vm_close_fd(VM *vm, int fd);
 /* procs_lock 下的短锁读（见 scheduler.c proc_lookup）：poller 线程等
  * worker 之外的上下文必须经此读 procs[]，不能裸读指针数组。 */
 Proc *vm_proc_lookup(VM *vm, int pid);

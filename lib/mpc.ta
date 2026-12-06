@@ -13,7 +13,11 @@
 // Hand-written fn(s, i) parsers raise their failures with err_at() so they
 // merge into the same channel (line/col come from the offset).
 
-pub type Reply(t) {
+// 无参数表（spec §5.2 规则 3）：组合子层的载荷刻意异质——choice_list
+// 里 Reply(String) 和 Reply(Symbol) 并排是常态（pmap 改装、ret 注入），
+// 统一参数表反而把无害的组合拒之门外。代价：不能写 mpc.Reply(X) 注解
+//（目前无人使用）。
+pub type Reply {
   Ok(value, pos : Int)
   Err(msg : String, pos : Int)
 }
