@@ -49,12 +49,24 @@ make -C "$WT" >/dev/null
 make -C "$WT" install PREFIX="$PREFIX"
 
 GOT=$("$PREFIX/tinyactor" --version 2>/dev/null | head -1)
-[ "$GOT" = "tavm $SHORT (TA_ABI_VERSION 4, TA_BC_VERSION 4)" ] || {
-    echo "install.sh: WARNING 安装根自检不符: $GOT（期望 tavm $SHORT ...）" >&2
-    echo "install.sh:   若 $GOT 里的 sha 是旧值，是上游 stamp 过期 bug：对象文件" >&2
-    echo "install.sh:   未随 commit 重建。本脚本用全新 worktree 构建，不应出现；" >&2
-    echo "install.sh:   出现请报告。" >&2
-    exit 1
-}
-echo "installed: $PREFIX ($GOT)"
-echo "deps 钉法: tinyactor  git+<origin-url>  $FULLSHA"
+# 自检只钉死前缀 tavm <sha7>：ABI/BC 版本号会随上游 bump，硬编码完整串会让
+# 每次版本升级都误报 stamp bug。sha 对了即 stamp 对了（stamp 就是短 sha）。
+case "$GOT" in
+    "tavm $SHORT "*)
+        echo "installed: $PREFIX ($GOT)"
+        # 钉法行给真实 URL（deps 第三列要粘回 tinyactor.deps 的标准形态是
+        # https，ssh 形态就地换算）。
+        URL=$(git -C "$REPO" remote get-url origin)
+        case "$URL" in
+            git@github.com:*) URL="https://github.com/${URL#git@github.com:}" ;;
+        esac
+        echo "deps 钉法: tinyactor  git+$URL  $FULLSHA"
+        ;;
+    *)
+        echo "install.sh: WARNING 安装根自检不符: $GOT（期望 tavm $SHORT ...）" >&2
+        echo "install.sh:   若 $GOT 里的 sha 是旧值，是上游 stamp 过期 bug：对象文件" >&2
+        echo "install.sh:   未随 commit 重建。本脚本用全新 worktree 构建，不应出现；" >&2
+        echo "install.sh:   出现请报告。" >&2
+        exit 1
+        ;;
+esac
