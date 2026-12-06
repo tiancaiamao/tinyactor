@@ -5,7 +5,7 @@
 // expect 固定完整拼写：类型名在 env 里带单元前缀，P4 起渲染时反 mangle 成
 // 用户能写出来的 `模块短名.成员`（内部前缀带 `~<hash>`，`~` 不是标识符字符），
 // 所以出现 `adt-tag-a~` 就说明反 mangle 那条路断了。
-// expect: cannot unify adt-tag-a.Widget('a) with adt-tag-b.Widget(Int)
+// expect: cannot unify adt-tag-a.Widget(Int) with adt-tag-b.Widget(Int)
 import "tinyactor:test/module/helpers/adt-tag-a"
 import "tinyactor:test/module/helpers/adt-tag-b"
 

@@ -1,0 +1,31 @@
+// field-param-binding-errors.ta — NEGATIVE test：spec §5.2 字段类型的绑定
+// 与显式引用必须可解析。三条此前静默放行的洞：
+//
+// 1. 位置绑定落空（poly_field_map 从未实现位置规则）：Some(value) 的 value
+//    被抬成逐构造点弱类型变量，与声明参数 t 毫无约束——probe(Some(42)) 对
+//    Opt(String) 标注直接通过。位置绑定兑现后，value : t=String，42 是 Int，
+//    使用点报 [E0001] cannot unify。
+// 2. 复合引用里的未知小写名：`B(xs : List(zzz))` 的 zzz 不在参数表里，此前
+//    静默落成无人约束的 BName 基型，编译期毫无诊断——现在声明期报 [E0002]。
+// 3. 带标注字段的类型是显式引用，顶层裸名同样查表：`Tk(v : t2)` 的 t2 此前
+//    因 field_types 丢标签而被当成无标注槽位按位置静默绑走——现在声明期报
+//    [E0002]。
+type Opt(t) { Nix; Some(value) }
+
+type Bad { B(xs : List(zzz)) }
+
+type Typo(t) { Tk(v : t2) }
+
+fn probe(o : Opt(String)) -> Int {
+  match o {
+    Nix -> 0
+    Some(v) -> 1
+  }
+}
+
+fn main() {
+  print(probe(Some(42)))
+  print("unreachable")
+}
+
+// expect: type error

@@ -2251,6 +2251,12 @@ fn tc_error_line(err : typecheck.TcError, loc, detail, disp : List(typecheck.Dis
     typecheck.TcUndefinedFn(uname, _) -> {
       str.concat("  [E0002] ", str.concat(loc, str.concat("undefined function '", str.concat(str.sym_to_str(uname), "'"))))
     }
+    typecheck.TcUnboundFieldType(tname, name) -> {
+      // 类型声明字段类型里嵌套的裸小写名没有命中声明参数表（spec §5.2）：
+      // `T(xs : List(zzz))` 的 zzz、`Some(v : t2)` 拼错的 t2。声明期错误无
+      // 函数上下文，同 E0006：不带「in function」前缀，不查行号。
+      str.concat("  [E0002] ", str.concat("type declaration of '", str.concat(str.sym_to_str(tname), str.concat("' references undefined type param '", str.concat(str.sym_to_str(name), "'")))))
+    }
   }
 }
 

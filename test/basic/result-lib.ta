@@ -67,7 +67,7 @@ fn main() {
   // or: the first Ok wins, an Err falls back
   print(result.unwrap(result.or(result.Ok(1), result.Ok(2))))     // 1
   print(result.unwrap(result.or(result.Err("a"), result.Ok(2))))  // 2
-  print(result.unwrap_or(0, result.or(result.Err("a"), result.Err(2)))) // 0
+      print(result.unwrap_or(0, result.or(result.Err("a"), result.Err("b")))) // 0
 
   // unwrap: the Ok value
   print(result.unwrap(result.Ok(7))) // 7
