@@ -1,0 +1,66 @@
+// test/basic/field-param-binding.ta — spec §5.2 裸小写字段类型的三层绑定规则：
+// 按名 → 按位置 → 弱变量。位置绑定是 spec 明文承诺（「未注解的字段按位置绑
+// 参数」，标准库 Option/Result/Pair 全按此写），实现此前落空——落空字段被抬
+// 成逐构造点弱类型变量，Option(String) 标注下 Some(42) 静默通过。本向量锁定
+// 位置绑定真实生效：载荷类型跟随声明参数；错误构造在使用点被拒的负例见
+// test/compiler/field-param-binding-errors.ta。
+// expect: PASS
+
+import "tinyactor:lib/str"
+
+type Opt(t) { Nix; Some(value) }
+
+// 混合字段：裸字段占参数位，带标注字段不占位——value 按位置绑 t，pos : Int
+type Reply(t) { Ok(value, pos : Int) }
+
+// 按名命中优先于按位置：字段 1 的裸名 b 命中参数 b，字段 2 的 a 命中参数 a
+type Swap(a, b) { Swap(b, a) }
+
+// 无参数表：裸字段是逐构造点弱变量（spec「隐式小写字段」条目），保持不变
+type Weak { W(x) }
+
+// 带标注字段不占位：x : a 是显式引用，唯一的无标注字段 y 按位置绑第 1 个
+// 参数 a（若标注占位，y 会绑到 b，Pin(Int, String) 下编译直接拒绝）
+type Pin(a, b) { Pin(x : a, y) }
+
+fn opt_int(o : Opt(Int)) -> Int {
+  match o {
+    Nix -> 0
+    Some(v) -> v + 1
+  }
+}
+
+fn reply_str(r : Reply(String)) -> String {
+  match r {
+    Ok(s, p) -> str.concat(s, str.from_int(p))
+  }
+}
+
+fn swap_int_str(s : Swap(Int, String)) -> String {
+  match s {
+    Swap(st, i) -> str.concat(st, str.from_int(i))
+  }
+}
+
+fn weak_use(w) -> Int {
+  match w {
+    W(x) -> x
+  }
+}
+
+fn pin_add(p : Pin(Int, String)) -> Int {
+  match p {
+    Pin(f, s) -> f + s
+  }
+}
+
+fn main() {
+  print(opt_int(Some(41)))        // 42 —— 载荷被位置绑定成 Int
+  print(opt_int(Nix))             // 0
+  print(reply_str(Ok("p", 3)))    // p3 —— value : t=String, pos : Int
+  print(swap_int_str(Swap("s", 1)))  // s1 —— 按名命中：Swap(Int, String) 的 a=Int/b=String，
+                                  // 字段 1 的裸名 b 绑参数 b=String，字段 2 绑 a=Int
+  print(weak_use(W(41)))          // 41 —— 弱变量照旧独立推导
+  print(pin_add(Pin(1, 2)))       // 3 —— y : a=Int（标注不占位）；占位则 y:String 编译拒绝
+  print("PASS")
+}

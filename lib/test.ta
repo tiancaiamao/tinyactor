@@ -35,7 +35,7 @@ import "tinyactor:lib/time"
 import "tinyactor:lib/option"
 
 pub type Failure(t) {
-  Failure(seed, passes, sample, minimal)
+  Failure(seed : Int, passes : Int, sample : t, minimal : t)
 }
 
 // ---- assertion sugar ----

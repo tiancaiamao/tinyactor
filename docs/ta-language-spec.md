@@ -283,9 +283,22 @@ type L(a, b) { L(x : a, y : b) }        // 字段标签可选
 // （字段 x 的类型是 b=Int，字段 y 的类型是 a=String）
 ```
 
-- **未注解的字段按位置绑参数**：`Option(t) { Some(value) }` 里 `value`
-  的类型就是 `t`（`Option(Int)` 的 `Some(5)` 载荷是 Int）——
-  这就是标准库 `Option`/`Result`/`list` 的写法
+- **裸小写字段类型的绑定规则**（按序）：
+  1. **按名**：裸名命中声明参数表 → 绑该参数（`L(a, b) { L(b, a) }` 的
+     字段 1 是 `b`）
+  2. **按位置**：第 *i* 个裸字段（只数裸小写名字段；大写裸名与带标注
+     字段不占位）绑第 *i* 个声明参数——`Option(t) { Some(value) }` 里
+     `value` 的类型就是 `t`（`Option(Int)` 的 `Some(5)` 载荷是 Int）——
+     这就是标准库 `Option`/`Result`/`list` 的写法
+  3. **弱变量**：都落空（类型无参数表，或裸字段多于参数）→ 逐构造点
+     独立推导，见下条
+
+- 字段类型里的**显式引用**必须命中声明参数表，否则编译期报错——类型声明
+  没有函数体可供推断，拼错的参数名不留到使用点才炸。两类引用：
+  **带标注字段的类型**（`Err(msg : er)` 的 `er`、`Some(v : t2)` 的 `t2`，
+  顶层或嵌套均查），以及**无标注字段复合类型里的嵌套裸名**
+  （`B(xs : List(zzz))` 的 `zzz`）。无标注字段的顶层裸名不是引用——它是
+  上面规则 2 的绑定槽位，落空走弱变量
 
   隐式小写字段（无参数表）的字段类型**不在变体之间统一**——
   `type M { Ping(from); Pong(to) }` 里 `from`/`to` 各自独立推导，
@@ -1011,7 +1024,7 @@ option 的 ADT 定义就在 option 模块里（`None` / `Some(value)`，
 其他函数：`option.is_none(o)`、`option.values(lst)`
 （`List(Option(a)) -> List(a)`）。
 
-`result` 同构：`pub type Result(t, e) { Ok(value); Err(err) }`、
+`result` 同构：`pub type Result(ok, err) { Ok(value); Err(err) }`、
 `result.unwrap_or(default, r)`、`result.map(f, r)`、`result.map_err(f, r)`、
 `result.bind(f, r)`、`result.is_ok(r)` / `result.is_err(r)`、`result.try(f, r)`。
 

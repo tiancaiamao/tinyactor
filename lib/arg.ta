@@ -76,6 +76,21 @@ pub type Flag {
   Flag(name, kind, default, usage)
 }
 
+// ArgVal: flag 载荷的统一容器。flags dict 里 bool/int/string 值共用一个
+// dict（spec 的 kind 是运行期字符串），需要统一的载荷类型——无参数表的
+// 弱类型容器（同 Flag 四槽的做法：槽类型逐构造点独立），写入方包、
+// 读取方用 value() 解。
+pub type ArgVal {
+  ArgVal(v)
+}
+
+// value: 解开 ArgVal 的载荷——拿到的就是写入时的那个值。
+pub fn value(x : ArgVal) -> a {
+  match x {
+    ArgVal(v) -> v
+  }
+}
+
 // ---------- spec accessors ----------
 
 fn spec_name(f : Flag) {
@@ -141,7 +156,7 @@ pub fn parse_args(spec, toks) {
 // default_flags: every spec name pre-bound to its default, so get()
 // is total over spec'd names and only truly unknown names yield None.
 fn default_flags(spec) {
-  list.foldl(fn(d, e) { dict.insert(d, spec_name(e), spec_default(e)) }, dict.str_new(), spec)
+  list.foldl(fn(d, e) { dict.insert(d, spec_name(e), ArgVal(spec_default(e))) }, dict.str_new(), spec)
 }
 
 // parse_loop: one token per step. flags carries the bindings so far,
@@ -184,7 +199,7 @@ fn parse_flag(spec, flags, pos, t, rest) {
       option.Some(kind) ->
       if kind == "bool" {
         // Bool: bare presence is true; never reads the next token.
-        parse_loop(spec, dict.insert(flags, body, true), pos, rest)
+        parse_loop(spec, dict.insert(flags, body, ArgVal(true)), pos, rest)
       } else {
         if null?(rest) {
           result.Err(str.join(["missing value for --", body], ""))
@@ -223,10 +238,10 @@ fn with_raw_value(spec, flags, pos, name, raw, toks) {
 fn convert(kind, name, raw) {
   if kind == "bool" {
     if raw == "true" {
-      result.Ok(true)
+      result.Ok(ArgVal(true))
     } else {
       if raw == "false" {
-        result.Ok(false)
+        result.Ok(ArgVal(false))
       } else {
         result.Err(str.join(["invalid bool for --", name, ": ", raw], ""))
       }
@@ -234,12 +249,12 @@ fn convert(kind, name, raw) {
   } else {
     if kind == "int" {
       match strconv.str_to_int(raw, 10) {
-        result.Ok(v) -> result.Ok(v)
+        result.Ok(v) -> result.Ok(ArgVal(v))
         result.Err(_) -> result.Err(str.join(["invalid int for --", name, ": ", raw], ""))
       }
     } else {
       if kind == "string" {
-        result.Ok(raw)
+        result.Ok(ArgVal(raw))
       } else {
         result.Err(str.join(["invalid kind for --", name, ": ", kind], ""))
       }

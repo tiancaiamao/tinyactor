@@ -41,11 +41,11 @@ fn worker() {
           option.Some(y) -> y
         }
         match sha256.final(x2) {
-          option.None -> send(cp, 'none)
-          option.Some(d) -> send(cp, d)
+          option.None -> send(cp, option.None)
+          option.Some(d) -> send(cp, option.Some(d))
         }
       }
-      option.None -> send(cp, 'none)
+                  option.None -> send(cp, option.None)
     }
   }
 }
@@ -105,9 +105,13 @@ fn main() {
       send(w, Job(self(), option.Some(h2)))
       let ref = monitor(w)
       let m = recv()
+      // worker 的回信是 Option(String)：None = 哈希未就绪，Some(d) = 摘要。
+      // （send 返回的是消息本身 forall a b. a -> b -> b，两臂必须同型——
+      // 旧规则下 Some 载荷是与 Option(String) 解耦的弱变量，'none 与
+      // String 异臂才得以蒙混；位置绑定后 d : String 如实暴露。）
       let theirs = match m {
-        'none -> ""
-        d -> d
+        option.None -> ""
+        option.Some(d) -> d
       }
       let mine = match sha256.final(h2) {
         option.None -> ""
