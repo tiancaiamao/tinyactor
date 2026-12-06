@@ -750,7 +750,10 @@ static Val net_connect_unix(VM *vm, Proc *p, Val *args, int nargs) {
 static Val net_close(VM *vm, Proc *p, Val *args, int nargs) {
 
     int fd = (int)val_get_int(args[0]);
-    close(fd);
+    /* vm_close_fd（不是裸 close）：唤醒挂在该 fd 上的 accept/read/write
+     * proc，使其重入确定性 EBADF → 'eof/Err，而不是留在 poll 表上等 fd 号
+     * 被复用后被新 socket 误唤醒（W15-fix6）。 */
+    vm_close_fd(vm, fd);
     return val_nil();
 }
 
