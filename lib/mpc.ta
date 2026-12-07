@@ -27,12 +27,12 @@ pub type Reply {
 // Build a failure result carrying the failure offset and an expectation
 // description (e.g. "expecting digit"). Public so hand-written parsers
 // can raise errors that merge correctly with combinator-raised ones.
-pub fn err_at(msg, pos) {
+pub fn err_at(msg : String, pos : Int) -> Reply {
   Err(msg, pos)
 }
 
 // r succeeded?
-pub fn ok?(r) {
+pub fn ok?(r : Reply) -> Bool {
   match r {
     Ok(_, _) -> true
     Err(_, _) -> false
@@ -40,7 +40,7 @@ pub fn ok?(r) {
 }
 
 // r failed?
-pub fn fail?(r) {
+pub fn fail?(r : Reply) -> Bool {
   match r {
     Ok(_, _) -> false
     Err(_, _) -> true
@@ -48,7 +48,7 @@ pub fn fail?(r) {
 }
 
 // offset of the failure point, or nil if r is not a failure
-pub fn fail_pos(r) {
+pub fn fail_pos(r : Reply) -> Atom {
   match r {
     Ok(_, _) -> nil
     Err(_, pos) -> pos
@@ -56,7 +56,7 @@ pub fn fail_pos(r) {
 }
 
 // expectation description of the failure, or nil if r is not a failure
-pub fn fail_msg(r) {
+pub fn fail_msg(r : Reply) -> Atom {
   match r {
     Ok(_, _) -> nil
     Err(msg, _) -> msg
@@ -75,7 +75,7 @@ fn err_max(e1, e2) {
 }
 
 // 1-based line number of char offset pos in s (counts '\n')
-pub fn line_of(s, pos) {
+pub fn line_of(s : String, pos : Int) -> Int {
   line_count(s, 0, pos, 1)
 }
 
@@ -93,7 +93,7 @@ fn line_count(s, i, stop, n) {
 
 // 1-based column number of char offset pos in s
 // (chars since the last '\n' at or before pos)
-pub fn col_of(s, pos) {
+pub fn col_of(s : String, pos : Int) -> Int {
   let nl = last_nl(s, 0, pos, -1)
   if nl < 0 {
     pos + 1
@@ -118,7 +118,7 @@ fn last_nl(s, i, stop, acc) {
 // A Reply that is an Ok (a parser result passed here by mistake) has no
 // position and no message: it formats as "unknown position" instead of
 // recursing into line_count with a nil offset.
-pub fn fmt_err(s, r) {
+pub fn fmt_err(s : String, r : Reply) -> String {
   match r {
     Ok(_, _) -> "unknown position"
     Err(msg, pos) -> {
@@ -130,11 +130,11 @@ pub fn fmt_err(s, r) {
 
 // ---------- monad ----------
 
-pub fn ret(v) {
+pub fn ret(v : a) -> fn(String, Int) -> Reply {
   fn(s, i) { Ok(v, i) }
 }
 
-pub fn bind(p, f) {
+pub fn bind(p : fn(String, Int) -> Reply, f : fn(a) -> fn(String, Int) -> Reply) -> fn(String, Int) -> Reply {
   fn(s, i) {
     match p(s, i) {
       Err(msg, pos) -> Err(msg, pos)
@@ -148,15 +148,15 @@ pub fn bind(p, f) {
 // continuation by delegating to bind. Combinators that want to be consumed
 // by `use` are wrapped in then at the use site (mpc.bind keeps its
 // data-first shape for direct composition).
-pub fn then(p) {
+pub fn then(p : fn(String, Int) -> Reply) -> fn(fn(a) -> fn(String, Int) -> Reply) -> fn(String, Int) -> Reply {
   fn(k) { bind(p, k) }
 }
 
-pub fn choice(p1, p2) {
+pub fn choice(p1 : fn(String, Int) -> Reply, p2 : fn(String, Int) -> Reply) -> fn(String, Int) -> Reply {
   choice_list(cons(p1, cons(p2, nil)))
 }
 
-pub fn choice_list(ps) {
+pub fn choice_list(ps : List(fn(String, Int) -> Reply)) -> fn(String, Int) -> Reply {
   fn(s, i) {
     match ps {
       nil -> err_at("no alternatives to match", i)
@@ -184,7 +184,7 @@ fn choice_list_try(ps, s, i, best) {
   }
 }
 
-pub fn pmap(f, p) {
+pub fn pmap(f : fn(a) -> b, p : fn(String, Int) -> Reply) -> fn(String, Int) -> Reply {
   fn(s, i) {
     match p(s, i) {
       Err(msg, pos) -> Err(msg, pos)
@@ -193,7 +193,7 @@ pub fn pmap(f, p) {
   }
 }
 
-pub fn lazy(pf) {
+pub fn lazy(pf) -> fn(String, Int) -> Reply {
   fn(s, i) {
     let p = pf()
     p(s, i)
@@ -203,7 +203,7 @@ pub fn lazy(pf) {
 // ---------- char-level primitives ----------
 
 // one char satisfying predicate f; yields the char
-pub fn satisfy(f) {
+pub fn satisfy(f : fn(Int) -> Bool) -> fn(String, Int) -> Reply {
   satisfy_l(f, "expecting char satisfying predicate")
 }
 
@@ -223,23 +223,23 @@ fn satisfy_l(f, msg) {
 }
 
 // any single char; yields the char
-pub fn any() {
+pub fn any() -> fn(String, Int) -> Reply {
   satisfy_l(fn(c) { true }, "expecting any char")
 }
 
 // one char in [lo, hi] (inclusive, by codepoint); yields the char
-pub fn range(lo, hi) {
+pub fn range(lo : Int, hi : Int) -> fn(String, Int) -> Reply {
   let msg = str.concat("expecting ", str.concat(str.chr(lo), str.concat("-", str.chr(hi))))
   satisfy_l(fn(c) { and(c >= lo, c <= hi) }, msg)
 }
 
 // one ASCII digit; yields the char
-pub fn digit() {
+pub fn digit() -> fn(String, Int) -> Reply {
   satisfy_l(fn(c) { and(c >= '0', c <= '9') }, "expecting digit")
 }
 
 // exact literal string t; yields t
-pub fn lit(t) {
+pub fn lit(t : String) -> fn(String, Int) -> Reply {
   fn(s, i) {
     let n = str.length(t)
     let slen = str.length(s)
@@ -252,7 +252,7 @@ pub fn lit(t) {
 }
 
 // match zero+ chars satisfying f, yields the matched substring
-pub fn take_while(f) {
+pub fn take_while(f : fn(Int) -> Bool) -> fn(String, Int) -> Reply {
   fn(s, i) {
     let j = take_while_pos(s, i, str.length(s), f)
     Ok(str.substr(s, i, j - i), j)
@@ -260,7 +260,7 @@ pub fn take_while(f) {
 }
 
 // match one+ chars satisfying f (empty match is a failure)
-pub fn take_while1(f) {
+pub fn take_while1(f : fn(Int) -> Bool) -> fn(String, Int) -> Reply {
   fn(s, i) {
     let j = take_while_pos(s, i, str.length(s), f)
     if j > i {
@@ -287,7 +287,7 @@ fn take_while_pos(s, i, len, f) {
 // ---------- lookahead / termination ----------
 
 // positive lookahead: p must match but nothing is consumed; yields p's value
-pub fn peek(p) {
+pub fn peek(p : fn(String, Int) -> Reply) -> fn(String, Int) -> Reply {
   fn(s, i) {
     match p(s, i) {
       Err(msg, pos) -> Err(msg, pos)
@@ -297,7 +297,7 @@ pub fn peek(p) {
 }
 
 // negative lookahead: p must NOT match; consumes nothing, yields nil
-pub fn not(p) {
+pub fn not(p : fn(String, Int) -> Reply) -> fn(String, Int) -> Reply {
   fn(s, i) {
     if ok?(p(s, i)) {
       err_at("expecting no match", i)
@@ -308,7 +308,7 @@ pub fn not(p) {
 }
 
 // end of input; consumes nothing, yields nil
-pub fn eof() {
+pub fn eof() -> fn(String, Int) -> Reply {
   fn(s, i) {
     if i == str.length(s) {
       Ok(nil, i)
@@ -321,7 +321,7 @@ pub fn eof() {
 // ---------- repetition ----------
 
 // p or nothing; never fails — yields p's value or nil on absence
-pub fn opt(p) {
+pub fn opt(p : fn(String, Int) -> Reply) -> fn(String, Int) -> Reply {
   fn(s, i) {
     let r = p(s, i)
     if fail?(r) {
@@ -333,14 +333,14 @@ pub fn opt(p) {
 }
 
 // alias of opt (parsec naming)
-pub fn optional(p) {
+pub fn optional(p : fn(String, Int) -> Reply) -> fn(String, Int) -> Reply {
   opt(p)
 }
 
 // zero+ p; yields the list of values. Empty-match guarded: an iteration
 // that succeeds without consuming input stops the loop (its value is
 // NOT collected), so p may match empty without looping forever.
-pub fn star(p) {
+pub fn star(p : fn(String, Int) -> Reply) -> fn(String, Int) -> Reply {
   fn(s, i) { star_loop(p, s, i, nil) }
 }
 
@@ -358,25 +358,25 @@ fn star_loop(p, s, i, acc) {
 }
 
 // one+ p; yields the list of values (fails iff the first p fails)
-pub fn plus(p) {
+pub fn plus(p : fn(String, Int) -> Reply) -> fn(String, Int) -> Reply {
   use v < - then(p)
   use rest < - then(star(p))
   ret(cons(v, rest))
 }
 
 // alias of plus (parsec naming)
-pub fn many1(p) {
+pub fn many1(p : fn(String, Int) -> Reply) -> fn(String, Int) -> Reply {
   plus(p)
 }
 
 // zero+ p separated by sep; yields the list of values. Never fails;
 // a trailing sep is NOT consumed (the sep+item attempt simply fails).
-pub fn sep_by(p, sep) {
+pub fn sep_by(p : fn(String, Int) -> Reply, sep : fn(String, Int) -> Reply) -> fn(String, Int) -> Reply {
   choice(sep_by1(p, sep), ret(nil))
 }
 
 // one+ p separated by sep; fails iff the first p fails
-pub fn sep_by1(p, sep) {
+pub fn sep_by1(p : fn(String, Int) -> Reply, sep : fn(String, Int) -> Reply) -> fn(String, Int) -> Reply {
   use v < - then(p)
   use rest < - then(star(sep_then(p, sep)))
   ret(cons(v, rest))

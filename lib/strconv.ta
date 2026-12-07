@@ -29,13 +29,13 @@ import "tinyactor:lib/str"
 // pad: left-pad s with codepoint ch to at least width. Alias of
 // str.pad_start — strconv is the single formatting entry point, but the
 // capability already exists in str and is forwarded untouched.
-pub fn pad(s, width, ch) {
+pub fn pad(s : String, width : Int, ch : Int) -> String {
   str.pad_start(s, width, ch)
 }
 
 // int_to_str(n, base) -> Result(string): base 10 signed, base 2/8/16
 // unsigned 48-bit lowercase. Any other base -> Err("invalid base").
-pub fn int_to_str(n, base) {
+pub fn int_to_str(n : Int, base : Int) -> result.Result(String, String) {
   if base == 10 {
     result.Ok(str.from_int(n))
   } else {
@@ -52,7 +52,7 @@ pub fn int_to_str(n, base) {
 // base 2/8/16 unsigned digits only. Invalid base -> Err("invalid base"),
 // invalid base-2/8/16 digits -> Err("invalid int"), and any invalid base-10
 // input -> Err(the original string) via str.parse_int.
-pub fn str_to_int(s, base) {
+pub fn str_to_int(s : String, base : Int) -> result.Result(Int, String) {
   if base == 10 {
     // Decimal validity and the int48 overflow guard have one home:
     // str.parse_int owns them, this module only forwards.
@@ -71,12 +71,12 @@ pub fn str_to_int(s, base) {
 
 // float_to_str(f): "%g" rendering (6 significant digits, trailing zeros
 // trimmed), same as str.from_float. No failure path.
-pub fn float_to_str(f) {
+pub fn float_to_str(f : Float) -> String {
   str.from_float(f)
 }
 
 // str_to_float(s) -> Result(float): full-string parse, Option -> Result.
-pub fn str_to_float(s) {
+pub fn str_to_float(s : String) -> result.Result(Float, String) {
   match str.parse_float(s) {
     option.Some(v) -> result.Ok(v)
     option.None -> result.Err("invalid float")

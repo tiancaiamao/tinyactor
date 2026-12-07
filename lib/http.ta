@@ -257,7 +257,7 @@ fn status_text(status : Int) -> String {
 // ordered list insert costs less than dict.has_key + dict.insert's
 // comparator walks and AVL path copies — the tree paid for nothing
 // here.
-pub fn response(status : Int, headers, body : String) -> String {
+pub fn response(status : Int, headers : dict.Dict, body : String) -> String {
   let kvs = dict.to_list(headers)
   let hs = if cl_bound(kvs) {
     kvs
@@ -379,7 +379,7 @@ pub fn post(target : String, body : String) -> result.Result(Response, HttpErr) 
 // success path; if it already fired, the stale message stays in this
 // mailbox (matched by pid, so it can never be misattributed to a later
 // request — same convention as gen_server's DOWN caveat).
-pub fn request(method : String, target : String, headers, body : String, timeout_ms : Int) -> result.Result(Response, HttpErr) {
+pub fn request(method : String, target : String, headers : dict.Dict, body : String, timeout_ms : Int) -> result.Result(Response, HttpErr) {
   let me = self()
   let w = spawn(fn { worker(me, method, target, headers, body, 0) })
   let tid = timer.send_after(me, timeout_ms, HttpTimeout(w))
@@ -669,7 +669,7 @@ fn unframed_body(r : bufio.Reader, status : Int, headers, acc : String) -> resul
 // start serving, which also guarantees a subsequent connect can never
 // race the bind (the socket is listening before the caller continues;
 // early connections wait in the backlog).
-pub fn listen_routes(routes, port : Int) -> result.Result(tcp.TcpConn, tcp.NetErr) {
+pub fn listen_routes(routes : dict.Dict, port : Int) -> result.Result(tcp.TcpConn, tcp.NetErr) {
   tcp.listen(port)
 }
 
@@ -681,7 +681,7 @@ pub fn listen_routes(routes, port : Int) -> result.Result(tcp.TcpConn, tcp.NetEr
 // serve_once: accept ONE connection, handle it in a fresh actor, return.
 // serve_loop is this in a tail-recursive loop; the split lets callers
 // (and tests) bound how many connections the server takes.
-pub fn serve_once(routes, lst : tcp.TcpConn) -> result.Result(Int, tcp.NetErr) {
+pub fn serve_once(routes : dict.Dict, lst : tcp.TcpConn) -> result.Result(Int, tcp.NetErr) {
   match tcp.accept(lst) {
     result.Ok(c) -> {
       spawn(fn { handle_conn(routes, c) })
@@ -691,7 +691,7 @@ pub fn serve_once(routes, lst : tcp.TcpConn) -> result.Result(Int, tcp.NetErr) {
   }
 }
 
-pub fn serve_loop(routes, lst : tcp.TcpConn) -> Int {
+pub fn serve_loop(routes : dict.Dict, lst : tcp.TcpConn) -> Int {
   match serve_once(routes, lst) {
     result.Ok(_) -> serve_loop(routes, lst)
     result.Err(_) -> {
@@ -705,7 +705,7 @@ pub fn serve_loop(routes, lst : tcp.TcpConn) -> Int {
 // and is never observed; Err is the listen failure. Routes map exact
 // request paths to handlers fn(Request) -> Response; "*" is the
 // catch-all.
-pub fn serve(routes, port : Int) -> result.Result(Int, tcp.NetErr) {
+pub fn serve(routes : dict.Dict, port : Int) -> result.Result(Int, tcp.NetErr) {
   match listen_routes(routes, port) {
     result.Err(e) -> result.Err(e)
     result.Ok(lst) -> {

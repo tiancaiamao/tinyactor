@@ -82,17 +82,17 @@ fn lift_str(r) {
 
 // new: allocate a buffer. Resources are unbounded (no table), so this
 // cannot fail; the Result shape stays for API stability.
-pub fn new() {
+pub fn new() -> result.Result(Buffer, a) {
   result.Ok(Buf(buffer.raw_new()))
 }
 
-pub fn push_str(b : Buffer, s : String) {
+pub fn push_str(b : Buffer, s : String) -> result.Result(Int, String) {
   match b {
     Buf(h) -> lift_int(buffer.raw_push_str(h, s))
   }
 }
 
-pub fn push_byte(b : Buffer, n : Int) {
+pub fn push_byte(b : Buffer, n : Int) -> result.Result(Int, String) {
   match b {
     Buf(h) ->
     if n < 0 || n > 255 {
@@ -103,7 +103,7 @@ pub fn push_byte(b : Buffer, n : Int) {
   }
 }
 
-pub fn to_string(b : Buffer) {
+pub fn to_string(b : Buffer) -> result.Result(String, String) {
   match b {
     Buf(h) -> lift_str(buffer.raw_to_string(h))
   }
@@ -111,7 +111,7 @@ pub fn to_string(b : Buffer) {
 
 // Bounds are checked here (against a lifted length) so Err from the C
 // side is unambiguous; a bad range never reaches C.
-pub fn slice(b : Buffer, start : Int, end : Int) {
+pub fn slice(b : Buffer, start : Int, end : Int) -> result.Result(String, String) {
   match b {
     Buf(h) ->
     match lift_int(buffer.raw_length(h)) {
@@ -126,13 +126,13 @@ pub fn slice(b : Buffer, start : Int, end : Int) {
   }
 }
 
-pub fn close(b : Buffer) {
+pub fn close(b : Buffer) -> result.Result(Int, String) {
   match b {
     Buf(h) -> lift_int(buffer.raw_close(h))
   }
 }
 
-pub fn length(b : Buffer) {
+pub fn length(b : Buffer) -> result.Result(Int, String) {
   match b {
     Buf(h) -> lift_int(buffer.raw_length(h))
   }

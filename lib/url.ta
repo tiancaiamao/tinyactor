@@ -45,13 +45,13 @@ pub type Param {
   Param(key, value)
 }
 
-pub fn param_key(p) {
+pub fn param_key(p : Param) -> String {
   match p {
     Param(k, _) -> k
   }
 }
 
-pub fn param_val(p) {
+pub fn param_val(p : Param) -> String {
   match p {
     Param(_, v) -> v
   }
@@ -86,7 +86,7 @@ fn cut_after(s, sep) {
 //   "a://"   authority present but empty host
 // A scheme-less input ("path only", "a/b") is a relative reference and
 // parses Ok with empty scheme/host and the whole string as path.
-pub fn parse(s) {
+pub fn parse(s : String) -> result.Result(Url, String) {
   let fragment = cut_after(s, "#")
   let no_frag = cut_before(s, "#")
   let query = cut_after(no_frag, "?")
@@ -132,7 +132,7 @@ pub fn parse(s) {
 //   - '+' is NOT space (encoding.percent_decode contract); the
 //     form-encoding variant is the caller's concern
 //   - a bad escape in any key or value -> Err (propagated)
-pub fn query_decode(qs) {
+pub fn query_decode(qs : String) -> result.Result(List(Param), String) {
   decode_segs(str.split(qs, "&"))
 }
 
@@ -174,7 +174,7 @@ fn decode_seg(seg) {
 // query_encode(params) -> string: percent_encode each key and value,
 // join as "k=v" with '&'. The exact inverse of query_decode, so
 // encode(decode(qs)) round-trips and decode(encode(params)) == params.
-pub fn query_encode(params) {
+pub fn query_encode(params : List(Param)) -> String {
   str.join(encode_pairs(params), "&")
 }
 

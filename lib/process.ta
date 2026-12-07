@@ -73,7 +73,7 @@ external fn process.raw_kill_tree(h, sig : Int) -> Int
 // raw_run returns the resource on success and Int -1 on failure (the
 // `a` return type keeps that duality honest); int? dispatches — there
 // is no resource? predicate by design (docs/c-resource-design.md §7).
-pub fn run(cmd : String, argv) {
+pub fn run(cmd : String, argv : List(String)) -> result.Result(Proc, String) {
   let r = process.raw_run(cmd, argv)
   if int?(r) {
     result.Err("spawn failed")

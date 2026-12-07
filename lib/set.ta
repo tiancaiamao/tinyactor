@@ -18,23 +18,23 @@ pub type Set {
 }
 
 // new: an empty set ordered by the given comparator.
-pub fn new(cmp) {
+pub fn new(cmp : fn(a, a) -> Int) -> Set {
   MkSet(dict.new(cmp))
 }
 
 // str_new: an empty set with codepoint string order.
-pub fn str_new() {
+pub fn str_new() -> Set {
   MkSet(dict.str_new())
 }
 
 // int_new: an empty set with numeric order.
-pub fn int_new() {
+pub fn int_new() -> Set {
   MkSet(dict.int_new())
 }
 
 // add: a new set containing x (adding an existing element changes
 // nothing observable). O(log n).
-pub fn add(s, x) {
+pub fn add(s : Set, x : a) -> Set {
   match s {
     MkSet(inner) -> MkSet(dict.insert(inner, x, 0))
   }
@@ -42,28 +42,28 @@ pub fn add(s, x) {
 
 // remove: a new set without x. Removing an absent element is a no-op.
 // O(log n).
-pub fn remove(s, x) {
+pub fn remove(s : Set, x : a) -> Set {
   match s {
     MkSet(inner) -> MkSet(dict.remove(inner, x))
   }
 }
 
 // member: true when x is in s. O(log n).
-pub fn member(s, x) {
+pub fn member(s : Set, x : a) -> Bool {
   match s {
     MkSet(inner) -> option.is_some(dict.get(inner, x))
   }
 }
 
 // size: the number of elements.
-pub fn size(s) {
+pub fn size(s : Set) -> Int {
   match s {
     MkSet(inner) -> dict.size(inner)
   }
 }
 
 // to_list: the elements in comparator order (ascending).
-pub fn to_list(s) {
+pub fn to_list(s : Set) -> List(a) {
   match s {
     MkSet(inner) -> dict.keys(inner)
   }
@@ -73,7 +73,7 @@ pub fn to_list(s) {
 // must share the key type). Implemented as a dict merge — each element
 // of b inserted into a's tree, O(m log(n+m)); simple and correct, a
 // pairwise tree merge would only win on far larger inputs.
-pub fn union(a, b) {
+pub fn union(a : Set, b : Set) -> Set {
   match a {
     MkSet(ia) -> {
       let ib = match b { MkSet(i) -> i }
@@ -85,7 +85,7 @@ pub fn union(a, b) {
 // intersect: the elements present in both a and b, in a's order. Cost:
 // O(n log m) — a's elements are filtered by an O(log m) member probe
 // each.
-pub fn intersect(a, b) {
+pub fn intersect(a : Set, b : Set) -> Set {
   match a {
     MkSet(ia) -> {
       let ib = match b { MkSet(i) -> i }
@@ -102,7 +102,7 @@ pub fn intersect(a, b) {
 
 // difference: the elements of a that are NOT in b, in a's order. Cost:
 // O(n log m), same shape as intersect.
-pub fn difference(a, b) {
+pub fn difference(a : Set, b : Set) -> Set {
   match a {
     MkSet(ia) -> {
       let ib = match b { MkSet(i) -> i }

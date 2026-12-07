@@ -171,14 +171,14 @@ fn print_each(seeds) {
 // really gave is never mistaken for one.
 fn given(p, name, fallback) {
   match arg.get(p, name) {
-    option.Some(v) -> if v == "" { fallback } else { v }
+    option.Some(v) -> { let raw = arg.value(v); if raw == "" { fallback } else { raw } }
     option.None -> fallback
   }
 }
 
 fn given_int(p, name, fallback) {
   match arg.get(p, name) {
-    option.Some(v) -> if v < 0 { fallback } else { v }
+    option.Some(v) -> { let n = arg.value(v); if n < 0 { fallback } else { n } }
     option.None -> fallback
   }
 }
