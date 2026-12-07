@@ -101,13 +101,13 @@ pub type Field {
 }
 
 // field_key / field_value: the Field accessors (a match beats car/cdr).
-pub fn field_key(f) {
+pub fn field_key(f : Field) -> Json {
   match f {
     Field(k, _) -> k
   }
 }
 
-pub fn field_value(f) {
+pub fn field_value(f : Field) -> Json {
   match f {
     Field(_, v) -> v
   }
@@ -118,7 +118,7 @@ pub fn field_value(f) {
 // Maximum value nesting (arrays/objects counting each level). 512 accepts
 // JSONTestSuite's 500-deep i_ case while bounding recursive descent well
 // below any stack pressure. Exposed so callers know the contract.
-pub fn max_depth() {
+pub fn max_depth() -> Int {
   512
 }
 
@@ -979,7 +979,7 @@ fn hex_digit(d) {
 // try_parse: Result(value, string) — Ok(value) or Err("line L, col C: msg").
 // The error string is pre-formatted (mpc.fmt_err) so callers can surface it
 // directly.
-pub fn try_parse(text) {
+pub fn try_parse(text : String) -> result.Result(Json, String) {
   let r = pvalue(text, skip_ws(text, 0), 1)
   match r {
     mpc.Err(_, _) -> result.Err(mpc.fmt_err(text, r))
@@ -998,7 +998,7 @@ pub fn try_parse(text) {
 // the empty input — use try_parse when the distinction matters. (A JSON
 // null inside a document is JNull, never nil, so nil unambiguously means
 // "did not parse".)
-pub fn parse(text) {
+pub fn parse(text : String) -> Json {
   match try_parse(text) {
     result.Ok(v) -> v
     result.Err(_) -> nil
@@ -1008,7 +1008,7 @@ pub fn parse(text) {
 // parse_or_fail: the value, or print the error and abort the process —
 // go.blog's fail-fast contract (a broken index.json should abort the
 // build, not silently produce empty pages).
-pub fn parse_or_fail(text) {
+pub fn parse_or_fail(text : String) -> Json {
   match try_parse(text) {
     result.Ok(v) -> v
     result.Err(msg) -> {
@@ -1020,7 +1020,7 @@ pub fn parse_or_fail(text) {
 
 // load: read a file and parse it (parse_or_fail semantics, with the path
 // in the message); a missing/unreadable file also aborts.
-pub fn load(path) {
+pub fn load(path : String) -> Json {
   let s = file.read(path)
   if null?(s) {
     print(str.concat("json.load: cannot read ", path))
@@ -1037,7 +1037,7 @@ pub fn load(path) {
 }
 
 // try_load: Result(value, string) — the non-crashing variant.
-pub fn try_load(path) {
+pub fn try_load(path : String) -> result.Result(Json, String) {
   let s = file.read(path)
   if null?(s) {
     result.Err(str.concat("cannot read ", path))
@@ -1053,25 +1053,25 @@ pub fn try_load(path) {
 // JNull carries no payload and is the bare 'JNull symbol: it has no tag,
 // and no other value can be equal to it, which is all is_null needs.
 
-pub fn is_string(v) { tag(v) == 'JStr }
+pub fn is_string(v : Json) -> Bool { tag(v) == 'JStr }
 
-pub fn is_int(v) { tag(v) == 'JInt }
+pub fn is_int(v : Json) -> Bool { tag(v) == 'JInt }
 
-pub fn is_float(v) { tag(v) == 'JFloat }
+pub fn is_float(v : Json) -> Bool { tag(v) == 'JFloat }
 
-pub fn is_number(v) {
+pub fn is_number(v : Json) -> Bool {
   or(is_int(v), is_float(v))
 }
 
-pub fn is_bool(v) { tag(v) == 'JBool }
+pub fn is_bool(v : Json) -> Bool { tag(v) == 'JBool }
 
-pub fn is_null(v) {
+pub fn is_null(v : Json) -> Bool {
   v == JNull
 }
 
-pub fn is_array(v) { tag(v) == 'JArr }
+pub fn is_array(v : Json) -> Bool { tag(v) == 'JArr }
 
-pub fn is_object(v) { tag(v) == 'JObj }
+pub fn is_object(v : Json) -> Bool { tag(v) == 'JObj }
 
 // tag(v) -> the constructor name a payload-carrying value starts with, or nil
 // for anything else (JNull, a number, a list...). Accessors below stay
@@ -1088,7 +1088,7 @@ fn payload(v) {
 
 // kind: symbol describing the value ('string/'number/'bool/'null/
 // 'array/'object), or nil for a non-Json value.
-pub fn kind(v) {
+pub fn kind(v : Json) -> Atom {
   if is_string(v) {
     'string
   } else {
@@ -1156,7 +1156,7 @@ pub fn array_size(v : Json) {
 
 // array_get: 0-based element access; out-of-range or a non-array Json
 // returns nil.
-pub fn array_get(v : Json, i) {
+pub fn array_get(v : Json, i : Int) -> Atom {
   let items = checked_payload("array_get", is_array, v)
   if null?(items) {
     nil
@@ -1170,7 +1170,7 @@ pub fn array_items(v : Json) { checked_payload("array_items", is_array, v) }
 // object_get: field value, or nil when missing or not an object (the
 // missing->nil part is documented semantics; only a non-Json v aborts).
 // Duplicate keys: the LAST occurrence wins.
-pub fn object_get(v : Json, key) {
+pub fn object_get(v : Json, key : String) -> Atom {
   let d = checked_payload("object_get", is_object, v)
   if null?(d) {
     nil

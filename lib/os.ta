@@ -46,7 +46,7 @@ external fn os.raw_stdin_read(n : Int) -> a
 external fn os.raw_stdin_isatty() -> Bool
 
 // getenv: nil (absence) -> None, string -> Some.
-pub fn getenv(name) {
+pub fn getenv(name : String) -> option.Option(String) {
   let v = os.raw_getenv(name)
   if null?(v) {
     option.None
@@ -56,12 +56,12 @@ pub fn getenv(name) {
 }
 
 // args: the raw list is already the typed shape (list of string).
-pub fn args() {
+pub fn args() -> List(String) {
   os.raw_args()
 }
 
 // hostname: -1 -> Err, string -> Ok.
-pub fn hostname() {
+pub fn hostname() -> result.Result(String, String) {
   match os.raw_hostname() {
     -1 -> result.Err("hostname")
     h -> result.Ok(h)
@@ -69,16 +69,16 @@ pub fn hostname() {
 }
 
 // exit: never returns; the result type is 'a so it typechecks anywhere.
-pub fn exit(code) {
+pub fn exit(code : Int) -> Never {
   os.raw_exit(code)
 }
 
 // stdin_read: the nil/'eof/-1 signals pass through unchanged. Callers retry
 // on nil (the actor was woken by fd 0 readiness); there is no blocking read.
-pub fn stdin_read(n) {
+pub fn stdin_read(n : Int) -> Atom {
   os.raw_stdin_read(n)
 }
 
-pub fn stdin_isatty() {
+pub fn stdin_isatty() -> Bool {
   os.raw_stdin_isatty()
 }

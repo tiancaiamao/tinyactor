@@ -45,13 +45,13 @@ pub type Entry {
 
 // entry_key / entry_val: the Entry field accessors (match beats car/cdr
 // for a named record, and they read the same at every call site).
-pub fn entry_key(e) {
+pub fn entry_key(e : Entry) -> a {
   match e {
     Entry(k, _) -> k
   }
 }
 
-pub fn entry_val(e) {
+pub fn entry_val(e : Entry) -> a {
   match e {
     Entry(_, v) -> v
   }
@@ -61,17 +61,17 @@ pub fn entry_val(e) {
 
 // new: an empty dict ordered by the given comparator. All later
 // operations on the returned dict must use keys comparable by it.
-pub fn new(cmp) {
+pub fn new(cmp : fn(a, a) -> Int) -> Dict {
   MkDict(cmp, Leaf)
 }
 
 // str_new: an empty dict with codepoint string order (cmp.str_cmp).
-pub fn str_new() {
+pub fn str_new() -> Dict {
   MkDict(cmp.str_cmp, Leaf)
 }
 
 // int_new: an empty dict with numeric order (cmp.int_cmp).
-pub fn int_new() {
+pub fn int_new() -> Dict {
   MkDict(cmp.int_cmp, Leaf)
 }
 
@@ -88,7 +88,7 @@ pub fn int_new() {
 // more than the insert path it saves (measured 1 pair: insert 707ns vs
 // from_list 1020ns; 2 pairs: 1817 vs 1905), so tiny maps stay on
 // dict.insert.
-pub fn from_list(entries, cmp) {
+pub fn from_list(entries : List(Entry), cmp : fn(a, a) -> Int) -> Dict {
   let s = sort_dedup(entries, cmp)
   MkDict(cmp, t_build(s, list.length(s)))
 }
@@ -99,7 +99,7 @@ pub fn from_list(entries, cmp) {
 // call instead of an apply through the stored comparator value: the
 // indirect call costs several times a direct one, and this is the hot
 // constructor (a 6-header request runs ~15 comparisons).
-pub fn str_from_list(entries) {
+pub fn str_from_list(entries : List(Entry)) -> Dict {
   let s = sort_dedup_str(entries)
   MkDict(cmp.str_cmp, t_build(s, list.length(s)))
 }
@@ -211,7 +211,7 @@ fn t_build_go(s, n) {
 // insert: a new dict with k mapped to v. Binding an existing key
 // replaces its value; the old dict is untouched. Path copying: only the
 // search path is rebuilt, sibling subtrees are shared. O(log n).
-pub fn insert(d, k, v) {
+pub fn insert(d : Dict, k : a, v : b) -> Dict {
   match d {
     MkDict(cmp, root) -> MkDict(cmp, t_insert(cmp, root, k, v))
   }
@@ -219,21 +219,21 @@ pub fn insert(d, k, v) {
 
 // get: the value bound to k as Some(v), or None when k is absent.
 // O(log n).
-pub fn get(d, k) {
+pub fn get(d : Dict, k : a) -> option.Option(b) {
   match d {
     MkDict(cmp, root) -> t_get(cmp, root, k)
   }
 }
 
 // has_key: true when k is bound in d. O(log n).
-pub fn has_key(d, k) {
+pub fn has_key(d : Dict, k : a) -> Bool {
   option.is_some(get(d, k))
 }
 
 // remove: a new dict without k. Removing an absent key returns a dict
 // with the same bindings (the search path may be freshly copied, which
 // is invisible). O(log n).
-pub fn remove(d, k) {
+pub fn remove(d : Dict, k : a) -> Dict {
   match d {
     MkDict(cmp, root) -> MkDict(cmp, t_remove(cmp, root, k))
   }
@@ -241,7 +241,7 @@ pub fn remove(d, k) {
 
 // size: the number of bound keys. O(n) with O(log n) recursion depth
 // (accumulator threads through the tree, never down a cons list).
-pub fn size(d) {
+pub fn size(d : Dict) -> Int {
   match d {
     MkDict(_, root) -> t_size(root, 0)
   }
@@ -255,26 +255,26 @@ pub fn size(d) {
 // even a 1000-key dict never gets near the VM stack limit.
 
 // to_list: the bindings as Entry records in comparator order (ascending).
-pub fn to_list(d) {
+pub fn to_list(d : Dict) -> List(Entry) {
   match d {
     MkDict(_, root) -> t_in_order(root, nil)
   }
 }
 
 // keys: the bound keys in comparator order (ascending).
-pub fn keys(d) {
+pub fn keys(d : Dict) -> List(a) {
   list.map(fn(e) { entry_key(e) }, to_list(d))
 }
 
 // values: the bound values, ordered by their keys' comparator order.
-pub fn values(d) {
+pub fn values(d : Dict) -> List(a) {
   list.map(fn(e) { entry_val(e) }, to_list(d))
 }
 
 // fold: left fold over the bindings in comparator key order —
 // f(acc, key, value) applied smallest key first. Same order as
 // list.foldl over to_list(d), but without materializing the list.
-pub fn fold(d, f, acc) {
+pub fn fold(d : Dict, f : fn(c, a, b) -> c, acc : c) -> c {
   match d {
     MkDict(_, root) -> t_fold(root, f, acc)
   }
@@ -285,7 +285,7 @@ pub fn fold(d, f, acc) {
 // binding into d1: O(m log(n+m)) for n+n2 keys — simple and correct,
 // and d2's order makes repeated inserts hit nearby paths. d1 and d2
 // must share the same key type and comparator.
-pub fn merge(d1, d2) {
+pub fn merge(d1 : Dict, d2 : Dict) -> Dict {
   fold(d2, fn(acc, k, v) { insert(acc, k, v) }, d1)
 }
 

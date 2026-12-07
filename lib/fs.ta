@@ -79,8 +79,8 @@ fn lift_code(code) {
 }
 
 // append: O_APPEND 写一行并 fsync；write_sync: tmp + fsync + rename（首次落盘）。
-pub fn append(path, text) { lift_code(file.append(path, text)) }
-pub fn write_sync(path, text) { lift_code(file.write_sync(path, text)) }
+pub fn append(path : String, text : String) -> result.Result(Int, String) { lift_code(file.append(path, text)) }
+pub fn write_sync(path : String, text : String) -> result.Result(Int, String) { lift_code(file.write_sync(path, text)) }
 
 // FileLock: 同 FileReader——ADT 构造器即能力证明，裸 Resource 伪造不出来。
 // 锁文件持久存在（0600），锁本身随句柄释放（unlock / GC / actor 死亡 /
@@ -119,7 +119,7 @@ pub fn unlock(l : FileLock) {
 // read_range: Err("io") 表示文件缺失/非法参数；Ok 的字符串可能比请求的
 
 // length 短（窗口跨过 EOF）。ai6 的 lazy 加载用它只读尾部窗口。
-pub fn read_range(path, offset, length) {
+pub fn read_range(path : String, offset : Int, length : Int) -> result.Result(String, String) {
   match file.read_range(path, offset, length) {
     nil -> result.Err("io")
     text -> result.Ok(text)
@@ -184,7 +184,7 @@ pub fn reader_close(r : FileReader) {
   }
 }
 
-pub fn mkdir_p(path) {
+pub fn mkdir_p(path : String) -> Int {
   file.mkdir_p(path)
 }
 
@@ -196,25 +196,25 @@ fn lift_list(r) {
   }
 }
 
-pub fn list_dir(path) {
+pub fn list_dir(path : String) -> result.Result(List(String), String) {
   lift_list(file.list_dir(path))
 }
 
-pub fn remove(path) {
+pub fn remove(path : String) -> result.Result(Int, String) {
   match file.remove(path) {
     -1 -> result.Err("io")
     n -> result.Ok(n)
   }
 }
 
-pub fn rename(old, new) {
+pub fn rename(old : String, new : String) -> result.Result(Int, String) {
   match file.rename(old, new) {
     -1 -> result.Err("io")
     n -> result.Ok(n)
   }
 }
 
-pub fn cwd() {
+pub fn cwd() -> result.Result(String, String) {
   match file.cwd() {
     -1 -> result.Err("io")
     dir -> result.Ok(dir)
@@ -223,14 +223,14 @@ pub fn cwd() {
 
 // stat: Ok([size_bytes, mtime_epoch_seconds]). Positional access —
 // fs.stat_size / fs.stat_mtime below are the intended readers.
-pub fn stat(path) {
+pub fn stat(path : String) -> result.Result(List(Int), String) {
   lift_list(file.stat(path))
 }
 
-pub fn stat_size(st) {
+pub fn stat_size(st : List(Int)) -> Int {
   car(st)
 }
 
-pub fn stat_mtime(st) {
+pub fn stat_mtime(st : List(Int)) -> Int {
   car(cdr(st))
 }

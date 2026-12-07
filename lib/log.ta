@@ -87,7 +87,7 @@ pub fn set_level(lg : Logger, lv : Int) -> Logger {
 
 // set_sink: a new logger routing lines to emit instead.
 // emit is intentionally unannotated — see the type-signature note above.
-pub fn set_sink(lg : Logger, emit) -> Logger {
+pub fn set_sink(lg : Logger, emit : fn(String) -> Int) -> Logger {
   match lg {
     MkLogger(level, _) -> MkLogger(level, emit)
   }

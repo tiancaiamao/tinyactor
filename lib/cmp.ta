@@ -10,7 +10,7 @@ import "tinyactor:lib/str"
 // comparator, and this module supplies the standard ones.
 
 // int_cmp: compare two ints.
-pub fn int_cmp(a, b) {
+pub fn int_cmp(a : Int, b : Int) -> Int {
   if a < b {
     -1
   } else {
@@ -26,7 +26,7 @@ pub fn int_cmp(a, b) {
 // the typechecker's `<` binds an unconstrained tvar to int (int-first
 // fallback), so anchoring the comparison on the float literal is what
 // pins a/b to the float type.
-pub fn float_cmp(a, b) {
+pub fn float_cmp(a : Float, b : Float) -> Int {
   if 0.0 < a - b {
     1
   } else {
@@ -43,6 +43,6 @@ pub fn float_cmp(a, b) {
 // A string that is a prefix of the other compares less. One C call —
 // the comparator sits on the dict hot path (sort, lookup), so a
 // per-character loop here costs every dict user (issue #402).
-pub fn str_cmp(a, b) {
+pub fn str_cmp(a : String, b : String) -> Int {
   str.cmp(a, b)
 }

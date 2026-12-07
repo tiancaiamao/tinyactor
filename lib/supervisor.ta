@@ -67,6 +67,10 @@ fn entry_restarts(e) {
   }
 }
 
+// start: spawn a supervisor for a list of child start thunks. Each thunk is
+// a zero-arg fn returning the child's pid; zero-arg fn types are unspellable
+// (spec), so `children` carries no annotation (same treatment as
+// gen_server's init).
 pub fn start(max_restarts : Int, children) -> Pid {
   spawn(fn { run(max_restarts, start_all(children)) })
 }

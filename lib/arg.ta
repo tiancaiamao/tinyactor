@@ -133,14 +133,14 @@ fn kind_of(spec, name) {
 // ---------- parse ----------
 
 // parse: the real entry point — os.args() minus argv[0].
-pub fn parse(spec) {
+pub fn parse(spec : List(Flag)) -> result.Result(Parsed, String) {
   parse_args(spec, rest(os.args()))
 }
 
 // rest: argv without argv[0] — what the VM executed is never a user token,
 // and an empty argv degenerates to no tokens. Callers that parse their own
 // flags (no spec) start here instead of re-writing `cdr` on os.args().
-pub fn rest(args) {
+pub fn rest(args : List(String)) -> List(String) {
   if null?(args) {
     nil
   } else {
@@ -149,7 +149,7 @@ pub fn rest(args) {
 }
 
 // parse_args: pure core. toks is the post-argv[0] token list.
-pub fn parse_args(spec, toks) {
+pub fn parse_args(spec : List(Flag), toks : List(String)) -> result.Result(Parsed, String) {
   parse_loop(spec, default_flags(spec), nil, toks)
 }
 
@@ -266,7 +266,7 @@ fn convert(kind, name, raw) {
 
 // get: the bound value of `name` as Some(v); None only for a name not
 // in the spec (a programming error, but total beats crashing).
-pub fn get(p : Parsed, name : String) {
+pub fn get(p : Parsed, name : String) -> option.Option(ArgVal) {
   match p {
     MkParsed(flags, _) -> dict.get(flags, name)
   }
@@ -284,7 +284,7 @@ pub fn positionals(p : Parsed) -> List(String) {
 // usage: help text — a header line, then one aligned line per flag:
 //   --name <kind>  <usage> (default <d>)
 // String defaults are quoted (Go's rendering); bool/int are bare.
-pub fn usage(prog : String, spec) -> String {
+pub fn usage(prog : String, spec : List(Flag)) -> String {
   str.join(["Usage: ", prog, " [flags] [--] <args>...\n", usage_lines(spec)], "")
 }
 

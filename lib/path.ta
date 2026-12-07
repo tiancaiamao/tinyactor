@@ -18,7 +18,7 @@
 //                   file ".gitignore" has ext ".gitignore" (Go behaves the
 //                   same way: the dot is part of the name, not a separator)
 
-pub fn join(a, b) {
+pub fn join(a : String, b : String) -> String {
   if str.length(a) == 0 {
     b
   } else if str.length(b) == 0 {
@@ -29,7 +29,7 @@ pub fn join(a, b) {
   }
 }
 
-pub fn dirname(p) {
+pub fn dirname(p : String) -> String {
   let s = strip_trailing_slashes(p)
   let n = str.length(s)
   if n == 0 {
@@ -47,7 +47,7 @@ pub fn dirname(p) {
   }
 }
 
-pub fn basename(p) {
+pub fn basename(p : String) -> String {
   if str.length(p) == 0 {
     "."
   } else {
@@ -66,7 +66,7 @@ pub fn basename(p) {
 }
 
 // ext: suffix of the basename starting at its final dot (dot included).
-pub fn ext(p) {
+pub fn ext(p : String) -> String {
   let b = basename(p)
   ext_scan(b, str.length(b) - 1)
 }
