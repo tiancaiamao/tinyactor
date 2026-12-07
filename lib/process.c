@@ -90,6 +90,9 @@
 #include <unistd.h>
 
 typedef struct {
+    VM *vm;     /* 所属 VM：dtor 经 vm_close_fd 关闭（close-vs-poll 死锁防御，
+                 * 见 src/scheduler.c 延迟关闭队列）；vm_free 时 poller 已停，
+                 * vm_close_fd 退化为直接 close */
     pid_t pid;  /* child pid; -1 = reaped (wait/close already ran) */
     int in_fd;  /* parent's write end of the child's stdin pipe (-1 = closed) */
     int out_fd; /* parent's read end of the child's stdout pipe (-1 = closed) */
@@ -98,9 +101,11 @@ typedef struct {
 static void proc_dtor(void *p) {
     ChildState *ps = (ChildState *)p;
     if (ps->in_fd >= 0)
-        close(ps->in_fd);
+        vm_close_fd(ps->vm, ps->in_fd);
     if (ps->out_fd >= 0)
-        close(ps->out_fd);
+        vm_close_fd(ps->vm, ps->out_fd);
+    ps->in_fd = -1;
+    ps->out_fd = -1;
     if (ps->pid != -1) {
         /* Nobody left to wait for this child (GC / proc_die / vm_free):
          * kill then reap — no signal semantics to preserve, and the kill
@@ -193,6 +198,7 @@ static Val process_raw_run(VM *vm, Proc *p, Val *args, int nargs) {
         proc_free_argv(av);
         abort(); /* OOM: same treatment as every constructor */
     }
+    ps->vm = vm;
     ps->pid = -1;
     ps->in_fd = -1;
     ps->out_fd = -1;
@@ -323,11 +329,11 @@ static Val process_raw_close(VM *vm, Proc *p, Val *args, int nargs) {
     ChildState *ps = (ChildState *)r->res->ptr;
     pid_t pid = ps->pid;
     if (ps->in_fd >= 0) {
-        close(ps->in_fd);
+        vm_close_fd(vm, ps->in_fd);
         ps->in_fd = -1;
     }
     if (ps->out_fd >= 0) {
-        close(ps->out_fd);
+        vm_close_fd(vm, ps->out_fd);
         ps->out_fd = -1;
     }
     ps->pid = -1;
@@ -354,7 +360,7 @@ static Val process_raw_close_stdin(VM *vm, Proc *p, Val *args, int nargs) {
         return val_int(-1);
     int fd = ps->in_fd;
     ps->in_fd = -1;
-    close(fd);
+    vm_close_fd(vm, fd);
     return val_int(1);
 }
 

@@ -699,6 +699,16 @@ struct VM {
      * before polling and no wake is needed. */
     int wake_pipe_r, wake_pipe_w;
 
+    /* 延迟关闭队列：worker 线程不得直接 close() 挂在 poller wait 表上的
+     * fd（macOS close() 会等在途 poll 引用 → close-vs-poll 死锁）；fd 在
+     * 此记账，由 poller 线程在 poll() 返回后执行真正的 close()。与
+     * wait_head 同锁（wait_lock）。 */
+    int *defer_close_fds;
+    int defer_close_len, defer_close_cap;
+    /* close 完成通知：vm_close_fd 阻塞等待 poller 真正执行 close() 后再返回，
+     * 保持 net.close 的同步语义（返回即 fd 已关 → 陈旧读必得 EBADF）。 */
+    pthread_cond_t defer_close_cv;
+
     /* io poller 线程句柄（vm_poller_start/stop 管理） */
     pthread_t io_thread;
     int io_thread_started;

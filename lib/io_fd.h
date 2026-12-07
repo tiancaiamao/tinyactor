@@ -41,17 +41,20 @@
 
 typedef struct IoFd {
     uint32_t magic;
+    VM *vm; /* 所属 VM：dtor 经 vm_close_fd 关闭（close-vs-poll 死锁防御）；
+             * vm_free 时 poller 已停，vm_close_fd 退化为直接 close */
     int fd;
     int64_t wait_deadline_ms;
 } IoFd;
 
 /* 构造：malloc payload（OOM 与其它堆构造子同款 abort）。fd 由调用方先过
  * ownership 边界规范化（io_fd_set_nonblocking），失败方负责自己的 errno。 */
-static inline IoFd *io_fd_create(int fd) {
+static inline IoFd *io_fd_create(int fd, VM *vm) {
     IoFd *f = (IoFd *)malloc(sizeof(IoFd));
     if (!f)
         abort();
     f->magic = IO_FD_MAGIC;
+    f->vm = vm;
     f->fd = fd;
     f->wait_deadline_ms = 0;
     return f;
@@ -74,7 +77,7 @@ static inline int io_fd_set_nonblocking(int fd) {
 static inline void io_fd_dtor(void *payload) {
     IoFd *f = (IoFd *)payload;
     if (f->fd >= 0) {
-        close(f->fd);
+        vm_close_fd(f->vm, f->fd);
         f->fd = -1;
     }
     f->magic = 0;

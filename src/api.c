@@ -218,6 +218,7 @@ VM *vm_new(void) {
     pthread_cond_init(&vm->rq_cond, NULL);
     pthread_mutex_init(&vm->procs_lock, NULL);
     pthread_mutex_init(&vm->wait_lock, NULL);
+    pthread_cond_init(&vm->defer_close_cv, NULL);
     pthread_mutex_init(&vm->sym_lock, NULL);
     pthread_mutex_init(&vm->retired_lock, NULL);
 
@@ -319,6 +320,7 @@ void vm_free(VM *vm) {
     pthread_cond_destroy(&vm->rq_cond);
     pthread_mutex_destroy(&vm->procs_lock);
     pthread_mutex_destroy(&vm->wait_lock);
+    pthread_cond_destroy(&vm->defer_close_cv);
     pthread_mutex_destroy(&vm->sym_lock);
     pthread_mutex_destroy(&vm->retired_lock);
     /* retired buffers displaced by append-time growth (see vm_retire_buf)
@@ -347,6 +349,7 @@ void vm_free(VM *vm) {
     free(vm->sym_index.slots);
     free(vm->cfunc_index.slots);
     free(vm->runq);
+    free(vm->defer_close_fds);
     if (vm->wake_pipe_r >= 0)
         close(vm->wake_pipe_r);
     if (vm->wake_pipe_w >= 0)

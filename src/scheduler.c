@@ -31,6 +31,10 @@
 
 /* Forward declaration for internal scheduler functions */
 static void *io_poller_thread(void *arg);
+static void defer_close_push(VM *vm, int fd);
+static void defer_close_drain(VM *vm);
+static int defer_queue_contains(VM *vm, int fd);
+static void defer_close_drain_locked(VM *vm);
 
 /* ================================================================
  * Message fragments
@@ -146,11 +150,13 @@ static void vm_wake_proc(VM *vm, Proc *p) {
             runq_enqueue(vm, p->pid);
             return;
         }
-        if (v < 0) /* 已经有人挂了唤醒请求，持有者会入队一次 */
+        if (v < 0) { /* 已经有人挂了唤醒请求，持有者会入队一次 */
             return;
+        }
         int expected = 1;
-        if (atomic_compare_exchange_weak(&p->owner, &expected, -1))
+        if (atomic_compare_exchange_weak(&p->owner, &expected, -1)) {
             return;
+        }
         /* CAS 失败说明持有者刚好放手了（或另一个唤醒方先挂了请求）——重读 */
     }
 }
@@ -539,8 +545,9 @@ void proc_die(VM *vm, Proc *p, Val reason) {
         }
     }
     if (was_wait_io && p->wait_fd >= 0) {
-        close(p->wait_fd);
+        int fd = p->wait_fd;
         p->wait_fd = -1;
+        defer_close_push(vm, fd);
     }
 
     pthread_mutex_lock(&vm->procs_lock);
@@ -679,20 +686,113 @@ void vm_wait_unregister(VM *vm, Proc *p) {
  *      本函数随后再扫表时这些 proc 已不在表上，扫到的是剩余 waiter。
  * 唤醒循环与 poller 唤醒路径同款纪律：wait_lock 下 state→RUNNING +
  * wait_unregister_locked + vm_wake_proc；摘链改变表结构，故从头重扫。 */
-void vm_close_fd(VM *vm, int fd) {
-    close(fd);
+/* 延迟关闭队列（defer_close_drain 由 poller 线程消费）。
+ *
+ * 为什么不能在本线程 close()：挂起中的 accept/read/write 以裸 fd 号挂在
+ * poller 的 wait 表上，poller 快照后可能正持该 fd 的引用阻塞在 poll() 里。
+ * macOS 的 close() 会等同一 fd 上在途系统调用的引用释放才返回——poll 等
+ * 不到事件（写端已关/无数据），close 等 poll 返回，互等死锁（现场实
+ * 锤：tavm 主线程卡在 close()、poller 卡在 poll()，U 状态连 TERM 都杀
+ * 不死，ai6 acp_io_test 稳定 120s 超时的直接根因）。
+ *
+ * 因此 fd 的真正 close() 挪到 poller 线程：poll() 返回后、自身不在
+ * poll() 里时执行，此刻全 VM 无任何在途引用，close() 必立即返回。
+ * （libuv 对同类问题的同款处理：close 延迟到 poll 循环内。）
+ *
+ * 保留原「先 close、后唤醒」纪律：waiter 在 fd 确已关闭后才被唤醒，
+ * 重入 syscall 确定性 EBADF → 'eof/Err，ta 层所有权协议（controller
+ * close → 通知 worker 退出）自然走完；fd 号复用窗口与原实现同级。 */
+static void defer_close_push(VM *vm, int fd) {
+    int need_wake = 0;
     pthread_mutex_lock(&vm->wait_lock);
-    Proc *p = vm->wait_head;
-    while (p) {
-        if (atomic_load(&p->state) == PROC_WAIT_IO && p->wait_registered && p->wait_fd == fd) {
-            atomic_store(&p->state, PROC_RUNNING);
-            wait_unregister_locked(vm, p);
-            vm_wake_proc(vm, p);
-            p = vm->wait_head; /* list mutated — restart scan */
-            continue;
-        }
-        p = p->wait_next;
+    if (defer_queue_contains(vm, fd)) {
+        /* 已在队列：同一 fd 绝不二次入队。proc_die 入队 wait_fd 后，资源
+         * dtor（lib/process.c proc_dtor）再走 vm_close_fd 是常态路径；若
+         * 重复入队，poller 会 close 同一 fd 两次 —— 第二次落在 fd 号复用
+         * 之后就是误杀别人的 fd。 */
+        pthread_mutex_unlock(&vm->wait_lock);
+        return;
     }
+    if (vm->defer_close_len == vm->defer_close_cap) {
+        int cap = vm->defer_close_cap ? vm->defer_close_cap * 2 : 8;
+        int *q = realloc(vm->defer_close_fds, (size_t)cap * sizeof(int));
+        if (!q) {
+            /* 分配失败退化回旧行为（直接关）——OOM 是例外路径 */
+            pthread_mutex_unlock(&vm->wait_lock);
+            close(fd);
+            return;
+        }
+        vm->defer_close_fds = q;
+        vm->defer_close_cap = cap;
+    }
+    vm->defer_close_fds[vm->defer_close_len++] = fd;
+    if (!vm->io_thread_started) {
+        /* 降级/单线程模式：无 poller 消费队列，就地排空。此刻无任何在途
+         * poll 引用（无 poller），close() 必立即返回；drain_locked 同时
+         * 扫 wait 表唤醒 waiter —— 保持旧实现（直接 close + 唤醒）的全部
+         * 外显语义，proc_die 的入队路径也不再滞留。 */
+        defer_close_drain_locked(vm);
+    } else {
+        need_wake = 1;
+    }
+    pthread_mutex_unlock(&vm->wait_lock);
+    if (need_wake)
+        vm_wake_poller(vm);
+}
+
+/* 仅 poller 线程调用：此刻自身不在 poll() 里，close() 无阻塞风险。
+ * 持 wait_lock 依次「pop → close → 唤醒该 fd 上的 waiter」；close 不取
+ * 任何 VM 锁，不构成锁序倒置。摘链改变表结构，故从头重扫。 */
+static int defer_queue_contains(VM *vm, int fd) {
+    for (int i = 0; i < vm->defer_close_len; i++)
+        if (vm->defer_close_fds[i] == fd)
+            return 1;
+    return 0;
+}
+
+/* 排空延迟关闭队列（须持 wait_lock 调用）：pop 与 close 同临界区，
+ * 「不在队列」当且仅当「已关闭」。close 后按「先 close、后唤醒」纪律
+ * 扫 wait 表唤醒该 fd 上的 waiter，并广播 cv（vm_close_fd 的同步等待
+ * 依赖此广播）。摘链改变表结构，故从头重扫。 */
+static void defer_close_drain_locked(VM *vm) {
+    while (vm->defer_close_len > 0) {
+        int fd = vm->defer_close_fds[--vm->defer_close_len];
+        close(fd);
+        Proc *p = vm->wait_head;
+        while (p) {
+            if (atomic_load(&p->state) == PROC_WAIT_IO && p->wait_registered && p->wait_fd == fd) {
+                atomic_store(&p->state, PROC_RUNNING);
+                wait_unregister_locked(vm, p);
+                vm_wake_proc(vm, p);
+                p = vm->wait_head; /* list mutated — restart scan */
+                continue;
+            }
+            p = p->wait_next;
+        }
+        pthread_cond_broadcast(&vm->defer_close_cv);
+    }
+}
+
+static void defer_close_drain(VM *vm) {
+    pthread_mutex_lock(&vm->wait_lock);
+    defer_close_drain_locked(vm);
+    pthread_mutex_unlock(&vm->wait_lock);
+}
+
+void vm_close_fd(VM *vm, int fd) {
+    defer_close_push(vm, fd);
+    /* 同步语义保持：等 poller 真正执行 close() 再返回。drain 里 pop 与
+     * close 同在 wait_lock 临界区内完成，故「不在队列」当且仅当已关闭。
+     * 等待期间不持任何其他 VM 锁，与 poller 无互等可能 —— 死锁根因
+     * （worker 卡内核 close vs poller 卡 poll）在这里被切断。
+     *
+     * 降级/单线程模式由 push 就地排空，这里不会等待。停机竞态熔断：若
+     * vm_request_stop 恰落在 poller 最后一轮 drain 之后（poller 退出前
+     * 不再消费队列），不能永等 —— vm_poller_stop 的 join 后收尾排空会
+     * 兜底关掉残留 fd，仅「返回 ⟹ 已关」的保证在停机窗口放宽。 */
+    pthread_mutex_lock(&vm->wait_lock);
+    while (defer_queue_contains(vm, fd) && !atomic_load(&vm->stop))
+        pthread_cond_wait(&vm->defer_close_cv, &vm->wait_lock);
     pthread_mutex_unlock(&vm->wait_lock);
 }
 
@@ -747,6 +847,7 @@ static void *io_poller_thread(void *arg) {
         int64_t now = mono_now_ms();
         if (result > 0 && (pfds[0].revents & POLLIN))
             drain_wake_pipe(vm);
+        defer_close_drain(vm); /* poll() 之外，无在途引用：close 无阻塞风险 */
 
         for (int i = 1; i < n; i++) {
             Proc *p = procs[i];
@@ -868,6 +969,9 @@ void vm_poller_stop(VM *vm) {
     if (vm->io_thread_started) {
         pthread_join(vm->io_thread, NULL);
         vm->io_thread_started = 0;
+        /* join 后收尾：排空残留关闭队列并广播，正在 vm_close_fd 里等待的
+         * worker 得以返回（stop 时刻理论已无等待者，防御性保证）。 */
+        defer_close_drain(vm);
     }
 }
 
