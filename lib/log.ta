@@ -45,11 +45,7 @@
 // log(...) returns the sink's value so callers (and tests) can observe
 // that a record actually went through; 0 means "below threshold".
 //
-// All nine pub fns carry full signatures (params + returns). The one
-// deliberate gap: `emit` stays an unannotated parameter — writing
-// `emit : fn(string) -> int` trips the lenient typechecker's higher-
-// order-parameter defect ("cannot unify string -> int with fn(string)
-// -> int"), so the arrow type it expects is documented here instead.
+// All nine pub fns carry full signatures (params + returns).
 
 import "tinyactor:lib/time"
 import "tinyactor:lib/str"
@@ -86,7 +82,6 @@ pub fn set_level(lg : Logger, lv : Int) -> Logger {
 }
 
 // set_sink: a new logger routing lines to emit instead.
-// emit is intentionally unannotated — see the type-signature note above.
 pub fn set_sink(lg : Logger, emit : fn(String) -> Int) -> Logger {
   match lg {
     MkLogger(level, _) -> MkLogger(level, emit)

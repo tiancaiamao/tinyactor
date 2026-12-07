@@ -68,7 +68,7 @@ pub fn hostname() -> result.Result(String, String) {
   }
 }
 
-// exit: never returns; the result type is 'a so it typechecks anywhere.
+// exit: never returns; Never is the bottom type so it typechecks anywhere.
 pub fn exit(code : Int) -> Never {
   os.raw_exit(code)
 }
