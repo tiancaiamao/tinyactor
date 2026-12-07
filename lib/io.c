@@ -98,7 +98,7 @@ static Val io_from_fd(VM *vm, Proc *p, Val *args, int nargs) {
         p->last_errno = errno;
         return val_int(-1);
     }
-    return ta_resource_new(p, io_fd_create(fd), io_fd_dtor);
+    return ta_resource_new(p, io_fd_create(fd, vm), io_fd_dtor);
 }
 
 /* Deadline bookkeeping shared by the two *_after primitives. Called on the
