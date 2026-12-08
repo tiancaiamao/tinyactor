@@ -39,12 +39,14 @@ Val cfunc_spawn(VM *vm, Proc *p, Val *a, int n) {
         return resource_die(p);
     proc_frame_init(vm, np, fid, owned); /* 建帧即压闭包入 fn 槽成根 */
     runq_enqueue(vm, np->pid);
+    trace_spawn(p->pid, np->pid);
     return val_pid((uint32_t)np->pid);
 }
 
 Val cfunc_send(VM *vm, Proc *p, Val *a, int n) {
     (void)n;
     uint32_t tpid = val_get_pid(a[0]);
+    trace_send(p->pid, (int)tpid);
     Proc *t = vm_proc_lookup(vm, (int)tpid);
     if (t && atomic_load(&t->state) != PROC_DEAD && mbox_deliver(vm, p, t, a[1]) != 0)
         return resource_die(p);

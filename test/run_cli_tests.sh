@@ -192,6 +192,47 @@ compile_lisp "$WORK/prof.ta" "$WORK/prof.tabc"
 [ -s "$WORK/prof.tabc" ] || { echo "CLI TEST FAIL: lisp compile produced no bytecode" >&2; exit 1; }
 echo "ok lisp backend compile"
 
+# Flight recorder smoke test: TA_TRACE=1 must produce a perfetto jsonl
+# dump covering the whole event catalog (src/trace.c). The program forces
+# every kind: spawn + send (actor round trip), churn (GC pressure → gc
+# events), a crashing actor (die), park (recv). Dump lands via atexit at
+# process exit.
+mkdir -p "$WORK/tracedir"
+cat > "$WORK/trace_smoke.ta" <<'EOF'
+fn churn(n, acc) {
+  if n <= 0 { acc } else { churn(n - 1, cons(n, acc)) }
+}
+fn worker(dst) {
+  let _ = churn(100000, nil)
+  send(dst, 42)
+}
+fn crasher() { 1 / 0 }
+fn main() {
+  let me = self()
+  let w = spawn(fn { worker(me) })
+  let _ = spawn(fn { crasher() })
+  send(w, 1)
+  let _ = recv()
+  let _ = recv_after(500)
+  print("done")
+}
+EOF
+compile_lisp "$WORK/trace_smoke.ta" "$WORK/trace_smoke.tabc"
+TA_TRACE=1 TA_TRACE_DUMP_DIR="$WORK/tracedir" "$TAVM" "$WORK/trace_smoke.tabc" >"$WORK/trace_smoke.out" 2>&1
+grep -Fq "done" "$WORK/trace_smoke.out" || {
+    echo "CLI TEST FAIL: trace smoke run failed" >&2
+    cat "$WORK/trace_smoke.out" >&2
+    exit 1
+}
+[ -s "$WORK/tracedir/trace.jsonl" ] || { echo "CLI TEST FAIL: no trace dump produced" >&2; exit 1; }
+for kind in spawn send run park die gc; do
+    grep -q "\"name\":\"$kind\"" "$WORK/tracedir/trace.jsonl" || {
+        echo "CLI TEST FAIL: trace dump missing '$kind' event" >&2
+        exit 1
+    }
+done
+echo "ok flight recorder dump"
+
 # Sig cache: a module name carrying both ':' and '/' must produce a flat
 # .sig filename. The second compile must hit (no rewrite), and a cache dir
 # that cannot be created must fail loudly instead of silently skipping the
