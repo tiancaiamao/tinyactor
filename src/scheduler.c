@@ -354,6 +354,9 @@ Proc *proc_new(VM *vm) {
     p->gc_pending = 0;
     p->gc_trigger = 0;
     p->gc_gate = 0;
+    p->oom_dying = 0;
+    p->oom_scratch = NULL;
+    p->oom_scratch_cap = 0;
     /* chunk arena: opened per C call by do_ccall (Proc.ccall stays NULL here) */
 
     /* mailbox — fragment list (starts empty; calloc zeroed the rest) */
@@ -385,7 +388,8 @@ Proc *proc_new(VM *vm) {
 void proc_frame_init(VM *vm, Proc *p, int fnid, Val fnval) {
     long npre = 4 + vm->fn_args[fnid];
     proc_push(p, fnval); /* fn 槽（slot 0，base = 0） */
-    proc_stack_reserve(p, -(int)(1 + vm->fn_maxd[fnid]));
+    proc_stack_reserve(p, -(int)(1 + vm->fn_maxd[fnid]),
+                       0); /* 非 run_proc 语境：竭尽 abort（ta_inline.h） */
     for (long k = 1; k < npre; k++)
         proc_push(p, val_nil());
     p->base = 0;
@@ -472,7 +476,9 @@ void proc_die(VM *vm, Proc *p, Val reason) {
      * nil = normal exit (root-frame LOP_RET, rsp == 0): stay fully silent,
      * exactly as before. The stack walk reads p->mem, so this must run
      * before free(p->mem) below. */
-    if (!val_is_nil(reason)) {
+    if (!val_is_nil(reason) && !p->oom_dying) {
+        /* 'oom 隔离 die 的报告已由 proc_oom_finish 在旧 arena 活着时出过
+         * （真实栈帧）；这里换的是新空 arena，不再重复出一份空帧报告。 */
         if (p->mem != NULL) {
             int frames[64];
             int depth = vm_walk_stack(vm, p, frames, 64);
@@ -608,6 +614,54 @@ void proc_die(VM *vm, Proc *p, Val reason) {
     p->next_retired = vm->retired;
     vm->retired = p;
     pthread_mutex_unlock(&vm->procs_lock);
+}
+
+/* Arena 竭尽收场（'oom 隔离 die）：解释器边界（run_proc 的 RELOAD_REGS）
+ * 检测到 proc_oom_mark 后进入。与直接 proc_die 的差别只有一处：arena 满
+ * 了，proc_die 内部的 DOWN 广播要在 p 的堆上分配 —— 在满 arena 上必然
+ * 再度竭尽。所以先把旧 arena 的遗产收干净、换一口新空 arena，再走
+ * 共享 proc_die（报告在下面栈还活着时出，proc_die 内被 oom_dying 抑制）。 */
+void proc_oom_finish(VM *vm, Proc *p) {
+    if (!p->oom_dying)
+        return; /* 幂等护栏：mark→finish 只应发生一次 */
+    /* 崩溃报告（issue #28 同款格式）：真实栈帧只有现在拿得到 —— 旧
+     * arena 还活着。OOR：walk 无分配，纯读。 */
+    int sym = vm_intern_symbol(vm, "oom");
+    Val reason = val_symbol((uint32_t)sym);
+    int frames[64];
+    int depth = vm_walk_stack(vm, p, frames, 64);
+    fprintf(stderr, "** CRASH pid %d: 'oom\n", p->pid);
+    for (int i = 0; i < depth; i++) {
+        const char *name = vm_fn_name(vm, frames[i]);
+        fprintf(stderr, "   at %s (fn %d)\n", name ? name : "?", frames[i]);
+    }
+    fflush(stderr);
+
+    /* 旧 arena 的遗产：归属资源逐个释放（proc_die 原本在 DOWN 广播后做
+     * 这一步，顺序前提是 DOWN 构建会移动堆对象 —— 这里旧堆直接整个
+     * 释放，先行释放是安全的），然后整个还掉。 */
+    resource_release_space(p->mem, p->heap_ptr, p->pid, 0);
+    free(p->mem);
+    free(p->gc_to);
+    free(p->oom_scratch);
+    p->oom_scratch = NULL;
+    p->oom_scratch_cap = 0;
+    /* 新空 arena：proc_die 的 DOWN 构建 / reserve 在它上面跑，不可能
+     * 再竭尽；TA_PROC_HEAP0 从 512B 起按需增长。 */
+    uint8_t *fresh = calloc(1, TA_PROC_HEAP0);
+    proc_set_mem(p, fresh, fresh ? TA_PROC_HEAP0 : 0);
+    p->gc_to = NULL;
+    p->gc_to_cap = 0;
+    p->gc_to_size = 0;
+    p->heap_ptr = 0;
+    p->sp = 0;
+    p->stack_floor = 0;
+    p->gc_pending = 0;
+
+    proc_die(vm, p, reason);
+    /* 报告抑制标记必须在 proc_die 之后再清：proc_die 内部靠它跳过重复
+     * 的空帧报告。 */
+    p->oom_dying = 0;
 }
 
 /* ================================================================

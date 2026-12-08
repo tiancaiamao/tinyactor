@@ -1,0 +1,60 @@
+# Actor OOM 隔离 — arena 竭尽只死当前 actor
+
+（设计 note，high level；机制细节以代码注释为准：`ta_inline.h` 的
+`proc_oom_mark` / `proc_heap_alloc` / `proc_stack_reserve`、`src/gc.c` 的
+`gc_collect_converge`、`src/vm.c` 的 `RELOAD_REGS` / `do_ccall` /
+`do_cfunc_die`、`src/scheduler.c` 的 `proc_oom_finish`。）
+
+## 问题
+
+每个 actor 的堆是一块固定 reservation（`TA_ACTOR_HEAP`，cap 封顶），
+live set 一旦超过 cap 就无处可落。此前所有竭尽位点走 `ta_arena_fatal`
+→ `abort` 整个进程：一个 actor 写出 bug（无界累积、单对象超 arena）
+就把同 VM 里的全部 actor 一起带走。对宿主场景（多 actor 服务）这是
+放大器：故障域本应是一个 actor。
+
+## 语义
+
+arena 竭尽 = 当前 actor 以 `'oom` 崩溃，进程其余部分继续：
+
+- 崩溃 actor 收到与 `'divzero` 同款的收场：真实栈的 crash 报告 +
+  monitor 的 `down.Down(_, _, down.Other("oom"))` + 退役。
+- 崩溃发生在 **main** 时 VM 退出码 1（main crashed），与其它 main
+  崩溃一致；崩溃发生在子 actor 时进程正常存活。
+
+## 机制（一句话版）
+
+分配位点不再 abort，改为 `proc_oom_mark`（幂等标记 + arena 统计一行），
+返回一个**恒可写**的落点让调用方写完 header/payload 无恙；解释器在下一
+语句边界（`RELOAD_REGS` / reserve 位点）检测标记，调 `proc_oom_finish`：
+打真实栈报告 → 释放旧 arena → 换 512B 空 arena → `proc_die('oom)`。
+换新 arena 是必须的：`proc_die` 的 DOWN build 要在 p 堆上分配，满 arena
+会递归 fatal。
+
+三个竭尽位点：
+
+1. **解释器堆分配**（`proc_heap_alloc`）：scratch 落点。mark 后跳过一切
+   移动 GC（栈上已有指向 scratch 的 Val，realloc 会使其悬垂）。
+2. **栈保留**（`proc_stack_reserve` 的 run_proc 位点）：返回 -1，边界收场；
+   `proc_frame_init`（spawn 建帧等非运行上下文）保持 fatal。
+3. **cfunc 收敛**（`gc_collect_converge`）：结果 Val 指向的 chunk 已释放，
+   `do_ccall` 检查标记后丢弃结果走 `do_cfunc_die` 收口（不写栈）。
+
+## 保持 fatal 的位点（故意不隔离）
+
+arena 属主不是当前运行 proc 的语境：隔离 die 需要跨线程 / 半构造收场，
+复杂度不成比例，另案处理——
+
+- spawn 建帧 / 消息重排 / DOWN 预留（`scheduler.c` 的
+  `proc_reserve_heap` 调用者）：发生在调度器上下文，受害者不是触发者。
+- GC 内部不变量（converge promote、semispace malloc）：到不了这一步
+  说明是 bug，不是负载。
+- callback chunk 分配失败：窗口在 C 栈上，收口点在 do_ccall 已覆盖
+  正常路径；chunk0 属调用方帧。
+
+## 测试
+
+`test/crash/arena-exhausted.ta`（main 撑爆 → rc 1）、
+`arena-oversized.ta`（单对象超 cap，走收敛位点 → rc 1）、
+`actor-oom-isolation.ta`（子 actor 撑爆，main + survivor 存活收 DOWN →
+rc 0）。语义变化：前两者的期望从 abort(134) 改为 'oom crash。

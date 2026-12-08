@@ -137,7 +137,10 @@ void gc_collect_converge(Proc *p, Val *extra_root) {
     int rc = gc_collect_internal(p, p->ccall->total, extra_root);
     p->ccall->promote = 0;
     if (rc != 0)
-        ta_arena_fatal(p, "callback result does not fit: heap + stack exceed the arena");
+        /* 竭尽不收场：标记 'oom（幂等），失败发生在拷贝前的 sizing 阶段，
+         * chunk 与结果 Val 原样未动 —— do_ccall 检查 oom_dying 后走 cfunc
+         * die 收口（结果丢弃，callback_arena_release 已由调用方完成）。 */
+        proc_oom_mark(p, "callback result does not fit: heap + stack exceed the arena");
 }
 
 static int gc_collect_internal(Proc *p, int extra_room, Val *extra_root) {

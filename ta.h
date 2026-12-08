@@ -402,6 +402,17 @@ struct Proc {
     int gc_to_cap; /* malloc'd capacity of the gc_to buffer */
     int gc_to_size;
 
+    /* Arena exhaustion（'oom 隔离 die）：proc_heap_alloc / proc_stack_reserve
+     * 失败时先 proc_oom_mark（幂等，只报一行）；解释器在分配边界
+     * （run_proc 的 RELOAD_REGS）看到标记后调 proc_oom_finish 收场 ——
+     * 换新空 arena 再 proc_die('oom)，只死本 proc。
+     * oom_scratch：mark→边界窗口内 alloc 的落点缓冲 —— 分配器必须继续
+     * 返回可写内存（调用方紧接着写 header/payload），但产出的 Val 不会
+     * 被解释器消费（边界检查先触发）；finish 时随 arena 一起释放。 */
+    int oom_dying;
+    void *oom_scratch;
+    int oom_scratch_cap;
+
     /* The chunk arena (issue #160) of the C call in flight, or NULL when none
      * is: do_ccall opens it in its own frame and the callback's heap
      * allocations land there instead of the managed heap (proc_heap_alloc).
@@ -812,6 +823,10 @@ void proc_frame_init(VM *vm, Proc *p, int fnid, Val fnval);
  * 非闭包实参是编译期不可达的表示错误 —— 这里 fatal（不返回）。 */
 int proc_spawn_begin(VM *vm, Proc *parent, Val clos, Proc **out_np, Val *out_owned, int *out_fid);
 void proc_die(VM *vm, Proc *p, Val reason);
+/* arena 竭尽收场（'oom）：解释器边界检测到 oom_dying 后调用 —— 出真实
+ * 栈快照、释放旧 arena（含归属资源与 oom_scratch）、换新空 arena、
+ * proc_die('oom)。只死本 proc。 */
+void proc_oom_finish(VM *vm, Proc *p);
 /* 投递收口（docs/c-resource-design.md §4）：返回 0 = 入队成功（含资源时
  * 归属已移交 target）；-1 = 消息带资源但校验不过（self-send / 非属主 /
  * 重复 payload / 无 proc 上下文），消息未入队、归属不动 —— 调用方把

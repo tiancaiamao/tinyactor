@@ -251,26 +251,42 @@ run_crash_tests() {
 
   # ---------------------------------------------------------------
   # (e) actor heap arena exhaustion: a live set that cannot fit in a tiny
-  #     TA_ACTOR_HEAP must abort with a diagnostic, not return a truncated
-  #     structure. TA_ACTOR_HEAP shrinks the arena for the RUN only (4th
-  #     arg), so this needs 20000 pairs (~320 KiB) rather than 64 MiB.
+  #     TA_ACTOR_HEAP must kill the actor with 'oom + a crash report, not
+  #     return a truncated structure. This program exhausts MAIN's arena,
+  #     so the VM exits 1 (main crashed). TA_ACTOR_HEAP shrinks the arena
+  #     for the RUN only (4th arg), so this needs 20000 pairs (~320 KiB)
+  #     rather than 64 MiB.
   # ---------------------------------------------------------------
-  run_crash_case "arena-exhausted" "$crash_dir/arena-exhausted.ta" 134 "TA_ACTOR_HEAP=65536"
-  if assert_exit && assert_stderr_has "actor heap arena exhausted"; then
+  run_crash_case "arena-exhausted" "$crash_dir/arena-exhausted.ta" 1 "TA_ACTOR_HEAP=65536"
+  if assert_exit && assert_stderr_has "actor heap arena exhausted" "'oom" "at build"; then
     crash_ok
   else
-    crash_fail "expected rc=134 and an 'actor heap arena exhausted' diagnostic"
+    crash_fail "expected rc=1 and an 'oom crash report with arena stats"
   fi
 
   # ---------------------------------------------------------------
   # (f) one object bigger than the whole arena (f): same fatal, raised by
   #     the allocation itself rather than by a stack/heap collision.
   # ---------------------------------------------------------------
-  run_crash_case "arena-oversized" "$crash_dir/arena-oversized.ta" 134 "TA_ACTOR_HEAP=65536"
-  if assert_exit && assert_stderr_has "actor heap arena exhausted" "does not fit"; then
+  run_crash_case "arena-oversized" "$crash_dir/arena-oversized.ta" 1 "TA_ACTOR_HEAP=65536"
+  if assert_exit && assert_stderr_has "actor heap arena exhausted" "does not fit" "'oom"; then
     crash_ok
   else
-    crash_fail "expected rc=134 and a 'does not fit' arena diagnostic"
+    crash_fail "expected rc=1 and an 'oom crash report naming the oversized alloc"
+  fi
+
+  # ---------------------------------------------------------------
+  # (f2) actor OOM isolation: an actor that exhausts ITS OWN arena dies
+  #      with 'oom while main and an independent survivor keep running.
+  #      Before isolation this aborted the whole process.
+  # ---------------------------------------------------------------
+  run_crash_case "actor-oom-isolation" "$crash_dir/actor-oom-isolation.ta" 0 "TA_ACTOR_HEAP=65536"
+  if assert_exit && assert_stderr_has "actor heap arena exhausted" "'oom" && \
+     grep -qF "survivor alive" "$CRASH_OUTLOG" && grep -qF "oom isolated" "$CRASH_OUTLOG" && \
+     grep -qF "main alive" "$CRASH_OUTLOG"; then
+    crash_ok
+  else
+    crash_fail "expected rc=0, survivor/main alive on stdout, 'oom crash + DOWN on stderr"
   fi
 
   # ---------------------------------------------------------------

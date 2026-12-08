@@ -98,7 +98,12 @@ static int do_cfunc_die(VM *vm, Proc *p, long pc, long base, long cbase, long sp
     p->base = base;
     p->cbase = cbase;
     p->sp = -(int)sp;
-    proc_die(vm, p, val_symbol((uint32_t)die_sym));
+    if (p->oom_dying)
+        /* arena 竭尽已标记（proc_oom_mark）：真实栈报告 + 换新空 arena 后
+         * die —— proc_die 的 DOWN build 在满 arena 上会递归 fatal。 */
+        proc_oom_finish(vm, p);
+    else
+        proc_die(vm, p, val_symbol((uint32_t)die_sym));
     return 2;
 }
 
@@ -221,6 +226,13 @@ static int do_ccall(VM *vm, Proc *p, long cf, long n, long base, long pc, long c
      * 分配引向 heap；收敛完链上的 chunk 已全部复制进 heap，随即摘掉 —— 后面
      * 的 reopen 可能收集，分配绝不能再落到这块即将随帧消失的内存上。 */
     callback_arena_converge(p, &r); /* gate 内收敛 chunk 结果（gate 内栈未动） */
+    if (p->oom_dying) {
+        /* 收敛失败（'oom，gc.c）：结果 Val 指向已释放的 chunk，不写栈。
+         * 摘掉窗口后走 cfunc die 收口（do_cfunc_die 内换新 arena）。 */
+        p->ccall = NULL;
+        proc_gc_leave(p);
+        return do_cfunc_die(vm, p, pc, base, cbase, sp, "oom");
+    }
     p->ccall = NULL;
     long s = sp - n; /* 实参已消费（gate 仍关，无收集风险）。尾调 native
                       * 无需特判：cont 留在帧内原位（块底恒在其上），结果
@@ -268,6 +280,12 @@ int run_proc(VM *vm, Proc *p) {
         vsp = vend + p->sp;                                                                        \
         vbase = vend - (base + 1);                                                                 \
         acc = p->acc;                                                                              \
+        if (p->oom_dying) {                                                                        \
+            /* 分配/reserve 已 mark（'oom）：边界收场，只死本 proc —— arena      \
+             * 属主就是运行中的 p，产出的 poison Val 尚未被消费 */                \
+            proc_oom_finish(vm, p);                                                                \
+            return R_DIED;                                                                         \
+        }                                                                                          \
     } while (0)
 
 /* 栈槽撞堆检查（#248 契约：帧入口 reserve 按 base+maxd 覆盖整帧、堆侧 fit 以
@@ -470,7 +488,7 @@ op_reserve:
      * heap 已有对象就 gc_collect 腾位。lo 用 TA 负索引语义：tavm slot
      * i 对应 -(i+1)，预留后最低新 slot = sp+nlocals-1 → -(sp+nlocals)。 */
     PUB_REGS(); /* reserve 的 fit/floor 读 p->sp */
-    proc_stack_reserve(p, -(int)((long)(vend - vsp) + pc[1]));
+    proc_stack_reserve(p, -(int)((long)(vend - vsp) + pc[1]), 1);
     RELOAD_REGS(); /* reserve 可能 grow：mem/mem_size 已变 */
     for (long k = 0; k < pc[1]; k++) {
         *--vsp = val_nil(); /* reserve 已做整帧 gap 检查 */
@@ -838,7 +856,7 @@ op_call: {
     int lo = -(int)(nb + vm->fn_maxd[fid] + 1);
     if (lo < p->stack_floor) {
         PUB_REGS();
-        proc_stack_reserve(p, lo);
+        proc_stack_reserve(p, lo, 1);
         RELOAD_REGS();
     }
     base = nb;
@@ -881,7 +899,7 @@ op_tcall: {
     long obase = (long)val_get_int(vbase[-(ok + 2)]);
     long ocbase = (long)val_get_int(vbase[-(ok + 3)]);
     PUB_REGS(); /* reserve 的 fit/floor 读 p->sp */
-    proc_stack_reserve(p, -(int)(base + vm->fn_maxd[fid] + 1));
+    proc_stack_reserve(p, -(int)(base + vm->fn_maxd[fid] + 1), 1);
     RELOAD_REGS(); /* reserve 可能 grow */
     /* 新调用块（fn+n-1 参）下拷到 base；cont 写进新帧的 cont 位
      * （base+n..base+n+2 = 被调函数 RET k 读的 base+k+1..+3，k=n-1）。

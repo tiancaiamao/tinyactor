@@ -320,6 +320,27 @@ static inline void ta_arena_fatal(Proc *p, const char *what) {
     abort();
 }
 
+/* Arena 竭尽的隔离 die 标记（'oom）：只报一行 + 置位，不收场 —— 解释器在
+ * 分配边界（run_proc 的 RELOAD_REGS / reserve 位点）检测到后调
+ * proc_oom_finish（scheduler.c）完成「真实栈快照 → 旧 arena 释放 →
+ * proc_die('oom)」。幂等：mark→边界窗口内多次失败只报一次。
+ *
+ * abort 版（ta_arena_fatal）保留给 arena 属主不是当前运行 proc 的语境
+ * （spawn 建帧、消息重排、callback 收敛）：那些点隔离 die 需要跨线程/
+ * 半构造收场，另案处理。 */
+static inline void proc_oom_mark(Proc *p, const char *what) {
+    if (p->oom_dying)
+        return;
+    p->oom_dying = 1;
+    fprintf(stderr,
+            "tavm: actor heap arena exhausted (%s) — pid %d: "
+            "arena %d KiB, heap %d KiB, stack %d B, cap %d KiB. "
+            "Raise TA_ACTOR_HEAP (bytes) to give each actor a bigger arena.\n",
+            what, p->pid, p->mem_size / 1024, p->heap_ptr / 1024, -p->sp * (int)sizeof(Val),
+            ta_arena_cap_env() / 1024);
+    fflush(stderr);
+}
+
 /* Reserve `need` usable bytes (excluding the chunk slice) below the stack
  * for this actor, doubling from the 512-byte idling buffer up to the cap.
  *
@@ -435,7 +456,11 @@ static inline Val proc_pop(Proc *p) {
  * that already holds an object can never move) — but reserves a whole range
  * at once, for handlers that rearrange the stack with memmove rather than
  * one slot at a time (OP_CALL / OP_TAIL_CALL). */
-static inline void proc_stack_reserve(Proc *p, int lo_idx) {
+/* isolated=1：调用方是 run_proc（p 即当前运行 proc）—— 竭尽走 'oom 隔离
+ * die（proc_oom_mark + 返回 -1，解释器边界收场）。isolated=0：arena 属主
+ * 不是运行中的 proc（proc_frame_init 建 spawn/entry 帧）—— 保持 abort，
+ * 隔离 die 需要跨 proc / 半构造收场，另案处理。 */
+static inline int proc_stack_reserve(Proc *p, int lo_idx, int isolated) {
     if (p->mem == NULL)
         proc_ensure_heap(p);
     /* Record the frame floor before the gap check: from here on every
@@ -451,12 +476,25 @@ static inline void proc_stack_reserve(Proc *p, int lo_idx) {
          * live set survives the move; deep-recursion workloads (compilers)
          * otherwise wedge at a small arena: their frames grow the stack
          * faster than heap-alloc-side collection grows the arena. */
+        if (p->oom_dying) {
+            /* 已标记：同 proc 栈上有 scratch Val，不再尝试移动收集。 */
+            return -1;
+        }
         if (proc_arena_grow(p, (1 - lo_idx) * (int)sizeof(Val)) != 0 &&
-            gc_collect(p, (1 - lo_idx) * (int)sizeof(Val)) != 0)
-            ta_arena_fatal(p, "stack and heap meet before the new frame fits");
-        if (p->mem_size + lo_idx * (int)sizeof(Val) < p->heap_ptr)
-            ta_arena_fatal(p, "stack and heap meet before the new frame fits");
+            gc_collect(p, (1 - lo_idx) * (int)sizeof(Val)) != 0) {
+            if (!isolated)
+                ta_arena_fatal(p, "stack and heap meet before the new frame fits");
+            proc_oom_mark(p, "stack and heap meet before the new frame fits");
+            return -1;
+        }
+        if (p->mem_size + lo_idx * (int)sizeof(Val) < p->heap_ptr) {
+            if (!isolated)
+                ta_arena_fatal(p, "stack and heap meet before the new frame fits");
+            proc_oom_mark(p, "stack and heap meet before the new frame fits");
+            return -1;
+        }
     }
+    return 0;
 }
 
 static inline Val proc_peek(Proc *p, int offset) {
@@ -532,7 +570,8 @@ static inline void proc_gc_leave(Proc *p) {
  * unrooting region calls it once its live values are rooted again (or not at
  * all, leaving the request for the next allocation). */
 static inline void proc_gc_drain(Proc *p) {
-    if (p->gc_gate == 0 && p->gc_pending) {
+    /* oom_dying：栈上有指向 scratch 的 Val，不再走移动 GC（见 proc_heap_alloc）。 */
+    if (p->gc_gate == 0 && p->gc_pending && !p->oom_dying) {
         p->gc_pending = 0;
         gc_collect(p, 0);
     }
@@ -1009,8 +1048,25 @@ static inline void *proc_heap_alloc(Proc *p, int size) {
          * between heap top and stack bottom; TA_HEAP_FIT_SLACK keeps a
          * check itself from stranding the pushes that follow it (#232: a
          * deep copy that exactly fit was then consumed by a push). */
-        if (p->gc_gate != 0 || gc_collect(p, size + TA_STACK_HEADROOM) != 0)
-            ta_arena_fatal(p, "allocation does not fit: heap + stack exceed the arena");
+        if (p->gc_gate != 0)
+            ta_arena_fatal(p, "allocation inside a closed GC gate");
+        if (p->oom_dying || gc_collect(p, size + TA_STACK_HEADROOM) != 0) {
+            /* Arena 竭尽（'oom 隔离 die）：标记后仍返回可写内存 —— 调用方
+             * 的写 header/payload 纪律不变；产出的 Val 不会被解释器消费
+             * （RELOAD_REGS 的 oom 检查先触发）。已标记后跳过 gc_collect：
+             * 栈上已有指向 scratch 的 Val，realloc 会使其悬垂，任何一次
+             * 意外成功的移动收集都会扫到它 —— 直到 die 前一律不再收集。 */
+            proc_oom_mark(p, "allocation does not fit: heap + stack exceed the arena");
+            if (p->oom_scratch_cap < size) {
+                void *grown = realloc(p->oom_scratch, (size_t)size);
+                if (grown == NULL)
+                    ta_arena_fatal(p, "system malloc failed during actor OOM");
+                p->oom_scratch = grown;
+                p->oom_scratch_cap = size;
+            }
+            memset(p->oom_scratch, 0, (size_t)size);
+            return p->oom_scratch;
+        }
     }
     void *ptr = p->mem + p->heap_ptr;
     p->heap_ptr += size;
