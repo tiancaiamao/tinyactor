@@ -218,7 +218,10 @@ fn main() {
 }
 EOF
 compile_lisp "$WORK/trace_smoke.ta" "$WORK/trace_smoke.tabc"
-TA_TRACE=1 TA_TRACE_DUMP_DIR="$WORK/tracedir" "$TAVM" "$WORK/trace_smoke.tabc" >"$WORK/trace_smoke.out" 2>&1
+# NWORKERS=4：覆盖 per-worker ring 的 bind 与多 ring 合并排序（review #604
+# P1 教训：只跑单 worker 时 trace_pool_alloc 时序 bug 完全不可见）。tid
+# 分布由调度决定，不断言具体归属。
+NWORKERS=4 TA_TRACE=1 TA_TRACE_DUMP_DIR="$WORK/tracedir" "$TAVM" "$WORK/trace_smoke.tabc" >"$WORK/trace_smoke.out" 2>&1
 grep -Fq "done" "$WORK/trace_smoke.out" || {
     echo "CLI TEST FAIL: trace smoke run failed" >&2
     cat "$WORK/trace_smoke.out" >&2

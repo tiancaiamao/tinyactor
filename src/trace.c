@@ -19,6 +19,7 @@
  * abort() 类硬崩（arena exhausted）进程直接死，atexit 不跑，无 dump。
  */
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -85,6 +86,9 @@ static int64_t mono_now_ns(void) {
 static void ev(TraceRing *r, int kind, int32_t a, int32_t b, int32_t c) {
     uint64_t i = atomic_load_explicit(&r->n, memory_order_relaxed);
     TraceEv *s = &r->ev[i % r->cap];
+    /* seqlock 写序：先失效（gen=0），再写 payload，最后发布新世代 ——
+     * 读者在 payload 写入中途只会看到 gen==0，不可能拿到半新半旧。 */
+    atomic_store_explicit(&s->gen, 0, memory_order_relaxed);
     s->ts = mono_now_ns() - r->t0;
     s->a = a;
     s->b = b;
@@ -121,16 +125,22 @@ void trace_park(int pid) {
 /* t0 = 0 表示记录关闭（trace_now 返回 0），end/gc 相应跳过。 */
 int64_t trace_now(void) { return tls_ring ? mono_now_ns() : 0; }
 
+/* 时长字段是 int32 ns（>2.1s 截为 INT32_MAX，不回绕成负数）。 */
+static int32_t dur_ns(int64_t t0) {
+    int64_t d = mono_now_ns() - t0;
+    return d > INT32_MAX ? INT32_MAX : (int32_t)d;
+}
+
 void trace_run_end(int pid, int64_t t0) {
     TraceRing *r = tls_ring;
     if (r && t0)
-        ev(r, EV_RUN, pid, 0, (int32_t)(mono_now_ns() - t0));
+        ev(r, EV_RUN, pid, 0, dur_ns(t0));
 }
 
 void trace_gc(int pid, int live, int64_t t0) {
     TraceRing *r = tls_ring;
     if (r && t0)
-        ev(r, EV_GC, pid, live, (int32_t)(mono_now_ns() - t0));
+        ev(r, EV_GC, pid, live, dur_ns(t0));
 }
 
 /* ---- 生命周期 ---- */
@@ -253,19 +263,28 @@ static void ev_print(FILE *f, const TraceEv *e) {
 void trace_dump(VM *vm) {
     if (!vm->trace_rings)
         return;
+    /* 第一趟只做快照：记下每条 ring 的 n，总量与第二趟的读界一致 ——
+     * 写者活跃时重读 n 会超出 all 的容量（review #604 P1，实测越界）。 */
+    uint64_t *snaps = malloc((size_t)vm->trace_rings_count * sizeof(uint64_t));
+    if (!snaps)
+        return;
     int total = 0;
     for (int i = 0; i < vm->trace_rings_count; i++) {
         TraceRing *r = vm->trace_rings[i];
         uint64_t n = r ? atomic_load_explicit(&r->n, memory_order_acquire) : 0;
+        snaps[i] = n;
         total += (int)(n < r->cap ? n : r->cap);
     }
-    if (total == 0)
+    if (total == 0) {
+        free(snaps);
         return;
+    }
     /* 全量收集 + 按时间排序：跨 worker 的因果顺序才有读头。诊断工具，
      * 最坏 ~6.3 MiB × nworkers 的临时数组，不为其做增量流式。 */
     TraceEv *all = malloc((size_t)total * sizeof(TraceEv));
     if (!all) {
         fprintf(stderr, "trace: dump OOM, skipped\n");
+        free(snaps);
         return;
     }
     int cnt = 0;
@@ -273,7 +292,7 @@ void trace_dump(VM *vm) {
         TraceRing *r = vm->trace_rings[i];
         if (!r)
             continue;
-        uint64_t n = atomic_load_explicit(&r->n, memory_order_acquire);
+        uint64_t n = snaps[i]; /* 读界用快照，不重读（见上） */
         uint64_t lo = n > r->cap ? n - r->cap : 0;
         for (uint64_t j = lo; j < n; j++) {
             TraceEv *s = &r->ev[j % r->cap];
@@ -286,6 +305,7 @@ void trace_dump(VM *vm) {
             all[cnt++] = e;
         }
     }
+    free(snaps);
     qsort(all, (size_t)cnt, sizeof(TraceEv), ev_cmp);
     const char *dir = getenv("TA_TRACE_DUMP_DIR");
     FILE *f = stderr;
