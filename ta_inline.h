@@ -292,10 +292,37 @@ static inline int ta_arena_cap_env(void) {
             char *end = NULL;
             errno = 0;
             long v = strtol(s, &end, 10);
-            if (errno == 0 && end != s && *end == '\0' && v >= 4096) {
+            /* 可选 K/M/G 后缀（大小写均可）；其余尾巴 = 非法，整体保持默认。 */
+            long long scale = 0;
+            if (errno == 0 && end != s) {
+                if (*end == '\0')
+                    scale = 1;
+                else if (end[1] == '\0') {
+                    switch (*end) {
+                    case 'k':
+                    case 'K':
+                        scale = 1024LL;
+                        break;
+                    case 'm':
+                    case 'M':
+                        scale = 1024LL * 1024;
+                        break;
+                    case 'g':
+                    case 'G':
+                        scale = 1024LL * 1024 * 1024;
+                        break;
+                    }
+                }
+            }
+            if (scale > 0 && v > 0) {
                 if (v > 1024L * 1024 * 1024)
-                    v = 1024L * 1024 * 1024;
-                cap = (int)v & ~7; /* heap offsets are 8-byte aligned */
+                    v = 1024L * 1024 * 1024; /* 乘 scale 前先压到 cap：防溢出 */
+                long long bytes = (long long)v * scale;
+                if (bytes >= 4096) { /* floor 作用于换算后的字节数：64K 合法 */
+                    if (bytes > 1024LL * 1024 * 1024)
+                        bytes = 1024LL * 1024 * 1024;
+                    cap = (int)bytes & ~7; /* heap offsets are 8-byte aligned */
+                }
             }
         }
         int expected = -1;

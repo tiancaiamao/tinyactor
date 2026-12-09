@@ -187,7 +187,7 @@ GC 只收自己的）。
 
 **arena 耗尽是 fatal（不是返回 nil）**：单个 actor 的堆+存活集放不进 arena（或栈
 深到与堆相撞而堆已非空）时，tavm 打印占用明细并 `abort()`，绝不返回半个结构让
-程序继续跑。调大 `TA_ACTOR_HEAP`（字节数，clamp 到 [4 KiB, 1 GiB]）即可。默认
+程序继续跑。调大 `TA_ACTOR_HEAP`（字节数，接受 `K/M/G` 后缀，clamp 到 [4 KiB, 1 GiB]）即可。默认
 64 MiB 对常见 actor 富余两个数量级：`test/actor/million-actors.ta` 实测单 actor
 峰值 arena 需求 32 KiB（空转 actor 只占 512 B 空转缓冲，首次分配才切到
 512 B 的 `TA_PROC_HEAP0`，此后经收集点翻倍增长）。
