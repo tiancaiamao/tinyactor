@@ -245,7 +245,9 @@ VM *vm_new(void) {
     atomic_init(&vm->main_dead, 0);
     atomic_init(&vm->main_crashed, 0);
     atomic_init(&vm->entry_done, 0);
+    atomic_init(&vm->trace_dump_req, 0);
     vm->main_pid = -1;
+    trace_init(vm);
 
     /* Symbol table — pre-intern all language keywords and builtins */
     vm->sym_cap = 128;
@@ -283,6 +285,7 @@ void vm_free(VM *vm) {
     if (!vm)
         return;
     prof_finish(vm); /* safety net for embedders that skip the CLI path */
+    trace_free(vm);  /* dump（未 dump 过时）+ 释放 ring */
 
     /* Free procs retired by proc_die: they were removed from procs[] and
      * their free deferred (watcher arrays may be touched by a concurrent
