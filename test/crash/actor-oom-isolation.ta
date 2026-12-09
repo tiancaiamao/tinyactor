@@ -1,0 +1,31 @@
+// Actor OOM isolation: an actor that exhausts its arena dies with 'oom
+// while the rest of the VM keeps running.
+//
+// The oomer builds a list far past TA_ACTOR_HEAP (tiny, see
+// run_crash_tests.sh). Before isolation this aborted the whole process;
+// now the actor gets a crash report ('oom + real stack on stderr), its
+// monitor delivers down.Down(_, _, 'oom) to main, and an independent
+// survivor actor still runs. Expected stdout (any order of the first two
+// lines): survivor alive / oom isolated / main alive, exit 0.
+// expect: PASS
+
+import "tinyactor:lib/down"
+
+fn eat(n, acc) {
+  if n <= 0 { acc } else { eat(n - 1, cons(n, acc)) }
+}
+
+fn main() {
+  let oom_pid = spawn(fn { eat(100000000, nil) })
+  let ref = monitor(oom_pid)
+  let _ = spawn(fn {
+    let _ = eat(1000, nil)
+    print("survivor alive")
+    0
+  })
+    match recv() {
+    down.Down(_, _, down.Other("oom")) -> print("oom isolated")
+    _ -> print("unexpected down")
+  }
+  print("main alive")
+}
