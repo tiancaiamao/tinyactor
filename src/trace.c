@@ -4,7 +4,8 @@
  * actor 调度片、消息流、崩溃都只有 stderr 断面。本文件是进程内环形缓冲：
  * 关闭时 hook 是一次 TLS 空判分支，零分配零输出；开启后每 worker 一条
  * 定长 SPSC ring，满则覆盖，内存有界（默认 6.3 MiB/worker）。dump 为
- * perfetto jsonl，与业务 trace（ai6）同一 viewer。
+ * {"traceEvents":[...]} 包装的 Chrome trace JSON（trace_processor 不认 NDJSON，
+ * 一行一事件会被静默吞成 0 事件），与业务 trace（ai6）同一 viewer。
  *
  * 事件目录（ABI：事件名与参数语义是消费脚本的契约，只增不改）：
  *   SPAWN(parent, child)   SEND(from, to)   DIE(pid, reason_sym|-1)
@@ -218,43 +219,44 @@ static int ev_cmp(const void *x, const void *y) {
 }
 
 static void ev_print(FILE *f, const TraceEv *e) {
-    /* Chrome trace events 格式（ts/dur 单位 µs）；tid = actor pid。 */
+    /* Chrome trace events 格式（ts/dur 单位 µs）；tid = actor pid。
+     * 不带尾随换行：dump 处以 "," 分隔后包进 {"traceEvents":[...]}。 */
     double us = (double)e->ts / 1000.0;
     switch (e->kind) {
     case EV_RUN:
         fprintf(f,
                 "{\"ph\":\"X\",\"cat\":\"sched\",\"name\":\"run\",\"pid\":1,"
-                "\"tid\":%d,\"ts\":%.1f,\"dur\":%.1f}\n",
+                "\"tid\":%d,\"ts\":%.1f,\"dur\":%.1f}",
                 e->a, us, (double)e->c / 1000.0);
         break;
     case EV_GC:
         fprintf(f,
                 "{\"ph\":\"i\",\"cat\":\"sched\",\"name\":\"gc\",\"pid\":1,"
-                "\"tid\":%d,\"ts\":%.1f,\"args\":{\"live\":%d,\"dur_us\":%.1f}}\n",
+                "\"tid\":%d,\"ts\":%.1f,\"args\":{\"live\":%d,\"dur_us\":%.1f}}",
                 e->a, us, e->b, (double)e->c / 1000.0);
         break;
     case EV_SEND:
         fprintf(f,
                 "{\"ph\":\"i\",\"cat\":\"sched\",\"name\":\"send\",\"pid\":1,"
-                "\"tid\":%d,\"ts\":%.1f,\"args\":{\"to\":%d}}\n",
+                "\"tid\":%d,\"ts\":%.1f,\"args\":{\"to\":%d}}",
                 e->a, us, e->b);
         break;
     case EV_SPAWN:
         fprintf(f,
                 "{\"ph\":\"i\",\"cat\":\"sched\",\"name\":\"spawn\",\"pid\":1,"
-                "\"tid\":%d,\"ts\":%.1f,\"args\":{\"child\":%d}}\n",
+                "\"tid\":%d,\"ts\":%.1f,\"args\":{\"child\":%d}}",
                 e->a, us, e->b);
         break;
     case EV_DIE:
         fprintf(f,
                 "{\"ph\":\"i\",\"cat\":\"sched\",\"name\":\"die\",\"pid\":1,"
-                "\"tid\":%d,\"ts\":%.1f,\"args\":{\"reason\":%d}}\n",
+                "\"tid\":%d,\"ts\":%.1f,\"args\":{\"reason\":%d}}",
                 e->a, us, e->b);
         break;
     case EV_PARK:
         fprintf(f,
                 "{\"ph\":\"i\",\"cat\":\"sched\",\"name\":\"park\",\"pid\":1,"
-                "\"tid\":%d,\"ts\":%.1f}\n",
+                "\"tid\":%d,\"ts\":%.1f}",
                 e->a, us);
         break;
     }
@@ -319,11 +321,19 @@ void trace_dump(VM *vm) {
             return;
         }
     }
-    for (int i = 0; i < cnt; i++)
+    /* 包裹为合法 Chrome trace JSON（与 ai6 R8.24 同因同修）：NDJSON 会被
+     * trace_processor 静默吞成 0 事件。 */
+    fprintf(f, "{\"traceEvents\":[");
+    for (int i = 0; i < cnt; i++) {
+        if (i)
+            fputc(',', f);
         ev_print(f, &all[i]);
-    if (f == stderr)
+    }
+    fprintf(f, "\n]}");
+    if (f == stderr) {
+        fputc('\n', stderr);
         fflush(stderr);
-    else
+    } else
         fclose(f);
     free(all);
 }
