@@ -95,3 +95,4 @@ test/backend/corpus/
 docs/ux-log.md
 docs/ux-log-archive.md
 .ta-toolchain-version
+src/.ta-toolchain-version

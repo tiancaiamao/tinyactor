@@ -144,6 +144,7 @@ void gc_collect_converge(Proc *p, Val *extra_root) {
 }
 
 static int gc_collect_internal(Proc *p, int extra_room, Val *extra_root) {
+    int64_t trace_t0 = trace_now();
     if (p->mem == NULL)
         return 0; /* idle proc with no heap — nothing to collect */
     GC_ASSERT(p->heap_ptr >= 0 && p->heap_ptr <= p->mem_size);
@@ -247,5 +248,6 @@ static int gc_collect_internal(Proc *p, int extra_room, Val *extra_root) {
     p->gc_trigger = 2 * p->heap_ptr;
     if (p->gc_trigger < 4096)
         p->gc_trigger = 4096;
+    trace_gc(p->pid, p->heap_ptr, trace_t0);
     return 0;
 }

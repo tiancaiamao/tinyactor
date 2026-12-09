@@ -563,6 +563,9 @@ typedef struct {
     int cap;
 } NameHash;
 
+/* flight recorder 的 ring（src/trace.c 定义本体）；VM 只持 opaque 指针 */
+typedef struct TraceRing TraceRing;
+
 struct VM {
     Proc **procs;
     int procs_count, procs_cap;
@@ -643,6 +646,11 @@ struct VM {
     int host_mod_count;
 
     /* Threading infrastructure */
+    /* Flight recorder（TA_TRACE=1，src/trace.c）：per-worker SPSC ring，
+     * vm_run 时按 worker 数惰性分配；off 时全 NULL/0，hook 是 TLS 空判。 */
+    TraceRing **trace_rings;
+    int trace_rings_count;
+    atomic_int trace_dump_req; /* SIGUSR1 置位，worker_loop 轮询消费 */
     atomic_int active_procs;
     atomic_int recv_armed; /* procs with an armed recv_after() deadline;
                               lets deadline scans skip entirely when 0 */
@@ -852,6 +860,31 @@ void prof_init(VM *vm, const char *out_path); /* out_path base, NULL = "profile"
 void prof_finish(VM *vm);                     /* dump + free; idempotent */
 void prof_collect(VM *vm, Proc *p, uint64_t dt_ns);
 uint64_t prof_now_ns(void);
+
+/* ============================================================
+ * flight recorder (src/trace.c) — TA_TRACE=1 开启
+ *
+ * 事件目录（ABI：事件名与参数语义是消费脚本的契约，只增不改）：
+ *   SPAWN(parent, child)  SEND(from, to)  DIE(pid, reason_sym|-1)
+ *   RUN(pid, dur_ns)      PARK(pid)       GC(pid, live_bytes, dur_ns)
+ *
+ * dump：SIGUSR1 请求（worker_loop 轮询消费）或 vm_free / atexit 兜底，
+ * perfetto jsonl 到 $TA_TRACE_DUMP_DIR/trace.jsonl（未设则 stderr）。
+ * hook 全部不持锁：TLS gate 关闭时是一次空判分支。
+ * ============================================================ */
+void trace_init(VM *vm);
+void trace_pool_alloc(VM *vm, int count);
+void trace_bind(VM *vm, int idx);
+void trace_dump(VM *vm);
+void trace_free(VM *vm);
+void trace_atexit_dump(void);
+void trace_spawn(int parent, int child);
+void trace_send(int from, int to);
+void trace_die(int pid, int reason);
+void trace_park(int pid);
+int64_t trace_now(void);
+void trace_run_end(int pid, int64_t t0);
+void trace_gc(int pid, int live, int64_t t0);
 
 /* debug */
 void print_val(VM *vm, Val v);

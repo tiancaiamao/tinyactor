@@ -456,6 +456,7 @@ static void vm_request_stop(VM *vm) {
 }
 
 void proc_die(VM *vm, Proc *p, Val reason) {
+    trace_die(p->pid, val_is_symbol(reason) ? (int)val_get_symbol(reason) : -1);
     /* main() died abnormally → the host must exit non-zero. Set the flag at
      * proc_die entry, BEFORE the active_procs-- below: that decrement can
      * trip the "no live processes" stop path and let the scheduler loop
@@ -676,6 +677,7 @@ void vm_wait_register(VM *vm, Proc *p) {
     int needs_wakeup;
     pthread_mutex_lock(&vm->wait_lock);
     if (!p->wait_registered) {
+        trace_park(p->pid);
         p->wait_next = vm->wait_head;
         vm->wait_head = p;
         p->wait_registered = 1;
@@ -1058,13 +1060,14 @@ void vm_poller_stop(VM *vm) {
 typedef struct {
     VM *vm;
     int entry_pid;
+    int ring_idx; /* flight recorder 的 per-worker ring 下标 */
 } WorkerCtx;
 
-static void worker_loop(VM *vm, int entry_pid);
+static void worker_loop(VM *vm, int entry_pid, int ring_idx);
 
 static void *worker_thread_entry(void *arg) {
     WorkerCtx *wc = arg;
-    worker_loop(wc->vm, wc->entry_pid);
+    worker_loop(wc->vm, wc->entry_pid, wc->ring_idx);
     return NULL;
 }
 
@@ -1092,9 +1095,16 @@ Proc *vm_proc_lookup(VM *vm, int pid) {
     return p;
 }
 
-static void worker_loop(VM *vm, int entry_pid) {
+static void worker_loop(VM *vm, int entry_pid, int ring_idx) {
     int suspect = 0; /* 连续「空转」采样次数（判据见 DEADLOCK_SAMPLES） */
+    trace_bind(vm, ring_idx);
     for (;;) {
+        /* SIGUSR1 → dump 请求（trace.c 置位）：这里正常上下文里做 IO/排序。
+         * exchange 认领：两个 worker 同时看到置位时只有一个 dump（并发 dump
+         * 会对同一文件各自 fopen("w") 互相覆盖）。 */
+        if (atomic_exchange(&vm->trace_dump_req, 0))
+            trace_dump(vm);
+
         /* 收场已决策（别的 worker，或 proc_die 的无活进程清算）：退出。
          * 这里是读决策的唯一地方，写决策的唯一地方是 vm_request_stop。 */
         if (atomic_load(&vm->stop))
@@ -1115,7 +1125,9 @@ static void worker_loop(VM *vm, int entry_pid) {
             int expected = 0;
             if (p && atomic_load(&p->state) == PROC_RUNNING &&
                 atomic_compare_exchange_strong(&p->owner, &expected, 1)) {
+                int64_t run_t0 = trace_now();
                 int r = run_proc(vm, p);
+                trace_run_end(pid, run_t0);
                 /* 收尾换手：exchange 拿下 owner 的瞬间就让出所有权，同时拿到
                  * 期间有没有人挂过唤醒请求（-1）。 */
                 int prev = atomic_exchange(&p->owner, 0);
@@ -1205,12 +1217,16 @@ void vm_run(VM *vm, Proc *entry) {
     int nthreads = vm->nworkers - 1;
     if (nthreads > MAX_WORKERS)
         nthreads = MAX_WORKERS;
+    /* ring 分配必须在起线程之前：worker 起手 trace_bind，ring 不在就
+     * 整条线程的 TLS gate 为 NULL，事件静默丢弃（review #604 P1）。 */
+    trace_pool_alloc(vm, nthreads + 1);
     pthread_t workers[MAX_WORKERS];
     WorkerCtx ctxs[MAX_WORKERS];
     int created = 0;
     for (int i = 0; i < nthreads; i++) {
         ctxs[i].vm = vm;
         ctxs[i].entry_pid = entry->pid;
+        ctxs[i].ring_idx = i + 1;
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         /* 32 MiB：解释器用宿主栈做 RStack 底（见 proc_stack），默认 8 MiB
@@ -1227,7 +1243,7 @@ void vm_run(VM *vm, Proc *entry) {
     }
 
     /* 本线程也干活（先干活再 join）：池成员之一，不是纯 joiner。 */
-    worker_loop(vm, entry->pid);
+    worker_loop(vm, entry->pid, 0);
 
     for (int i = 0; i < created; i++)
         pthread_join(workers[i], NULL);

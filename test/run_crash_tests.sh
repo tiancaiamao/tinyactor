@@ -268,7 +268,7 @@ run_crash_tests() {
   # (f) one object bigger than the whole arena (f): same fatal, raised by
   #     the allocation itself rather than by a stack/heap collision.
   # ---------------------------------------------------------------
-  run_crash_case "arena-oversized" "$crash_dir/arena-oversized.ta" 1 "TA_ACTOR_HEAP=65536"
+  run_crash_case "arena-oversized" "$crash_dir/arena-oversized.ta" 1 "TA_ACTOR_HEAP=64K"
   if assert_exit && assert_stderr_has "actor heap arena exhausted" "does not fit" "'oom"; then
     crash_ok
   else
