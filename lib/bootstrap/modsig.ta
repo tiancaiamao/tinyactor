@@ -7,9 +7,9 @@
 //
 // Cache entry layout (.build/modules/<name>-<key>.sig):
 //
-//   TASIG5 <srclen> <sighash>\n        — header line
+//   TASIG6 <srclen> <sighash>\n        — header line
 //
-// Version: TASIG5 (was TASIG4, was TASIG3, was TASIG2, was TASIG1). Bumped when the serialized type
+// Version: TASIG6 (was TASIG5, was TASIG4, was TASIG3, was TASIG2, was TASIG1). Bumped when the serialized type
 // representation changed incompatibly, so an entry frozen by an older
 // compiler is rejected on read rather than reused with stale types:
 //   TASIG2 — base type names went lowercase (int/bool/list) → uppercase;
@@ -21,6 +21,9 @@
 //   TASIG5 — the label entries are proper 2-lists `(label slot)` instead of
 //            dotted pairs: the exports text is `.kl`, whose lists always end
 //            in nil (no dotted-pair rule since C6).
+//   TASIG6 — the entry gained the unit's field-read slot table (typecheck
+//            fslot_forms): cache-hit units are not re-inferred, so their
+//            slots must ride in the entry (driver's expand_field_reads).
 //   <srclen bytes: module source, verbatim>\n
 //   <exports s-expression>\n
 //
@@ -148,15 +151,19 @@ pub fn sig_path(cachedir, name, key) {
 // `cons` 只建同构列表后这种写法不再成立，故改成声明的 record。nil 仍表示
 //「没命中」（损坏 / 哈希不符 / 源文件不等），调用方一律先 null? 判空。
 type SigEntry {
-  SigEntry(bindings : List(typecheck.EnvEntry), sighash : Int)
+  SigEntry(bindings : List(typecheck.EnvEntry), sighash : Int, fslots : List(typecheck.FSlot))
 }
 
 pub fn entry_bindings(e : SigEntry) -> List(typecheck.EnvEntry) {
-  match e { SigEntry(b, _) -> b }
+  match e { SigEntry(b, _, _) -> b }
 }
 
 pub fn entry_sighash(e : SigEntry) -> Int {
-  match e { SigEntry(_, h) -> h }
+  match e { SigEntry(_, h, _) -> h }
+}
+
+pub fn entry_fslots(e : SigEntry) -> List(typecheck.FSlot) {
+  match e { SigEntry(_, _, fs) -> fs }
 }
 
 // sig_load_entry(text, expect_source) -> SigEntry or nil when
@@ -169,7 +176,7 @@ pub fn sig_load_entry(text, expect_source) {
     if str.length(text) < 8 {
       nil
     } else {
-      if str.substr(text, 0, 7) != "TASIG5 " {
+      if str.substr(text, 0, 7) != "TASIG6 " {
         nil
       } else {
         let nl = str.index_of(text, "\n")
@@ -239,8 +246,25 @@ fn sig_load_exports(text, body, srclen, sighash_hdr) {
       result.Err(_) -> nil
       result.Ok(f) -> {
         let items = form.items(f)
-        if form.is_sym(form.nth(items, 0), 'exports) {
-          SigEntry(typecheck.env_of_forms(cdr(items)), sighash_hdr)
+        if form.is_sym(form.nth(items, 0), 'sig) {
+          let exports_f = form.items(form.nth(items, 1))
+          let fs_f = form.items(form.nth(items, 2))
+          if form.is_sym(form.nth(fs_f, 0), 'fslots) {
+            // fslots 段形状不对（含残缺的 fslot 条目）= 条目损坏：整体 nil
+            // 退回 miss，不给 expand 留半张表。
+            match typecheck.fslots_of_forms(cdr(fs_f)) {
+              option.None -> nil
+              option.Some(fslots) -> {
+                if form.is_sym(form.nth(exports_f, 0), 'exports) {
+                  SigEntry(typecheck.env_of_forms(cdr(exports_f)), sighash_hdr, fslots)
+                } else {
+                  nil
+                }
+              }
+            }
+          } else {
+            nil
+          }
         } else {
           nil
         }
@@ -254,7 +278,7 @@ pub fn sig_store(cachedir, name, key, source, etext, sighash) {
   if file.mkdir_p(cachedir) != 1 {
     0
   } else {
-    let header = str.concat("TASIG5 ",
+    let header = str.concat("TASIG6 ",
     str.concat(str.from_int(str.length(source)),
     str.concat(" ", str.concat(str.from_int(sighash), "\n"))))
     let body = str.concat(source, str.concat("\n", str.concat(etext, "\n")))
@@ -267,11 +291,14 @@ pub fn sig_store(cachedir, name, key, source, etext, sighash) {
 
 // ============================================================
 
-// exports_text(bindings) — bindings: env binding pairs (name . type).
-// The exact text is what sighash is taken over, so both the writer and the
-// reader derive the same hash from the same bytes.
-pub fn exports_text(bindings) {
-  kl.write_flat(form.lst(cons(form.sym('exports), typecheck.env_forms(bindings))))
+// entry_text(bindings, fslots) — 缓存条目的 exports 段：`(sig (exports …)
+// (fslots …))`。绑定的 env 表在前，字段读槽位表随后（命中单元不推断，槽位
+// 只能从条目里来）。The exact text is what sighash is taken over, so both
+// the writer and the reader derive the same hash from the same bytes.
+pub fn entry_text(bindings, fslots) {
+  kl.write_flat(form.lst(cons(form.sym('sig),
+  cons(form.lst(cons(form.sym('exports), typecheck.env_forms(bindings))),
+  cons(form.lst(cons(form.sym('fslots), typecheck.fslot_forms(fslots))), nil)))))
 }
 
 // unit_bindings(ownforms, mod, env, acc) — collect the module's env
