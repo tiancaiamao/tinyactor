@@ -38,69 +38,198 @@
 
 import "tinyactor:lib/bootstrap/ast" as ast
 import "tinyactor:lib/bootstrap/form" as form
+import "tinyactor:lib/buffer"
 import "tinyactor:lib/result"
 
 const MAX_COL = 78
 
+// 写作端全部经 lib/buffer 追加，一处 to_string 出快照。旧实现用 str.concat
+// 逐层右折累积：程序级 O(n·T) 的中间串、字符串转义 O(s²)，大树（ai6 全量
+// .kl）直接撑爆 64MB arena。追加语义写出的字节与旧实现逐字节一致——布局
+// 是纯输出重排，拼写规则只此一处（emit_* 家族；flat 是它的单行快照）。
+//
+// buffer 错误（closed / not owner）在 writer 里不可达：句柄从 new 到 close
+// 单向流动、不出逃。照 csv 的惯例走硬崩路径，不留死分支。
+fn buf_crash(e) {
+  print(str.concat("kl.write: buffer error: ", e))
+  1 / 0
+}
+
+fn buf_new() {
+  match buffer.new() {
+    result.Ok(b) -> b
+    result.Err(e) -> buf_crash(e)
+  }
+}
+
+fn buf_push(b, s : String) {
+  match buffer.push_str(b, s) {
+    result.Ok(_) -> b
+    result.Err(e) -> buf_crash(e)
+  }
+}
+
+// buf_take: 快照出 String 并交还句柄（close 不是装饰，见 lib/buffer.ta）。
+fn buf_take(b) -> String {
+  match buffer.to_string(b) {
+    result.Ok(s) -> {
+      buffer.close(b)
+      s
+    }
+    result.Err(e) -> buf_crash(e)
+  }
+}
+
 // write: 单个 form 的规范文本（不含尾随换行；必要时多行缩进）。
 pub fn write(f : form.Form) -> String {
-  write_at(f, "")
+  buf_take(emit_at(buf_new(), f, ""))
 }
 
 // write_flat: 单个 form 的单行规范文本（无换行、无缩进）。行式消费者
 //（sig cache：一行一条记录）用它——write 的 78 列布局会把长 form 断成多行，
 // 而那些文本的字节是被别的门守着的不变量。
 pub fn write_flat(f : form.Form) -> String {
-  flat(f)
+  buf_take(emit_flat(buf_new(), f))
 }
 
 // write_program: 顶层 form 表 -> `.kl` 全文（form 之间空一行，以换行收尾）。
 pub fn write_program(forms : List(form.Form)) -> String {
-  if null?(forms) {
-    ""
-  } else {
-    str.concat(write(car(forms)), str.concat("\n", write_program_tail(cdr(forms))))
+  buf_take(emit_program(buf_new(), forms))
+}
+
+// emit_program(b, forms)：首 form 直出，其后每个 form 各占一段——前 "\n"
+// 后 "\n"（与旧 write_program/write_program_tail 的字节形状一致）。
+fn emit_program(b, forms : List(form.Form)) {
+  match forms {
+    nil -> b
+    cons(f, rest) -> emit_between(buf_push(emit_at(b, f, ""), "\n"), rest)
   }
 }
 
-fn write_program_tail(forms : List(form.Form)) -> String {
-  if null?(forms) {
-    ""
-  } else {
-    str.concat("\n", str.concat(write(car(forms)), str.concat("\n", write_program_tail(cdr(forms)))))
+fn emit_between(b, forms : List(form.Form)) {
+  match forms {
+    nil -> b
+    cons(f, rest) -> emit_between(buf_push(emit_at(buf_push(b, "\n"), f, ""), "\n"), rest)
   }
 }
 
-// ---------------------------------------------------------------- 规范文本
-
-// flat: 单行规范文本（无换行、无缩进）。这是拼写规则的唯一实现。
+// flat: 单行规范文本（无换行、无缩进）。这是拼写规则的快照出口，fits 的
+// 探测用；真正的拼写实现是 emit_flat。
 fn flat(f : form.Form) -> String {
+  buf_take(emit_flat(buf_new(), f))
+}
+
+// fits(ind, f)：单行拼写（含缩进）装不装得下 MAX_COL。探测要量长度，这里
+// 仍然整段拼出——每层子树一次、随即成垃圾，GC 收得动；不为量长度再镜像
+// 一份拼写逻辑。
+fn fits(ind : String, f : form.Form) -> Bool {
+  str.length(ind) + str.length(flat(f)) <= MAX_COL
+}
+
+// ---------------------------------------------------------------- emit_*
+//
+// 拼写规则的唯一实现：把规范文本**追加**进 Buffer。形状与旧 flat/flat_atom/
+// flat_list/escape 的拼接结构一一对应，只是「造新串」换成「追加」。
+
+fn emit_at(b, f : form.Form, ind : String) {
+  if fits(ind, f) {
+    emit_flat(buf_push(b, ind), f)
+  } else {
+    match f {
+      form.FList(items) -> emit_broken(b, items, ind)
+      // 单个超长原子/字符串：无处分行，只能整行出去
+      form.FAtom(_) -> emit_flat(buf_push(b, ind), f)
+    }
+  }
+}
+
+// emit_broken：装不下的列表按元素断行——头元素留在 `(` 同一行，其余元素
+// 各占一行（缩进 +2），闭括号紧跟末元素。
+fn emit_broken(b, items : List(form.Form), ind : String) {
+  if null?(items) {
+    buf_push(b, str.concat(ind, "nil"))
+  } else {
+    let b1 = buf_push(b, "(")
+    let b2 = emit_head(b1, car(items), ind)
+    let b3 = emit_elems(b2, cdr(items), str.concat(ind, "  "))
+    buf_push(b3, ")")
+  }
+}
+
+// emit_head：列表头留在 `(` 同一行（它自己装不下则从下一层断）。
+fn emit_head(b, head : form.Form, ind : String) {
+  if fits(str.concat(ind, " "), head) {
+    emit_flat(b, head)
+  } else {
+    emit_at(b, head, str.concat(ind, "  "))
+  }
+}
+
+fn emit_elems(b, items : List(form.Form), ind : String) {
+  match items {
+    nil -> b
+    cons(f, rest) -> emit_elems(emit_at(buf_push(b, "\n"), f, ind), rest, ind)
+  }
+}
+
+fn emit_flat(b, f : form.Form) {
   match f {
-    form.FAtom(c) -> flat_atom(c)
-    form.FList(items) -> flat_list(items)
+    form.FAtom(c) -> emit_atom(b, c)
+    form.FList(items) -> emit_list(b, items)
   }
 }
 
-fn flat_atom(c : ast.Const) -> String {
+fn emit_atom(b, c : ast.Const) {
   match c {
-    ast.CInt(v) -> str.from_int(v)
-    ast.CFloat(text) -> text
-    ast.CStr(s) -> str.concat("\"", str.concat(escape(s), "\""))
-    ast.CSym(name) -> str.sym_to_str(name)
-    ast.CTrue -> "true"
-    ast.CFalse -> "false"
-    ast.CNil -> "nil"
+    ast.CInt(v) -> buf_push(b, str.from_int(v))
+    ast.CFloat(text) -> buf_push(b, text)
+    ast.CStr(s) -> buf_push(emit_escape(buf_push(b, "\""), s), "\"")
+    ast.CSym(name) -> buf_push(b, str.sym_to_str(name))
+    ast.CTrue -> buf_push(b, "true")
+    ast.CFalse -> buf_push(b, "false")
+    ast.CNil -> buf_push(b, "nil")
   }
 }
 
-fn flat_list(items : List(form.Form)) -> String {
+fn emit_list(b, items : List(form.Form)) {
   if null?(items) {
     // 空表就是 nil（form.Form 的不变式 1：FList 恒非空，这里只是兜底）
-    "nil"
+    buf_push(b, "nil")
   } else if is_quote_list(items) {
-    str.concat("(quote ", str.concat(flat(car(cdr(items))), ")"))
+    buf_push(emit_flat(buf_push(b, "(quote "), car(cdr(items))), ")")
   } else {
-    str.concat("(", str.concat(flat_elems(cdr(items), flat(car(items))), ")"))
+    buf_push(emit_flat_elems(emit_flat(buf_push(b, "("), car(items)), cdr(items)), ")")
+  }
+}
+
+// emit_flat_elems：列表尾，元素以空格相接。
+fn emit_flat_elems(b, items : List(form.Form)) {
+  match items {
+    nil -> b
+    cons(f, rest) -> emit_flat_elems(emit_flat(buf_push(b, " "), f), rest)
+  }
+}
+
+// emit_escape：只转义 reader 能解码的 5 个（其余字节逐字保留，避免不可逆
+// 转义）。逐码点追加，替代旧的逐字符 str.concat（O(s²)）。
+fn emit_escape(b, s : String) {
+  emit_escape_at(b, s, 0, str.length(s))
+}
+
+fn emit_escape_at(b, s : String, i : Int, n : Int) {
+  if i >= n {
+    b
+  } else {
+    let c = str.char_at(s, i)
+    let b1 = match c {
+      '\n' -> buf_push(b, "\\n")
+      '\r' -> buf_push(b, "\\r")
+      '\t' -> buf_push(b, "\\t")
+      '\\' -> buf_push(b, "\\\\")
+      '"' -> buf_push(b, "\\\"")
+      _ -> buf_push(b, str.chr(c))
+    }
+    emit_escape_at(b1, s, i + 1, n)
   }
 }
 
@@ -110,82 +239,6 @@ fn is_quote_list(items : List(form.Form)) -> Bool {
     false
   } else {
     form.is_sym(car(items), 'quote) && null?(cdr(cdr(items)))
-  }
-}
-
-// flat_elems: 列表尾，元素以空格相接。
-fn flat_elems(items : List(form.Form), acc : String) -> String {
-  if null?(items) {
-    acc
-  } else {
-    flat_elems(cdr(items), str.concat(acc, str.concat(" ", flat(car(items)))))
-  }
-}
-
-// escape: 只转义 reader 能解码的 5 个（其余字节逐字保留，避免不可逆转义）。
-fn escape(s : String) -> String {
-  escape_from(s, 0, str.length(s), "")
-}
-
-fn escape_from(s : String, i : Int, n : Int, acc : String) -> String {
-  if i >= n {
-    acc
-  } else {
-    let c = str.char_at(s, i)
-    let out = match c {
-      '\n' -> "\\n"
-      '\r' -> "\\r"
-      '\t' -> "\\t"
-      '\\' -> "\\\\"
-      '"' -> "\\\""
-      _ -> str.chr(c)
-    }
-    escape_from(s, i + 1, n, str.concat(acc, out))
-  }
-}
-
-// ---------------------------------------------------------------- 布局
-
-// write_at: 带缩进的布局。装得下（含缩进）就一行；装不下的列表断行。
-fn write_at(f : form.Form, ind : String) -> String {
-  if fits(ind, f) {
-    str.concat(ind, flat(f))
-  } else {
-    match f {
-      form.FList(items) -> break_list(items, ind)
-      // 单个超长原子/字符串：无处分行，只能整行出去
-      form.FAtom(_) -> str.concat(ind, flat(f))
-    }
-  }
-}
-
-fn break_list(items : List(form.Form), ind : String) -> String {
-  if null?(items) {
-    str.concat(ind, "nil")
-  } else {
-    str.concat("(", str.concat(write_head(car(items), ind),
-    str.concat(write_elems(cdr(items), str.concat(ind, "  ")), ")")))
-  }
-}
-
-fn fits(ind : String, f : form.Form) -> Bool {
-  str.length(ind) + str.length(flat(f)) <= MAX_COL
-}
-
-// write_head: 列表头留在 `(` 同一行（它自己装不下则从下一层断）。
-fn write_head(head : form.Form, ind : String) -> String {
-  if fits(str.concat(ind, " "), head) {
-    flat(head)
-  } else {
-    write_at(head, str.concat(ind, "  "))
-  }
-}
-
-fn write_elems(items : List(form.Form), ind : String) -> String {
-  if null?(items) {
-    ""
-  } else {
-    str.concat("\n", str.concat(write_at(car(items), ind), write_elems(cdr(items), ind)))
   }
 }
 
