@@ -70,7 +70,7 @@ fn buf_push(b, s : String) {
 }
 
 // buf_take: 快照出 String 并交还句柄（close 不是装饰，见 lib/buffer.ta）。
-fn buf_take(b ) -> String {
+fn buf_take(b) -> String {
   match buffer.to_string(b) {
     result.Ok(s) -> {
       buffer.close(b)
