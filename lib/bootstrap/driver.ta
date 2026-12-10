@@ -2744,10 +2744,10 @@ pub fn typecheck_cached(forms : List(form.Form), seq, cache_dir, verbose) {
     typecheck.infer_program(forms)
   } else {
     let plan = plan_cache(seq_units(seq, nil), cache_dir, nil, nil,
-    nil, nil, nil, verbose)
+    nil, nil, nil, nil, verbose)
     let tc_forms = tc_filter_seq(seq, plan_skipnames(plan), nil)
     let t0 = vm.time_ms()
-    let tc = typecheck.infer_program_seeded(tc_forms, plan_seed(plan))
+    let tc0 = typecheck.infer_program_seeded(tc_forms, plan_seed(plan))
     let dt = vm.time_ms() - t0
     if verbose == 1 {
       print(str.concat("[sig] typecheck ", str.concat(str.from_int(dt),
@@ -2755,10 +2755,17 @@ pub fn typecheck_cached(forms : List(form.Form), seq, cache_dir, verbose) {
       str.concat(" hit, ", str.concat(str.from_int(list.length(plan_misses(plan))), " miss)")))))))
 
     }
+    // 命中单元不推断：它们的槽位表从条目里来（plan_fslots），与本轮推断
+    // 记录的合并。唯一合并失败是同名不同槽 —— 无缓存世界里这是整轮推断的
+    // TcFieldClash（E0007），这里退回全量重查，错误路径保持一致。
+    let tc = match typecheck.merge_fslots(plan_fslots(plan), typecheck.prog_fslots(tc0)) {
+      option.Some(slots) -> typecheck.with_fslots(tc0, slots)
+      option.None -> typecheck.infer_program(forms)
+    }
     // 只有整轮 typecheck 通过才允许落盘：错误单元若留下 .sig，下次
     // warm run 会跳过它的定义，把 E0006 之类的错误一起跳掉。
     if typecheck.count_errors(tc) == 0 {
-      store_misses(reverse(plan_misses(plan)), cache_dir, plan_sighashes(plan), typecheck.prog_env(tc))
+      store_misses(reverse(plan_misses(plan)), cache_dir, plan_sighashes(plan), typecheck.prog_env(tc), typecheck.prog_fslots(tc))
     }
     tc
   }
@@ -2804,17 +2811,19 @@ fn pairs_ok(d : DepPairs) -> Int { match d { DepPairs(_, ok) -> ok } }
 
 // CachePlan — plan_cache 的产出：sighashes、seed 绑定（typecheck 的 env
 // 绑定表，driver 不解释它）、命中名、已命中而只需类型声明的单元名、miss 单元
-// （逆序，store_misses 前 reverse）。
+// （逆序，store_misses 前 reverse）、命中条目装载的字段读槽位表（命中单元
+// 不推断，位置化通道的表由这里补齐）。
 type CachePlan {
   CachePlan(sighashes : List(SigHash), seed, hitnames : List(String),
-  skipnames : List(String), misses : List(Unit))
+  skipnames : List(String), misses : List(Unit), fslots : List(typecheck.FSlot))
 }
 
-fn plan_sighashes(p : CachePlan) -> List(SigHash) { match p { CachePlan(s, _, _, _, _) -> s } }
-fn plan_seed(p : CachePlan) { match p { CachePlan(_, s, _, _, _) -> s } }
-fn plan_hitnames(p : CachePlan) -> List(String) { match p { CachePlan(_, _, h, _, _) -> h } }
-fn plan_skipnames(p : CachePlan) -> List(String) { match p { CachePlan(_, _, _, s, _) -> s } }
-fn plan_misses(p : CachePlan) -> List(Unit) { match p { CachePlan(_, _, _, _, m) -> m } }
+fn plan_sighashes(p : CachePlan) -> List(SigHash) { match p { CachePlan(s, _, _, _, _, _) -> s } }
+fn plan_seed(p : CachePlan) { match p { CachePlan(_, s, _, _, _, _) -> s } }
+fn plan_hitnames(p : CachePlan) -> List(String) { match p { CachePlan(_, _, h, _, _, _) -> h } }
+fn plan_skipnames(p : CachePlan) -> List(String) { match p { CachePlan(_, _, _, s, _, _) -> s } }
+fn plan_misses(p : CachePlan) -> List(Unit) { match p { CachePlan(_, _, _, _, m, _) -> m } }
+fn plan_fslots(p : CachePlan) -> List(typecheck.FSlot) { match p { CachePlan(_, _, _, _, _, fs) -> fs } }
 
 // plan_cache(units, cachedir, sighashes, seed, hitnames, skipnames,
 //             misses, verbose) -> CachePlan
@@ -2822,9 +2831,10 @@ fn plan_misses(p : CachePlan) -> List(Unit) { match p { CachePlan(_, _, _, _, m)
 // unchanged, its new signature is available to later dependents, which may
 // then hit despite this module being rechecked.
 fn plan_cache(units : List(Unit), cachedir, sighashes : List(SigHash), seed,
-hitnames : List(String), skipnames : List(String), misses : List(Unit), verbose) -> CachePlan {
+hitnames : List(String), skipnames : List(String), misses : List(Unit),
+fslots : List(typecheck.FSlot), verbose) -> CachePlan {
   if null?(units) {
-    CachePlan(sighashes, seed, hitnames, skipnames, misses)
+    CachePlan(sighashes, seed, hitnames, skipnames, misses, fslots)
   } else {
     let u = car(units)
     let name = unit_name(u)
@@ -2833,19 +2843,17 @@ hitnames : List(String), skipnames : List(String), misses : List(Unit), verbose)
     let deps = modsig.unit_dep_names(ownforms, name, nil)
     let dpr = dep_pairs(deps, sighashes)
     let t0 = vm.time_ms()
-    let forced = unit_has_field_reads(ownforms)
-    if pairs_ok(dpr) == 0 || forced == 1 {
+    if pairs_ok(dpr) == 0 {
       if verbose == 1 {
-        print(str.concat("[sig] miss ", str.concat(name,
-        if pairs_ok(dpr) == 0 { " (dependency rechecking)" } else { " (field reads)" })))
+        print(str.concat("[sig] miss ", str.concat(name, " (dependency rechecking)")))
       }
       plan_cache(cdr(units), cachedir, sighashes, seed, hitnames,
-      skipnames, cons(u, misses), verbose)
+      skipnames, cons(u, misses), fslots, verbose)
     } else {
       let key = sig_key(source, pairs_list(dpr))
       let text = file.read(modsig.sig_path(cachedir, name, key))
-      // 条目是 `SigEntry(bindings, sighash)` record（modsig.ta:141），
-      // 下面两处取字段用的就是 entry_bindings / entry_sighash。
+      // 条目是 `SigEntry(bindings, sighash, fslots)` record（modsig.ta），
+      // 取字段用的就是 entry_bindings / entry_sighash / entry_fslots。
       let entry = modsig.sig_load_entry(text, source)
       if null?(entry) {
         // Do not treat this as a hit: source equality was not established.
@@ -2856,7 +2864,7 @@ hitnames : List(String), skipnames : List(String), misses : List(Unit), verbose)
         let pre_errors = typecheck.get_errors(pre)
         if null?(pre_errors) {
           let bindings = modsig.unit_bindings(ownforms, unit_prefix(name), typecheck.prog_env(pre), nil)
-          let etext = modsig.exports_text(bindings)
+          let etext = modsig.entry_text(bindings, unit_fslots(ownforms, typecheck.prog_fslots(pre)))
           let sh = modsig.str_hash(etext)
           let seed2 = list.append(seed, bindings)
           if verbose == 1 {
@@ -2864,23 +2872,35 @@ hitnames : List(String), skipnames : List(String), misses : List(Unit), verbose)
           }
           plan_cache(cdr(units), cachedir,
           cons(SigHash(str.to_sym(name), sh), sighashes), seed2,
-          hitnames, skipnames, cons(u, misses), verbose)
+          hitnames, skipnames, cons(u, misses), fslots, verbose)
 
         } else {
           if verbose == 1 { print(str.concat("[sig] miss ", name)) }
           plan_cache(cdr(units), cachedir, sighashes, seed,
-          hitnames, skipnames, cons(u, misses), verbose)
+          hitnames, skipnames, cons(u, misses), fslots, verbose)
         }
       } else {
-        let dt = vm.time_ms() - t0
-        if verbose == 1 {
-          print(str.concat("[sig] hit ", str.concat(name,
-          str.concat(" (", str.concat(str.from_int(dt), "ms)")))))
+        // 命中单元的槽位表随条目走，但它存的是上一轮推断的产物：传递依赖
+        // 深处改了记录布局而直接依赖的签名没动时 key 不变、表会过期。对着
+        // 当前 seed 里的声明逐条核，任何一条对不上就整体退回 miss。
+        let eslots = modsig.entry_fslots(entry)
+        if typecheck.validate_fslots(eslots, seed) == 0 {
+          if verbose == 1 {
+            print(str.concat("[sig] miss ", str.concat(name, " (stale field layout)")))
+          }
+          plan_cache(cdr(units), cachedir, sighashes, seed, hitnames,
+          skipnames, cons(u, misses), fslots, verbose)
+        } else {
+          let dt = vm.time_ms() - t0
+          if verbose == 1 {
+            print(str.concat("[sig] hit ", str.concat(name,
+            str.concat(" (", str.concat(str.from_int(dt), "ms)")))))
+          }
+          plan_cache(cdr(units), cachedir,
+          cons(SigHash(str.to_sym(name), modsig.entry_sighash(entry)), sighashes),
+          list.append(seed, modsig.entry_bindings(entry)), cons(name, hitnames),
+          cons(name, skipnames), misses, list.append(eslots, fslots), verbose)
         }
-        plan_cache(cdr(units), cachedir,
-        cons(SigHash(str.to_sym(name), modsig.entry_sighash(entry)), sighashes),
-        list.append(seed, modsig.entry_bindings(entry)), cons(name, hitnames),
-        cons(name, skipnames), misses, verbose)
       }
     }
   }
@@ -2904,53 +2924,71 @@ fn dep_pairs_loop(deps, sighashes : List(SigHash), acc : List(DepPair)) -> DepPa
   }
 }
 
-// unit_has_field_reads(forms) -> Int — 单元树里有没有「值位置点分原子」
-//（issue #527）。字段读的槽位在 typecheck 里记录，签名缓存跳过的单元不推
-// 断就没记录 —— 含潜在字段读的单元强制 miss，保证位置化通道每轮都有表。
-// 只扫 define/const 的值槽（nth 2）：external_fn / define 的名字槽、type
+// unit_dotted_syms(forms) — 收集单元树里「值位置点分原子」的名字（form 序，
+// 可有重复）。签名缓存的落盘侧用它对齐本轮推断的槽位表（unit_fslots）：
+// 只扫 define/const 的值槽（nth 2）——external_fn / define 的名字槽、type
 // 声明、import 行都可能出现点分名字（str.split 这类外签名），但那些不是
-// 表达式，按值位置误判会让带 external fn 的单元永远 sig miss。与
-// expand_field_read 同一种走法：跳过调用头与 quote 载荷；宁可多 miss
-//（保守），不可漏。模式绑定是裸名，天然无点分。
-fn unit_has_field_reads(forms : List(form.Form)) -> Int {
+// 表达式，按值位置误收会把外签名混进槽位表。与 expand_field_read 同一种
+// 走法：跳过调用头与 quote 载荷。模式绑定是裸名，天然无点分。
+fn unit_dotted_syms(forms : List(form.Form)) -> List(Symbol) {
   if null?(forms) {
-    0
+    nil
   } else {
     let items = form.items(car(forms))
     let head = form.nth(items, 0)
-    let forced = if form.is_sym(head, 'define) || form.is_sym(head, 'define_pub) || form.is_sym(head, 'const) {
-      dotted_value_in(form.nth(items, 2))
+    let rest = unit_dotted_syms(cdr(forms))
+    if form.is_sym(head, 'define) || form.is_sym(head, 'define_pub) || form.is_sym(head, 'const) {
+      dotted_syms_in(form.nth(items, 2), rest)
     } else {
-      0
+      rest
     }
-    if forced == 1 { 1 } else { unit_has_field_reads(cdr(forms)) }
   }
 }
 
-fn dotted_value_in(e : form.Form) -> Int {
+fn dotted_syms_in(e : form.Form, acc : List(Symbol)) -> List(Symbol) {
   match e {
-    form.FAtom(ast.CSym(s)) -> if is_dotted_sym(s) == 1 { 1 } else { 0 }
-    form.FAtom(_) -> 0
+    form.FAtom(ast.CSym(s)) -> if is_dotted_sym(s) == 1 { cons(s, acc) } else { acc }
+    form.FAtom(_) -> acc
     form.FList(items) -> {
       if form.is_sym(form.nth(items, 0), 'quote) {
-        0
+        acc
       } else {
-        dotted_values_in(cdr(items))
+        dotted_syms_in_list(cdr(items), acc)
       }
     }
   }
 }
 
-fn dotted_values_in(forms : List(form.Form)) -> Int {
+fn dotted_syms_in_list(forms : List(form.Form), acc : List(Symbol)) -> List(Symbol) {
   if null?(forms) {
-    0
+    acc
   } else {
-    if dotted_value_in(car(forms)) == 1 { 1 } else { dotted_values_in(cdr(forms)) }
+    dotted_syms_in_list(cdr(forms), dotted_syms_in(car(forms), acc))
   }
 }
 
 fn is_dotted_sym(s : Symbol) -> Int {
   if str.index_of(str.sym_to_str(s), ".") >= 0 { 1 } else { 0 }
+}
+
+// unit_fslots(ownforms, slots) — 单元的槽位记录：值位置的点分名在本轮推断
+// 槽位表里的对应条目（顺序 = form 序）。签名缓存条目存的就是这份——命中
+// 单元不推断，位置化通道的表由条目补齐。同名重复出现给重复条目（同槽无碍，
+// expand/merge 都按先到的取）。
+fn unit_fslots(ownforms : List(form.Form), slots : List(typecheck.FSlot)) -> List(typecheck.FSlot) {
+  syms_fslots(unit_dotted_syms(ownforms), slots)
+}
+
+fn syms_fslots(names : List(Symbol), slots : List(typecheck.FSlot)) -> List(typecheck.FSlot) {
+  match names {
+    nil -> nil
+    cons(nm, rest) -> {
+      match assoc_by(typecheck.fslot_name, nm, slots) {
+        option.None -> syms_fslots(rest, slots)
+        option.Some(fs) -> cons(fs, syms_fslots(rest, slots))
+      }
+    }
+  }
 }
 
 // sig_key(source, pairs) — cache key：自身源码 + 每个直接依赖的签名哈希，
@@ -3024,7 +3062,8 @@ fn keep_cached_forms(forms : List(form.Form), acc) -> List(form.Form) {
 // every rechecked module, in topo order: by the time a module is stored,
 // its dependencies' new signature hashes are already in sighashes, so the
 // key written here matches the key the next cold lookup will compute.
-fn store_misses(misses : List(Unit), cachedir, sighashes : List(SigHash), env) -> List(SigHash) {
+fn store_misses(misses : List(Unit), cachedir, sighashes : List(SigHash), env,
+prog_slots : List(typecheck.FSlot)) -> List(SigHash) {
   if null?(misses) {
     sighashes
   } else {
@@ -3036,7 +3075,7 @@ fn store_misses(misses : List(Unit), cachedir, sighashes : List(SigHash), env) -
     let dpr = dep_pairs(deps, sighashes)
     if pairs_ok(dpr) == 1 {
       let bindings = modsig.unit_bindings(ownforms, unit_prefix(name), env, nil)
-      let etext = modsig.exports_text(bindings)
+      let etext = modsig.entry_text(bindings, unit_fslots(ownforms, prog_slots))
       let sh = modsig.str_hash(etext)
       let key = sig_key(source, pairs_list(dpr))
       let rc = modsig.sig_store(cachedir, name, key, source, etext, sh)
@@ -3044,10 +3083,10 @@ fn store_misses(misses : List(Unit), cachedir, sighashes : List(SigHash), env) -
         die_msg(str.concat("lisp-backend: sig cache write failed: ",
         str.concat(modsig.sig_path(cachedir, name, key), "\n")))
       }
-      store_misses(cdr(misses), cachedir, cons(SigHash(str.to_sym(name), sh), sighashes), env)
+      store_misses(cdr(misses), cachedir, cons(SigHash(str.to_sym(name), sh), sighashes), env, prog_slots)
     } else {
       // unreachable in topo order — skip rather than write a bad key
-      store_misses(cdr(misses), cachedir, sighashes, env)
+      store_misses(cdr(misses), cachedir, sighashes, env, prog_slots)
     }
   }
 }
@@ -3142,17 +3181,22 @@ fn main() {
   } else if a0 == "--cov" {
     // --cov <src> <out> <cache_dir>：编译期插桩（函数入口 + 语句/arm），
     // 另写 <out>.covmap 侧表（id -> file:line name）。见 covinst.ta。
-    compile_ta(vm.get_arg(1), vm.get_arg(2), vm.get_arg(3), nil, nil, 1)
+    compile_ta(vm.get_arg(1), vm.get_arg(2), vm.get_arg(3), nil, nil, 1, 0)
+  } else if a0 == "--sig-verbose" {
+    // --sig-verbose <src> <out> <cache_dir>：编译路径不变，只把 sig cache
+    // 的命中/miss（含原因）打到 stdout —— 位置化契约的观测面（issue #527
+    // 家族），供 CI 日志与缓存行为排查。
+    compile_ta(vm.get_arg(1), vm.get_arg(2), vm.get_arg(3), nil, nil, 0, 1)
   } else if a0 == "--emit-kl" {
     // --emit-kl <kl> <src> <out> <cache_dir>：.kl 只是多写一份文本，
     // 编译仍走 .ta 路（§3.1 接缝的 emit 半边）。
-    compile_ta(vm.get_arg(2), vm.get_arg(3), vm.get_arg(4), vm.get_arg(1), nil, 0)
+    compile_ta(vm.get_arg(2), vm.get_arg(3), vm.get_arg(4), vm.get_arg(1), nil, 0, 0)
   } else if a0 == "--emit-kl-dir" {
     // --emit-kl-dir <dir> <src> <out> <cache_dir>：--emit-kl 的逐模块版。
     // 编译仍走 .ta 路且产物不变（G-C 同款判据），另把 lower 产物按归属
     // 单元分块写 <dir>/<NN>-<name>.kl + manifest（= flat 顺序，链接门的
     // 拼接序，docs/kl-format.md §9）。
-    compile_ta(vm.get_arg(2), vm.get_arg(3), vm.get_arg(4), nil, vm.get_arg(1), 0)
+    compile_ta(vm.get_arg(2), vm.get_arg(3), vm.get_arg(4), nil, vm.get_arg(1), 0, 0)
   } else if a0 == "--from-kl" {
     // --from-kl <kl> <out>：**没有** <src> 参数 —— .kl 路不读源码、不跑
     // typecheck（结构性事实，见 compile_kl 的注释）。
@@ -3163,19 +3207,19 @@ fn main() {
     // 没有任何语义 pass；write 是纯函数，拼接顺序即字节序。
     link_kl(vm.get_arg(1), 2)
   } else {
-    compile_ta(a0, vm.get_arg(1), vm.get_arg(2), nil, nil, 0)
+    compile_ta(a0, vm.get_arg(1), vm.get_arg(2), nil, nil, 0, 0)
   }
 }
 
 // compile_ta — src -> out 编译半程（原 compile_main，7b-3 起由上面的 main
 // 按 argv[0] dispatch："fmt" 走 fmt 分支，"--emit-kl"/"--from-kl" 走 .kl
-// 分支，否则本函数）。
+// 分支，"--sig-verbose" 带 sig 观测面，否则本函数）。
 // emit_kl 非 nil 时把 lower 产物按 .kl 格式写到该路径；emit_kl_dir 非 nil
 // 时另把同一 lower 产物按归属单元分块写逐模块 .kl + manifest（步 2，docs/kl-format.md §9）。
 // 两者都只是多写文本，**仍走原路**（写入不参与编译，产物逐字节不变）。
 // with_cov=1（--cov 分支）时在 typecheck 之后、lower 之前插桩，另写
 // <out>.covmap；其余调用方一律传 0，非 cov 路径产物逐字节不变。
-fn compile_ta(src, out, cache_dir, emit_kl, emit_kl_dir, with_cov) {
+fn compile_ta(src, out, cache_dir, emit_kl, emit_kl_dir, with_cov, verbose) {
   let text = file.read(src)
   if null?(text) {
     die("cannot read source file")
@@ -3213,7 +3257,7 @@ fn compile_ta(src, out, cache_dir, emit_kl, emit_kl_dir, with_cov) {
   // 缺省/空串关闭。没有 cache 时每次 run 都全量 typecheck 全部依赖模块
   // ——corpus/make test 逐文件调用会被放大成几十分钟（CI 实测）。
   let cd = if null?(cache_dir) { "" } else { cache_dir }
-  let tc = typecheck_cached(forms, seq, cd, 0)
+  let tc = typecheck_cached(forms, seq, cd, verbose)
   if typecheck.count_errors(tc) > 0 {
     // 富报告（pub）：首行 "typecheck: N type error(s) found" +
     // [E00xx] 明细（含 E0005 non-exhaustive——负例 expect 的文案只在
@@ -3280,8 +3324,8 @@ fn expand_records_forms(forms : List(form.Form), tables) -> List(form.Form) {
 //
 // `p.x` 原子 -> (tuple-ref p slot)。槽位来自 typecheck 的记录（FSlot：键是
 // 整个点分名）；env 里的点分名（builtin 承诺、模块限定引用）原样保留 ——
-// 同一个原子形状两种读法，env 先答。含字段读的单元已被强制 cache miss，
-// 表每轮都是新鲜的。
+// 同一个原子形状两种读法，env 先答。表 = 本轮推断记录 + 命中条目装载的
+// （validate_fslots 核对过当前布局），含字段读的单元不再强制 cache miss。
 // ============================================================
 
 // FieldCtx — 位置化输入：全局 env（引用判据）+ 槽位表。

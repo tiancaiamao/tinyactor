@@ -5341,6 +5341,109 @@ fn fslot_find(fs : List(FSlot), name : Symbol) -> option.Option(FSlot) {
 // prog_fslots(p) — 一趟推断累计的全部字段读槽位（driver 的位置化通道）。
 pub fn prog_fslots(p : Prog) -> List(FSlot) { subst_fslots(prog_s(p)) }
 
+// with_fslots(p, slots) — 换掉推断累计的槽位表。签名缓存命中的单元不推断
+// 就没有槽位记录，driver 把命中条目里存的那份（validate_fslots 过的）合进
+// 来，位置化通道照常拿全表。
+pub fn with_fslots(p : Prog, slots : List(FSlot)) -> Prog {
+  Prog(prog_env(p), Subst(subst_buckets(prog_s(p)), subst_errors(prog_s(p)), slots), prog_counter(p))
+}
+
+// === 签名运输：字段读槽位 ⇄ form ===
+//
+// 签名缓存把槽位表随单元一起搬走（modsig.SigEntry.fslots），写读同一份
+// schema，modsig 的 TASIG 版本号一起管它。形状 `(fslot <name> <slot>
+// <tname>)`：name 是点分名、tname 是记录类型名，都按符号拼写。
+
+pub fn fslot_forms(slots : List(FSlot)) -> List(form.Form) {
+  match slots {
+    nil -> nil
+    cons(f, rest) -> cons(form.FList([form.sym('fslot), form.sym(fslot_name(f)),
+    int_form(fslot_slot(f)), form.sym(fslot_tname(f))]), fslot_forms(rest))
+  }
+}
+
+// fslots_of_forms(forms) -> 装回槽位表；任何一条形状不对都给 None——残缺
+// 表比没有表危险（expand 查不到槽会把点分原子原样放行，拖到运行期才炸），
+// 调用方（modsig）把 None 当条目损坏处理，整体退回 miss。
+pub fn fslots_of_forms(forms : List(form.Form)) -> option.Option(List(FSlot)) {
+  match forms {
+    nil -> option.Some(nil)
+    cons(f, rest) -> {
+      let items = form.items(f)
+      if form.is_sym(form.nth(items, 0), 'fslot) && form.is_sym_form(form.nth(items, 1))
+      && form.is_sym_form(form.nth(items, 3)) {
+        match fslots_of_forms(rest) {
+          option.None -> option.None
+          option.Some(slots) -> option.Some(cons(
+          FSlot(form.sym_at(form.nth(items, 1)), form_int(form.nth(items, 2)),
+          form.sym_at(form.nth(items, 3))), slots))
+        }
+      } else {
+        option.None
+      }
+    }
+  }
+}
+
+// merge_fslots(cached, fresh) -> 合并命中条目装载的槽位与本轮推断记录的
+// 槽位。同名即同布局（缓存世界里这一点由 validate_fslots 对着当前声明核
+// 过），fresh 已在案的名字直接用 fresh 的；fresh 没有的保留 cached。唯一
+// 的 None：同名不同槽 —— 整轮推断（无缓存）会报 TcFieldClash 的场景，这
+// 里不能静默取先到的，返回 None 让 driver 退回全量重查，错误路径与无缓存
+// 完全一致。
+pub fn merge_fslots(cached : List(FSlot), fresh : List(FSlot)) -> option.Option(List(FSlot)) {
+  match cached {
+    nil -> option.Some(fresh)
+    cons(f, rest) -> {
+      match fslot_find(fresh, fslot_name(f)) {
+        option.Some(g) -> {
+          if fslot_slot(f) == fslot_slot(g) {
+            merge_fslots(rest, fresh)
+          } else {
+            option.None
+          }
+        }
+        option.None -> {
+          match merge_fslots(rest, fresh) {
+            option.Some(slots) -> option.Some(cons(f, slots))
+            option.None -> option.None
+          }
+        }
+      }
+    }
+  }
+}
+
+// validate_fslots(slots, env) -> 1 当每条槽位记录都与 env 里该记录类型的
+// 当前布局一致（字段存在且槽位相同）。命中条目的槽位表是存它那轮推断的
+// 产物：传递依赖深处改了记录布局而直接依赖的签名没动时，key 不变、表会
+// 过期——命中后逐条对表，任何一条对不上调用方就整体退回 miss。
+pub fn validate_fslots(slots : List(FSlot), env : List(EnvEntry)) -> Int {
+  match slots {
+    nil -> 1
+    cons(f, rest) -> {
+      match split_dotted(fslot_name(f)) {
+        option.None -> 0
+        option.Some(dn) -> {
+          match type_field_tables(fslot_tname(f), env) {
+            option.None -> 0
+            option.Some(tables) -> {
+              if list.length(tables) != 1 {
+                0
+              } else {
+                match slot_of_label(vt_labels(car(tables)), dotted_field(dn)) {
+                  option.None -> 0
+                  option.Some(slot) -> if slot == fslot_slot(f) { validate_fslots(rest, env) } else { 0 }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 pub fn count_errors(result : Prog) -> Int {
   list.length(collect_errors(prog_s(result)))
 }
