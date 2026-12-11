@@ -67,7 +67,10 @@ static _Thread_local TraceRing *tls_ring;
 #ifdef SIGUSR1
 static void trace_sigusr1(int sig) {
     (void)sig;
-    atomic_store(&g_trace.vm->trace_dump_req, 1);
+    /* TA_TRACE 未设时 g_trace.vm 为 NULL，判空 no-op —— handler 无条件注册
+     * （见 trace_init），不能在这里解引用空指针。 */
+    if (g_trace.vm)
+        atomic_store(&g_trace.vm->trace_dump_req, 1);
 }
 #endif
 
@@ -148,15 +151,16 @@ void trace_gc(int pid, int live, int64_t t0) {
 
 void trace_init(VM *vm) {
     const char *s = getenv("TA_TRACE");
-    if (!s || !*s || strcmp(s, "0") == 0)
-        return;
-    g_trace.vm = vm;
-    g_trace.t0 = mono_now_ns();
-    atexit(trace_atexit_dump);
+    if (s && *s && strcmp(s, "0") != 0) {
+        g_trace.vm = vm;
+        g_trace.t0 = mono_now_ns();
+        atexit(trace_atexit_dump);
+    }
 #ifdef SIGUSR1
-    /* handler 只置原子标志，真正的 dump 在 worker_loop 顶（正常上下文）
-     * 做 —— fprintf/malloc 不允许进 signal handler。wasm 无信号：只剩
-     * exit dump。 */
+    /* handler 无条件注册：SIGUSR1 的默认处置是终止进程。曾只在 TA_TRACE
+     * 设了才注册 —— 未设时对进程发 USR1（比如想抓 dump）会直接把 VM 杀死
+     * （2026-12-11 实测事故：长跑 tavm 现场丢失）。判空 handler 下未设
+     * TA_TRACE 时是安全的 no-op。 */
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = trace_sigusr1;
