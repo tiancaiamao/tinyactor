@@ -14,11 +14,12 @@ trace/log/metrics 统一为事件流的初衷在这里落地。
 ## API（唯一入口）
 
 ```
-trace.set_sink(path, count, size)   # 托管文件环，count×size = 全进程总预算
+trace.set_sink(path, count, size)   # 托管文件环；count/size 可省（默认预算见实现），
+                                    #   显式传参则 count×size = 全进程总预算
 trace.enable(selector) / disable(selector) / set(selectors) / is_enabled(selector)
 trace.dropped() -> Int              # 队列满丢弃的累计条数
 trace.emit(payload_json)            # 业务事件入口（TA→C external fn）
-trace.flush()                       # 含批栅栏：各 worker 半满批入队 + 队列排空 + fsync
+trace.flush()                       # 排空全部队列 + fsync；测试断言与关停路径用
 ```
 
 - **runtime 默认关**：打开是应用的决定。关闭时 hook 是一次 TLS 空判分支，
@@ -33,14 +34,14 @@ trace.flush()                       # 含批栅栏：各 worker 半满批入队 
 ## 形态
 
 - **单写者线程 + 全进程一条文件环**（Erlang port 的忠实翻译：单点序列化
-  在 C 层，不是 actor）。worker 在 TLS 批缓冲攒事件，批满 memcpy 进队列——
-  生产者是全部 worker、消费者是写者线程（MPSC 拓扑），实现取每 worker 一条
-  有界 SPSC 队列、写者轮询，回避无锁 MPSC 的复杂度；全局字节预算以原子
-  计数判定，满则丢弃并计数，写者恢复时先补一条 drop-marker 记录——丢点
-  显式可见（对应 Erlang 的 `{trace_status, dropping}`），不给热路径加锁。
-  `flush()` 必须含批栅栏：先令各 worker 推出半满批，再排空全部队列并
-  fsync——否则测试断言/关停时其它 worker 批缓冲里的尾批会漏，确定性
-  不成立。开销与 worker 数无关。
+  在 C 层，不是 actor）。emit 即 memcpy 进队列，**不做 TLS 批缓冲**——
+  批栅栏在阻塞 worker（condvar/syscall）面前不可达，直推让
+  「flush = 排空 + fsync」成为真确定性。拓扑是 MPSC（生产者是全部
+  worker），实现取每 worker 一条有界 SPSC 队列、写者轮询，回避无锁
+  MPSC 的复杂度；全局字节预算以原子计数判定，满则丢弃并计数，写者
+  恢复时先补一条 drop-marker 记录——丢点显式可见（对应 Erlang 的
+  `{trace_status, dropping}`），不给热路径加锁。单次 emit 热路径成本
+  O(1)、与 worker 数无关；flush 是 O(worker 数)，仅测试/关停路径调用。
 - **文件格式**：每文件自描述头（magic + 格式版本 + epoch/mono 时间锚点 +
   文件序号），记录为定长信封（时间戳 + kind + 长度字段）+ payload。
   runtime 六类事件 payload 定长（热路径零分配不变）；业务事件 payload
@@ -67,17 +68,18 @@ Chrome trace。
 - 业务事件（llm/tool/log/delta/actor_spawn 登记）经 TA→C external fn
   `emit` 进同一 sink；业务事件频率低（每 turn 几十条），TA 侧序列化
   JSON 一次的分配成本可接受。
-- ai6 现有 trace 管线（jsonl 写入器、perfetto 分段重建、selector 解析、
-  trace actor、spans 记账）删除，退化为无状态纯函数封装（span id 生成
-  + 序列化 + emit）；parent 校验取消（perfetto 本就容忍孤儿事件）。
+- ai6 现有 trace 管线（jsonl 写入器、perfetto 分段重建、trace actor、
+  spans 记账）删除——selector 解析仍在应用侧（config.ta）；模块退化为
+  无状态纯函数封装（span id 生成 + 序列化 + emit）；parent 校验取消
+  （perfetto 本就容忍孤儿事件）。
 - `/set trace-events` 双层分发：runtime 组走本 API（**默认出厂关闭**，
   `/set` 随时开），业务组在 TA 侧 emit 封装过滤（C 层对业务 payload
   无知）。
 - 测试确定性：external fn `trace.flush()` 阻塞队列排空 + fsync，仅测试
   断言前与 shutdown 调用；断言改走 `tools/trace_decode` 解码产物。
-- 一进程 = 一 run（ai6 进程模型 I1/I7）：启动时 `set_sink(run_dir)` 一次，
-  进程级 sink 天然满足每 run 一条文件环。详细使用设计见 ai 仓库
-  `6/docs/design/observability.md`（PR tiancaiamao/ai#498）。
+- 一进程 = 一 run（ai6 进程模型 I1/I7）：启动时 `set_sink(run_dir)`
+  （默认预算）一次，进程级 sink 天然满足每 run 一条文件环。详细使用
+  设计见 ai 仓库 `6/docs/design/observability.md`（PR tiancaiamao/ai#498）。
 
 ## 与 Erlang 的对照
 
