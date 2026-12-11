@@ -60,9 +60,16 @@ Chrome trace。
   `emit` 进同一 sink；业务事件频率低（每 turn 几十条），TA 侧序列化
   JSON 一次的分配成本可接受。
 - ai6 现有 trace 管线（jsonl 写入器、perfetto 分段重建、selector 解析、
-  trace actor）删除，退化为 emit 薄封装 + 基于解码器输出的测试断言。
+  trace actor、spans 记账）删除，退化为无状态纯函数封装（span id 生成
+  + 序列化 + emit）；parent 校验取消（perfetto 本就容忍孤儿事件）。
+- `/set trace-events` 双层分发：runtime 组走本 API（**默认出厂关闭**，
+  `/set` 随时开），业务组在 TA 侧 emit 封装过滤（C 层对业务 payload
+  无知）。
+- 测试确定性：external fn `trace.flush()` 阻塞队列排空 + fsync，仅测试
+  断言前与 shutdown 调用；断言改走 `tools/trace_decode` 解码产物。
 - 一进程 = 一 run（ai6 进程模型 I1/I7）：启动时 `set_sink(run_dir)` 一次，
-  进程级 sink 天然满足每 run 一条文件环。
+  进程级 sink 天然满足每 run 一条文件环。详细使用设计见 ai 仓库
+  `6/docs/design/observability.md`（PR tiancaiamao/ai#498）。
 
 ## 与 Erlang 的对照
 
