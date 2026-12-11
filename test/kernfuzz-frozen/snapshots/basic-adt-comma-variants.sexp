@@ -1,0 +1,1 @@
+((type Shape nil (Circle (nil Int)) (Square (nil Int))) (define (area s) (match s ((tuple (quote Circle) r) (* r r)) ((tuple (quote Square) a) (* a a)))) (define (main) (begin (print (area (tuple (quote Circle) 3))) (print (area (tuple (quote Square) 4))) (print "PASS"))))
