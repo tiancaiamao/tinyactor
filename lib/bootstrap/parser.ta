@@ -617,6 +617,10 @@ fn parse_type_atom(toks, pos) -> Step {
     // quoted type param: 'a -> (quote a)
     let inner = str.to_sym(tval(toks, pos + 1))
     Step(form.lst([form.sym('quote), form.sym(inner)]), pos + 2)
+  } else if is_type(toks, pos, 'ident) != 1 {
+    // 类型原子只可能是 ident（fn / 引号已分流）；任何 token 都收会造出
+    // `,` / `(` 这样的假符号（issue #607 同类）。
+    mk_parse_error_at("expected a type name (identifier)", pos)
   } else {
     let type_sym = str.to_sym(tval(toks, pos))
     let p = pos + 1
@@ -1584,7 +1588,10 @@ fn parse_toplevel(toks, pos) -> Steps {
     }
   } else if p_is_kw(toks, pos, "const") == 1 {
     // const NAME = expr (compile-time constant, inlined by codegen)
-    if is_type(toks, pos + 2, 'op) == 1 {
+    // NAME 位置只接受 ident（issue #607 同类：`const + = 1` 不该造符号 `+`）。
+    if is_type(toks, pos + 1, 'ident) != 1 {
+      error_steps("const requires 'NAME = expr'", pos + 1)
+    } else if is_type(toks, pos + 2, 'op) == 1 {
       if tval(toks, pos + 2) == "=" {
         if is_type(toks, pos + 3, 'eof) == 1 {
           // `const X =` with nothing after the '=': parse_expr would
@@ -1736,6 +1743,9 @@ fn parse_type_params(toks, pos, acc : List(form.Form)) -> Step {
   } else if is_type(toks, pos, 'eof) == 1 {
     // Unclosed type-param list — stop without advancing.
     Step(form.lst(reverse_list(acc)), pos)
+  } else if is_type(toks, pos, 'ident) != 1 {
+    // type 参数名只接受 ident：`type T(:)` 这类不该造出假符号（issue #607 同类）。
+    mk_parse_error_at("expected a type parameter name (identifier)", pos)
   } else {
     let pname = form.sym(str.to_sym(tval(toks, pos)))
     let p = pos + 1
@@ -1754,20 +1764,24 @@ fn try_parse_type_params(toks, pos) -> Step {
 
 fn parse_type(toks, pos) -> Step {
   // pos at 'type' keyword
-  let name = tval(toks, pos + 1)
-  let name_sym = str.to_sym(name)
-  let p = pos + 2
-  // Check for optional type params: (a, b, ...)
-  let tpr = try_parse_type_params(toks, p)
-  let type_params = step_v(tpr)
-  let p1 = step_p(tpr)
-  // expect lbrace
-  let p2 = if is_type(toks, p1, 'lbrace) == 1 { p1 + 1 } else { p1 }
-  let vr = parse_variants(toks, p2, nil)
-  let variants = steps_items(vr)
-  let p3 = steps_p(vr)
-  let p4 = if is_type(toks, p3, 'rbrace) == 1 { p3 + 1 } else { p3 }
-  Step(call_form(form.sym('type), cons(form.sym(name_sym), cons(type_params, variants))), p4)
+  // type 名只接受 ident：`type 5 { }` 这类不该造出假符号（issue #607 同类）。
+  if is_type(toks, pos + 1, 'ident) != 1 {
+    mk_parse_error_at("expected a type name (identifier)", pos + 1)
+  } else {
+    let name_sym = str.to_sym(tval(toks, pos + 1))
+    let p = pos + 2
+    // Check for optional type params: (a, b, ...)
+    let tpr = try_parse_type_params(toks, p)
+    let type_params = step_v(tpr)
+    let p1 = step_p(tpr)
+    // expect lbrace
+    let p2 = if is_type(toks, p1, 'lbrace) == 1 { p1 + 1 } else { p1 }
+    let vr = parse_variants(toks, p2, nil)
+    let variants = steps_items(vr)
+    let p3 = steps_p(vr)
+    let p4 = if is_type(toks, p3, 'rbrace) == 1 { p3 + 1 } else { p3 }
+    Step(call_form(form.sym('type), cons(form.sym(name_sym), cons(type_params, variants))), p4)
+  }
 }
 
 fn parse_variants(toks, pos, acc : List(form.Form)) -> Steps {
@@ -1780,25 +1794,36 @@ fn parse_variants(toks, pos, acc : List(form.Form)) -> Steps {
   } else {
     let vr = parse_variant(toks, p)
     let variant = step_v(vr)
-    let p2 = skip_semi(toks, step_p(vr))
-    parse_variants(toks, p2, cons(variant, acc))
+    let p1 = step_p(vr)
+    // 每一项之后跳一个可选逗号——与变体字段/类型参数/调用参数同一套惯用法
+    // （尾逗号由此自然允许）。连续逗号或打头逗号不会被这里吞掉：跳一个之后
+    // 循环回到 parse_variant，落在逗号上就报 "expected a variant name"。
+    let p2 = if is_type(toks, p1, 'comma) == 1 { p1 + 1 } else { p1 }
+    let p3 = skip_semi(toks, p2)
+    parse_variants(toks, p3, cons(variant, acc))
   }
 }
 
 fn parse_variant(toks, pos) -> Step {
-  let name = tval(toks, pos)
-  let name_sym = str.to_sym(name)
-  let p = pos + 1
-  if is_type(toks, p, 'lparen) == 1 {
-    // n-ary variant
-    let ar = parse_variant_fields(toks, p + 1, nil)
-    let args = steps_items(ar)
-    let p2 = steps_p(ar)
-    // (Name . args) as a dotted pair
-    Step(call_form(form.sym(name_sym), args), p2)
+  // variant 名只接受 ident：任何 token 都收会凭空造出 `:` / `,` 这样的假
+  // 符号（issue #607），这种畸形 AST 到 typecheck 报错路径再二次崩溃。
+  // 报错留在变体名这个位置上，并说清逗号分隔的写法。
+  if is_type(toks, pos, 'ident) != 1 {
+    mk_parse_error_at("expected a variant name (identifier); variants are separated by commas, e.g. type T { A, B(Int), }", pos)
   } else {
-    // nullary variant: just (quote Name)
-    Step(form.lst([form.sym('quote), form.sym(name_sym)]), p)
+    let name_sym = str.to_sym(tval(toks, pos))
+    let p = pos + 1
+    if is_type(toks, p, 'lparen) == 1 {
+      // n-ary variant
+      let ar = parse_variant_fields(toks, p + 1, nil)
+      let args = steps_items(ar)
+      let p2 = steps_p(ar)
+      // (Name . args) as a dotted pair
+      Step(call_form(form.sym(name_sym), args), p2)
+    } else {
+      // nullary variant: just (quote Name)
+      Step(form.lst([form.sym('quote), form.sym(name_sym)]), p)
+    }
   }
 }
 

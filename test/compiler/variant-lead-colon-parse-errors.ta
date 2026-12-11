@@ -1,0 +1,7 @@
+// variant-lead-colon-parse-errors.ta — 变体名位置写 `:`（issue #607）。
+// 旧 parser 会造出符号 `:` 当 variant 名并在 typecheck 阶段 CRASH；现在
+// 在变体名位置直接报 parse error。本文件必须被 parser 拒绝。
+type P { : Int }
+
+fn main() { print(1) }
+// expect: parse error: expected a variant name (identifier)

@@ -1,0 +1,8 @@
+// variant-name-parse-errors.ta — variant 名只接受 ident（issue #607）。
+// `a` 之后 parser 撞上 `:`：旧 parser 把任何 token 都当 variant 名，凭空造出
+// 符号 `:`，畸形 AST 到 typecheck 报错路径再二次崩溃（str.sym_to_str CRASH）。
+// 现在在变体名位置直接报 parse error，列号指向 `:`。本文件必须被 parser 拒绝。
+type P { a : Int }
+
+fn main() { print(1) }
+// expect: parse error: expected a variant name (identifier)

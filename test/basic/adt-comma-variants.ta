@@ -1,0 +1,17 @@
+// adt-comma-variants.ta — 变体列表的逗号分隔与尾逗号（issue #607）。
+// 花括号里的变体列表与调用参数/字段列表统一为同一口径：逗号分隔、尾逗号
+// 一律允许；分号/空白分隔的老写法继续工作。
+type Shape { Circle(Int), Square(Int), }
+
+fn area(s) {
+  match s {
+    Circle(r) -> r * r
+    Square(a) -> a * a
+  }
+}
+
+fn main() {
+  print(area(Circle(3)))
+  print(area(Square(4)))
+  print("PASS")
+}

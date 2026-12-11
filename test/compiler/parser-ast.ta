@@ -501,6 +501,10 @@ fn cases() {
     // A field is always the 2-list (label type); an unlabelled one carries
     // nil, so one encoding covers positional and labelled declarations alike.
     ["type mixed variants",        "type Foo { A; B(x) }",  "((type Foo nil (quote A) (B (nil x))))"],
+    // 逗号是变体分隔符，尾逗号一律允许（与调用参数/字段列表同一口径，issue #607）。
+    ["type comma separated variants", "type Foo { A, B(x) }", "((type Foo nil (quote A) (B (nil x))))"],
+    ["type trailing comma",        "type Foo { A, B(x), }",  "((type Foo nil (quote A) (B (nil x))))"],
+    ["type comma separated multiline", "type Foo {\n  A,\n  B(x),\n}", "((type Foo nil (quote A) (B (nil x))))"],
     ["type n-ary variant",         "type Foo { B(x, y) }",  "((type Foo nil (B (nil x) (nil y))))"],
         ["type with params",           "type MyList(a) { Nil; Cons(a, MyList(a)) }",
                                    "((type MyList (a) (quote Nil) (Cons (nil a) (nil (MyList a)))))"],
