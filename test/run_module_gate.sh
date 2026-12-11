@@ -22,14 +22,11 @@
 # 失败才往自己的 log 里写，汇总时按单元顺序重放。
 set -u
 cd "$(dirname "$0")/.."
-. "$(dirname "$0")/pool.sh"
+. "$(dirname "$0")/lib.sh"
 
 fail=0
 total=0
 
-# macOS 没有 GNU timeout（CI macos-latest 踩过）：有就用，没有直接跑。
-RUN="./tinyactor build"
-command -v timeout >/dev/null 2>&1 && RUN="timeout 300 ./tinyactor build"
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/modgate-work.XXXXXX")
 OUT=$(mktemp -d "${TMPDIR:-/tmp}/modgate-out.XXXXXX")
@@ -43,8 +40,9 @@ check_unit() {
   cache="$WORK/$name.cache"
   out="$WORK/$name.tabc"
   log="$WORK/$name.log"
-  mkdir -p "$cache"
-  if ! TA_SIG_CACHE_DIR="$cache" $RUN "$f" "$out" > "$log" 2>&1; then
+    mkdir -p "$cache"
+  # 每个单元一个独立进程 + 300s 预算；超时按进程组整树回收（issue #623）
+  if ! TA_SIG_CACHE_DIR="$cache" run_with_timeout 300 ./tinyactor build "$f" "$out" > "$log" 2>&1; then
     echo "FAIL build $f"
     head -6 "$log"
     return 1

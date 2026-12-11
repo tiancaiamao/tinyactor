@@ -41,7 +41,7 @@ run_bootstrap_tests() {
   local rebuilt="/tmp/fp_$$.tabc"
   local log="/tmp/fp_$$.log"
   local t0=$SECONDS
-  timeout 300 "$tavm" -q "$seed" "$driver_src" "$rebuilt" "" >"$log" 2>&1
+  run_with_timeout 300 "$tavm" -q "$seed" "$driver_src" "$rebuilt" "" >"$log" 2>&1
   local build_exit=$?
   local rebuild_secs=$((SECONDS - t0))
 
@@ -73,13 +73,13 @@ run_bootstrap_tests() {
     FAILED=$((FAILED + 1))
     FAILED_TESTS+=("self-hosting (rebuild failed)")
   else
-    timeout 60 "$tavm" -q "$rebuilt" "$PROJECT_DIR/test/basic/hello.ta" "$sh_hello" "" >"$log2" 2>&1
+    run_with_timeout 60 "$tavm" -q "$rebuilt" "$PROJECT_DIR/test/basic/hello.ta" "$sh_hello" "" >"$log2" 2>&1
     if [ $? -ne 0 ]; then
       echo -e "${RED}❌ FAIL${NC} (rebuilt driver can't compile)"
       FAILED=$((FAILED + 1))
       FAILED_TESTS+=("self-hosting (compile failed)")
     else
-      timeout 3 "$tavm" -q "$sh_hello" >"$log3" 2>&1
+      run_with_timeout 3 "$tavm" -q "$sh_hello" >"$log3" 2>&1
       local run_exit=$?
       local run_output=$(head -1 "$log3")
       if [ "$run_output" == "hello" ] && [ $run_exit -eq 0 ]; then
@@ -119,7 +119,7 @@ run_bootstrap_tests() {
     FAILED_TESTS+=("kl roundtrip G-B (rebuild failed)")
   else
     # 同上：driver 自举只认安装树（G-B/G-C 都编 driver_src）。
-    timeout 300 "$tavm" -q "$rebuilt" --emit-kl "$rt_kl" "$driver_src" "$rt_bc" "" >"$log4" 2>&1
+    run_with_timeout 300 "$tavm" -q "$rebuilt" --emit-kl "$rt_kl" "$driver_src" "$rt_bc" "" >"$log4" 2>&1
     local emit_exit=$?
     if [ $emit_exit -ne 0 ]; then
       echo -e "${RED}❌ FAIL${NC} (--emit-kl failed: $(head -1 "$log4"))"
@@ -134,7 +134,7 @@ run_bootstrap_tests() {
       FAILED=$((FAILED + 1))
       FAILED_TESTS+=("kl roundtrip G-B (emit perturbed output)")
     else
-      timeout 300 "$tavm" -q "$rebuilt" --from-kl "$rt_kl" "$rt_bc2" >"$log5" 2>&1
+      run_with_timeout 300 "$tavm" -q "$rebuilt" --from-kl "$rt_kl" "$rt_bc2" >"$log5" 2>&1
       if [ $? -ne 0 ]; then
         echo -e "${RED}❌ FAIL${NC} (--from-kl failed: $(head -1 "$log5"))"
         FAILED=$((FAILED + 1))
@@ -155,10 +155,10 @@ run_bootstrap_tests() {
   #    "读不进来"必须是 hard error——缺文件与语法错都不能产出半个 .tabc）
   TOTAL=$((TOTAL + 1))
   printf "  %-50s " "kl bad input rejected:"
-  timeout 60 "$tavm" -q "$rebuilt" --from-kl "/tmp/kl_missing_$$.kl" "$bad_out" >"$log5" 2>&1
+  run_with_timeout 60 "$tavm" -q "$rebuilt" --from-kl "/tmp/kl_missing_$$.kl" "$bad_out" >"$log5" 2>&1
   local miss_exit=$?
   printf '((("\n' > "$bad_kl"
-  timeout 60 "$tavm" -q "$rebuilt" --from-kl "$bad_kl" "$bad_out" >>"$log5" 2>&1
+  run_with_timeout 60 "$tavm" -q "$rebuilt" --from-kl "$bad_kl" "$bad_out" >>"$log5" 2>&1
   local bad_exit=$?
   if [ $miss_exit -ne 0 ] && [ $bad_exit -ne 0 ] && [ ! -e "$bad_out" ]; then
     echo -e "${GREEN}✅ PASS${NC} (both rc≠0, no .tabc written)"
@@ -187,7 +187,7 @@ run_bootstrap_tests() {
     FAILED=$((FAILED + 1))
     FAILED_TESTS+=("kl G-C (rebuild failed)")
   else
-    timeout 300 "$tavm" -q "$rebuilt" --emit-kl "$gc_kl" "$driver_src" "$gc_bc" "" >"$log6" 2>&1
+    run_with_timeout 300 "$tavm" -q "$rebuilt" --emit-kl "$gc_kl" "$driver_src" "$gc_bc" "" >"$log6" 2>&1
     if [ $? -ne 0 ]; then
       echo -e "${RED}❌ FAIL${NC} (second --emit-kl failed: $(head -1 "$log6"))"
       FAILED=$((FAILED + 1))

@@ -52,11 +52,7 @@ run_crash_tests() {
     printf "  %-50s " "$id:"
 
     local run_rc=0
-    if command -v timeout >/dev/null 2>&1; then
-      timeout 60 bash -c "cd '$PROJECT_DIR' && $run_env '$TINYACTOR' run '$file'" >"$outlog" 2>"$errlog"
-    else
-      bash -c "cd '$PROJECT_DIR' && $run_env '$TINYACTOR' run '$file'" >"$outlog" 2>"$errlog"
-    fi
+    run_with_timeout 60 bash -c "cd '$PROJECT_DIR' && $run_env '$TINYACTOR' run '$file'" >"$outlog" 2>"$errlog"
     run_rc=$?
 
     CRASH_RC=$run_rc
@@ -378,11 +374,7 @@ run_crash_tests() {
           needle="ABI mismatch"
           ;;
       esac
-      if command -v timeout >/dev/null 2>&1; then
-        timeout 60 bash -c "cd '$scratch' && '$PROJECT_DIR/tavm' -q '$dylib_bc'" >"$dylib_out" 2>"$dylib_err"
-      else
-        bash -c "cd '$scratch' && '$PROJECT_DIR/tavm' -q '$dylib_bc'" >"$dylib_out" 2>"$dylib_err"
-      fi
+      run_with_timeout 60 bash -c "cd '$scratch' && '$PROJECT_DIR/tavm' -q '$dylib_bc'" >"$dylib_out" 2>"$dylib_err"
       dylib_rc=$?
       if [ "$dylib_rc" -ne 1 ] || ! grep -qF "module 'nodyslib'" "$dylib_err" \
          || ! grep -qF "$needle" "$dylib_err" || [ -s "$dylib_out" ]; then
@@ -456,11 +448,7 @@ run_crash_tests() {
 
   # run_compiler_dylib_case <src.ta in $c_dir>
   run_compiler_dylib_case() {
-    if command -v timeout >/dev/null 2>&1; then
-      timeout 60 bash -c "cd '$c_dir' && ./tavm -q '$PROJECT_DIR/lib/bootstrap.tabc' '$1' out.tabc" >"$c_out" 2>"$c_err"
-    else
-      bash -c "cd '$c_dir' && ./tavm -q '$PROJECT_DIR/lib/bootstrap.tabc' '$1' out.tabc" >"$c_out" 2>"$c_err"
-    fi
+    run_with_timeout 60 bash -c "cd '$c_dir' && ./tavm -q '$PROJECT_DIR/lib/bootstrap.tabc' '$1' out.tabc" >"$c_out" 2>"$c_err"
     c_rc=$?
   }
 
@@ -484,11 +472,7 @@ run_crash_tests() {
     c_ok=0
     c_bad="$c_bad sexp-user-compile(rc=$c_rc:$(head -2 "$c_err" | tr '\n' '|'))"
   fi
-  if command -v timeout >/dev/null 2>&1; then
-    timeout 60 bash -c "cd '$c_dir' && ./tavm -q out.tabc" >"$c_out" 2>"$c_err"
-  else
-    bash -c "cd '$c_dir' && ./tavm -q out.tabc" >"$c_out" 2>"$c_err"
-  fi
+  run_with_timeout 60 bash -c "cd '$c_dir' && ./tavm -q out.tabc" >"$c_out" 2>"$c_err"
   c_rc=$?
   if [ "$c_rc" -ne 1 ] || [ -s "$c_out" ] \
      || ! grep -qF "cannot load C module 'sexp'" "$c_err" \
