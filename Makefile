@@ -130,6 +130,7 @@ SHA256_LIB := lib/sha256$(MOD_SUFFIX).$(HTTP_EXT)
 FILE_LIB := lib/file$(MOD_SUFFIX).$(HTTP_EXT)
 OS_LIB := lib/os$(MOD_SUFFIX).$(HTTP_EXT)
 NET_LIB := lib/net$(MOD_SUFFIX).$(HTTP_EXT)
+IO_LIB := lib/io$(MOD_SUFFIX).$(HTTP_EXT)
 TIMER_LIB := lib/timer$(MOD_SUFFIX).$(HTTP_EXT)
 COV_LIB := lib/cov$(MOD_SUFFIX).$(HTTP_EXT)
 INT_LIB := lib/int$(MOD_SUFFIX).$(HTTP_EXT)
@@ -262,8 +263,8 @@ OBJ     = $(SRC:src/%.c=$(OBJ_DIR)/%.o)
 # silently push nil instead of erroring).
 MOD_LIBS := $(DEMO_LIB) $(MATH_LIB) $(TIME_LIB) $(BUFFER_LIB) $(PROCESS_LIB) \
             $(SEXP_LIB) $(ENCODING_LIB) $(RANDOM_LIB) $(STR_LIB) $(TLS_LIB) \
-            $(SHA256_LIB) $(FILE_LIB) $(OS_LIB) $(NET_LIB) $(TIMER_LIB) \
-            $(COV_LIB) $(INT_LIB) $(FLOAT_LIB)
+            $(SHA256_LIB) $(FILE_LIB) $(OS_LIB) $(NET_LIB) $(IO_LIB) \
+            $(TIMER_LIB) $(COV_LIB) $(INT_LIB) $(FLOAT_LIB)
 all: tavm $(MOD_LIBS)
 
 # vendor/ 是生成物，tinyactor.deps 才是入 git 的那份（唯一真相）：
