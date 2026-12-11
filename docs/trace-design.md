@@ -17,7 +17,7 @@ trace/log/metrics 统一为事件流的初衷在这里落地。
 trace.set_sink(path, count, size)   # 托管文件环；count/size 可省（默认预算见实现），
                                     #   显式传参则 count×size = 全进程总预算
 trace.enable(selector) / disable(selector) / set(selectors) / is_enabled(selector)
-trace.dropped() -> Int              # 队列满丢弃的累计条数
+trace.dropped() -> Int              # 丢弃累计条数（队列满 + 单条超限两类）
 trace.emit(payload_json)            # 业务事件入口（TA→C external fn）
 trace.flush()                       # 排空全部队列 + fsync；测试断言与关停路径用
 ```
@@ -26,7 +26,8 @@ trace.flush()                       # 排空全部队列 + fsync；测试断言�
   写者线程不存在（`set_sink` 时 lazy spawn）。
 - selector 语法与应用侧（ai6 `/set trace-events`）同一套：组名或裸事件名
   （`log:*` 动态名同 ai6），无事件级微调语法。runtime 事件两组：
-  `sched`（SPAWN/SEND/DIE/RUN/PARK）、`gc`——组级开关足够。
+  `sched`（SPAWN/SEND/DIE/RUN/PARK）、`gc`——**组级开关**，裸事件名
+  语法属应用侧业务事件，runtime 不提供事件级 selector。
 - 事件目录仍只增不改：`SPAWN(parent, child)` / `SEND(from, to)` /
   `DIE(pid, reason)` / `RUN(pid, dur_ns)` / `PARK(pid)` /
   `GC(pid, live_bytes, dur_ns)`。
@@ -46,8 +47,10 @@ trace.flush()                       # 排空全部队列 + fsync；测试断言�
   文件序号），记录为定长信封（时间戳 + kind + 长度字段）+ payload。
   runtime 六类事件 payload 定长（热路径零分配不变）；业务事件 payload
   是一个 JSON 对象（`{name, phase, cat, fields}`），解码器只认识信封，
-  payload 对它不透明——解码器永远不为业务词汇改版。信封宽度与超限策略
-  （单条超过队列容量的记录整条丢弃并计数）由实现定，字节布局以
+  payload 对它不透明——解码器只依赖 payload 的固定形状
+  （`{name, phase, cat, fields}`），不为业务词汇（具体 name/cat 取值）
+  改版。信封宽度与超限策略
+    （单条超过队列容量的记录整条丢弃并计数，计入 `dropped()`）由实现定，字节布局以
   `src/trace.c` 与 `tools/trace_decode` 为准。
 - **`List(TraceEvent)` 不跨 C→TA 边界**：热路径红线，不变。
 
@@ -95,8 +98,9 @@ Chrome trace。
 
 - `set_sink`/`enable` 之前的事件不记录（默认关的直接后果；应用应在启动
   早期打开）。
-- 硬崩（abort 类）时已写入磁盘的部分天然保留——旧 RAM ring 全丢的问题
-  消失；但队列与 TLS 批缓冲内未落盘的事件**静默丢失、无 drop-marker**
-  （marker 只覆盖队列满丢弃——abort 后写者线程也不存在了，没人补写）。
+- 硬崩（abort 类）或 `fatal()`→exit 路径下，已写入磁盘的部分天然保留
+  （旧 RAM ring 全丢的问题消失），但队列中未落盘的事件**静默丢失、
+  无 drop-marker**（marker 只覆盖队列满丢弃；这两种退出后写者线程
+  也不存在了，atexit 兜底已删）——常态关闭靠显式 `flush()`。
 - 单点序列化不解决事件乱序：到达序 ≠ 因果序（RUN 的 ts 记在 run 结束
   时刻），读侧按 ts 归并，诊断允许局部乱序。
