@@ -675,6 +675,69 @@ grep -qF "work" "$WORK/prof-out.folded" || {
 }
 echo "ok --profile smoke"
 
+# Live dump: --profile + TA_PROF=1 must arm vm.prof_dump; the image dumps a
+# mid-run snapshot from a spawned proc while the worker keeps sampling, and
+# both the live files and the end-of-run report appear. Spawn order matters:
+# the worker goes first so the dumper observes a running hot loop. The heredoc
+# is unquoted so $WORK expands into the dump path (the .ta has no other $).
+cat > "$WORK/prof-live.ta" <<EOF
+import "tinyactor:lib/vm"
+fn work(n, acc, dst) {
+  if n <= 0 { send(dst, acc) } else { work(n - 1, acc + 1, dst) }
+}
+fn dumper(dst) {
+  send(dst, vm.prof_dump("$WORK/prof-live-mid"))
+}
+fn main() {
+  let me = self()
+  let w = spawn(fn { work(30000000, 0, me) })
+  let d = spawn(fn { dumper(me) })
+  let _ = recv()
+  let _ = recv()
+}
+EOF
+compile_lisp "$WORK/prof-live.ta" "$WORK/prof-live.tabc"
+TA_PROF=1 timeout 60 "$TAVM" -q --profile="$WORK/prof-live-final" "$WORK/prof-live.tabc" \
+    >"$WORK/prof-live.out" 2>&1
+LIVE_RC=$?
+[ "$LIVE_RC" = "0" ] || {
+    echo "CLI TEST FAIL: prof-live run exited $LIVE_RC (hang or crash)" >&2
+    cat "$WORK/prof-live.out" >&2
+    exit 1
+}
+[ -s "$WORK/prof-live-mid.folded" ] || {
+    echo "CLI TEST FAIL: live dump produced no folded stacks" >&2
+    exit 1
+}
+grep -qF "work" "$WORK/prof-live-mid.folded" || {
+    echo "CLI TEST FAIL: live dump missing the hot function (dump raced the run)" >&2
+    cat "$WORK/prof-live-mid.folded" >&2
+    exit 1
+}
+[ -s "$WORK/prof-live-final.folded" ] || {
+    echo "CLI TEST FAIL: process did not survive to the end-of-run dump" >&2
+    exit 1
+}
+echo "ok --profile live dump (TA_PROF)"
+
+# Unarmed vm.prof_dump (no --profile / TA_PROF) must refuse with -1, not crash.
+cat > "$WORK/prof-noarm.ta" <<'EOF'
+import "tinyactor:lib/vm"
+fn main() {
+  print(vm.prof_dump("/tmp/prof-noarm-should-not-exist"))
+}
+EOF
+compile_lisp "$WORK/prof-noarm.ta" "$WORK/prof-noarm.tabc"
+"$TAVM" -q "$WORK/prof-noarm.tabc" | grep -qx -- '-1' || {
+    echo "CLI TEST FAIL: unarmed vm.prof_dump did not return -1" >&2
+    exit 1
+}
+[ ! -e /tmp/prof-noarm-should-not-exist.folded ] || {
+    echo "CLI TEST FAIL: unarmed vm.prof_dump wrote files" >&2
+    exit 1
+}
+echo "ok vm.prof_dump refuses when unarmed"
+
 # A malformed --profile value (non-empty, not "=base") must be rejected,
 # not silently ignored (this error branch is otherwise never hit).
 if "$TAVM" --profilebad "$WORK/prof.tabc" >"$WORK/prof-bad.out" 2>&1; then

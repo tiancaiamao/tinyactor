@@ -735,9 +735,13 @@ struct VM {
     int io_thread_started;
 
     /* Sampling profiler (src/prof.c) — prof_on set once before the run loop
-     * starts and never changed during it, so the run loop reads a plain int. */
+     * starts and never changed during it, so the run loop reads a plain int.
+     * (Live dumps read/flip it via the prof.dump cfunc, worker context only.) */
     int prof_on;
     struct ProfState *prof;
+    /* TA_PROF=1 中途抓火焰图：--profile 开了采样（prof_init）之后，这个
+     * cfunc（prof.dump）才可用；缺省 0 = 未武装，dump 返回 -1。 */
+    int prof_live_armed;
 };
 
 /* Actor primitive cfuncs (src/builtin.c); called from ta_host_init. */
@@ -861,6 +865,11 @@ Val frag_copy(MsgFragment *f, Val root);
 void prof_init(VM *vm, const char *out_path); /* out_path base, NULL = "profile" */
 void prof_finish(VM *vm);                     /* dump + free; idempotent */
 void prof_collect(VM *vm, Proc *p, uint64_t dt_ns);
+/* 中途抓：把累计快照写成 <path>.{json,folded}，状态与采样不动（prof_finish
+ * 是「终局 + 释放」，这个是「路过的出口」）。都只准在 worker 上下文调用
+ * （TICK 发布方、cfunc 分发），信号 handler 与别的线程禁入，见 prof.c 头注释。 */
+void prof_dump_snapshot(VM *vm, const char *path);
+void prof_arm_proc(Proc *p); /* run_proc 入口调：锚定首片起点，队等不算账 */
 uint64_t prof_now_ns(void);
 
 /* ============================================================

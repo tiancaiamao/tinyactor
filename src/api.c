@@ -242,6 +242,7 @@ VM *vm_new(void) {
     vm->nworkers = 1;
     vm->wake_pipe_r = -1;
     vm->wake_pipe_w = -1;
+    vm->prof_live_armed = 0;
     atomic_init(&vm->main_dead, 0);
     atomic_init(&vm->main_crashed, 0);
     atomic_init(&vm->entry_done, 0);
@@ -787,9 +788,24 @@ static Val vm_time_us_fn(VM *vm, Proc *p, Val *args, int nargs) {
     return val_int((int64_t)(prof_now_ns() / 1000));
 }
 
+/* (prof.dump path) -> Int */
+void prof_dump_snapshot(VM *vm, const char *path);
+
+static Val vm_prof_dump_fn(VM *vm, Proc *p, Val *args, int nargs) {
+    (void)p;
+    (void)nargs;
+    if (!vm->prof_live_armed)
+        return val_int(-1); /* 未武装（--profile / TA_PROF 都没设）：拒绝 */
+    if (!val_is_string(args[0]))
+        return val_int(-1);
+    prof_dump_snapshot(vm, val_get_string(args[0])->data);
+    return val_int(0);
+}
+
 static TaFunc vm_module_funcs[] = {{"time_ms", vm_time_ms_fn, 0},
                                    {"time_us", vm_time_us_fn, 0},
                                    {"get_arg", vm_get_arg_fn, 1},
+                                   {"prof_dump", vm_prof_dump_fn, 1},
                                    {"cfunc_index", vm_cfunc_index_fn, 1},
                                    {"is_builtin_module", vm_is_builtin_module_fn, 1},
                                    {"parse_source", vm_parse_source_fn, 1},
@@ -800,4 +816,4 @@ static TaFunc vm_module_funcs[] = {{"time_ms", vm_time_ms_fn, 0},
                                    {"free_tok_vec", vm_free_tok_vec_fn, 1},
                                    {NULL, NULL, 0}};
 
-void vm_register_vm_module(VM *vm) { vm_register_module(vm, "vm", vm_module_funcs, 11); }
+void vm_register_vm_module(VM *vm) { vm_register_module(vm, "vm", vm_module_funcs, 12); }
