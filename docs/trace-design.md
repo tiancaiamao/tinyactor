@@ -17,13 +17,15 @@ trace/log/metrics 统一为事件流的初衷在这里落地。
 trace.set_sink(path, count, size)   # 托管文件环，count×size = 全进程总预算
 trace.enable(selector) / disable(selector) / set(selectors) / is_enabled(selector)
 trace.dropped() -> Int              # 队列满丢弃的累计条数
-trace.flush()                       # 阻塞至队列排空 + fsync；测试断言与关停路径用
+trace.emit(payload_json)            # 业务事件入口（TA→C external fn）
+trace.flush()                       # 含批栅栏：各 worker 半满批入队 + 队列排空 + fsync
 ```
 
 - **runtime 默认关**：打开是应用的决定。关闭时 hook 是一次 TLS 空判分支，
   写者线程不存在（`set_sink` 时 lazy spawn）。
-- selector 语法与应用侧（ai6 `/set trace-events`）同一套：组名 + `组:事件`
-  微调。runtime 事件两组：`sched`（SPAWN/SEND/DIE/RUN/PARK）、`gc`。
+- selector 语法与应用侧（ai6 `/set trace-events`）同一套：组名或裸事件名
+  （`log:*` 动态名同 ai6），无事件级微调语法。runtime 事件两组：
+  `sched`（SPAWN/SEND/DIE/RUN/PARK）、`gc`——组级开关足够。
 - 事件目录仍只增不改：`SPAWN(parent, child)` / `SEND(from, to)` /
   `DIE(pid, reason)` / `RUN(pid, dur_ns)` / `PARK(pid)` /
   `GC(pid, live_bytes, dur_ns)`。
@@ -31,16 +33,21 @@ trace.flush()                       # 阻塞至队列排空 + fsync；测试断�
 ## 形态
 
 - **单写者线程 + 全进程一条文件环**（Erlang port 的忠实翻译：单点序列化
-  在 C 层，不是 actor）。worker 在 TLS 批缓冲攒事件，批满 memcpy 进有界
-  SPSC 队列；写者线程排空、写盘、管轮换。开销与 worker 数无关。
-- **丢弃语义**：队列按**字节**限流（业务事件一条可到 KB 级）。满则丢弃并
-  计数，写者恢复时先补一条 drop-marker 记录——丢点显式可见（对应 Erlang
-  的 `{trace_status, dropping}`），不给热路径加锁。
-- **文件格式**：每文件 64B 头（magic + 格式版本 + epoch/mono 时间锚点 +
-  文件序号），记录为 `ts(8B) + kind(1B) + len(2B) + payload(len)` 信封。
-  runtime 六类事件 payload 固定 12B（热路径零分配不变）；业务事件 payload
+  在 C 层，不是 actor）。worker 在 TLS 批缓冲攒事件，批满 memcpy 进队列——
+  生产者是全部 worker、消费者是写者线程（MPSC 拓扑），实现取每 worker 一条
+  有界 SPSC 队列、写者轮询，回避无锁 MPSC 的复杂度；全局字节预算以原子
+  计数判定，满则丢弃并计数，写者恢复时先补一条 drop-marker 记录——丢点
+  显式可见（对应 Erlang 的 `{trace_status, dropping}`），不给热路径加锁。
+  `flush()` 必须含批栅栏：先令各 worker 推出半满批，再排空全部队列并
+  fsync——否则测试断言/关停时其它 worker 批缓冲里的尾批会漏，确定性
+  不成立。开销与 worker 数无关。
+- **文件格式**：每文件自描述头（magic + 格式版本 + epoch/mono 时间锚点 +
+  文件序号），记录为定长信封（时间戳 + kind + 长度字段）+ payload。
+  runtime 六类事件 payload 定长（热路径零分配不变）；业务事件 payload
   是一个 JSON 对象（`{name, phase, cat, fields}`），解码器只认识信封，
-  payload 对它不透明——解码器永远不为业务词汇改版。
+  payload 对它不透明——解码器永远不为业务词汇改版。信封宽度与超限策略
+  （单条超过队列容量的记录整条丢弃并计数）由实现定，字节布局以
+  `src/trace.c` 与 `tools/trace_decode` 为准。
 - **`List(TraceEvent)` 不跨 C→TA 边界**：热路径红线，不变。
 
 ## 删除清单
@@ -87,6 +94,7 @@ Chrome trace。
 - `set_sink`/`enable` 之前的事件不记录（默认关的直接后果；应用应在启动
   早期打开）。
 - 硬崩（abort 类）时已写入磁盘的部分天然保留——旧 RAM ring 全丢的问题
-  消失；丢弃队列中未落盘的事件仍会丢（drop-marker 可见）。
+  消失；但队列与 TLS 批缓冲内未落盘的事件**静默丢失、无 drop-marker**
+  （marker 只覆盖队列满丢弃——abort 后写者线程也不存在了，没人补写）。
 - 单点序列化不解决事件乱序：到达序 ≠ 因果序（RUN 的 ts 记在 run 结束
   时刻），读侧按 ts 归并，诊断允许局部乱序。
