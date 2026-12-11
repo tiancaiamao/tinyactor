@@ -261,12 +261,13 @@ fn main() {
 ### 5.2 ADT 声明
 
 ```ta
-type Color { Red; Green; Blue }
-type Option { None; Some(value) }
+type Color { Red, Green, Blue }
+type Option { None, Some(value) }
 type Rat { R(num : Int, den : Int) }      // 标签字段（可选）
 ```
 
-- 变体之间用 `;` 分隔，可换行，末项 `;` 可省
+- 变体之间用 `,` 分隔，可换行，尾逗号一律允许（与其余列表同一口径）；
+  老写法的 `;` 分隔继续接受；变体名必须是 ident
 - 零参变体的值就是符号（`Red` → `'Red`）；带参变体的值是**定长扁平 tuple**
   （`Some(42)` 第 0 槽是符号 `'Some`，其余是字段）
 - **字段可以带标签**（`R(num : Int, …)`）：调用处可按名传参、顺序任意、

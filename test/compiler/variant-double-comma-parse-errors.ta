@@ -1,0 +1,8 @@
+// variant-double-comma-parse-errors.ta — 连续逗号不是合法分隔（issue #607）。
+// 每一项之后只跳一个可选逗号（与变体字段/类型参数/调用参数同一惯用法），
+// `A,,B` 的第二个逗号落在变体名位置，必须报 parse error，不能静默吞掉。
+// 本文件必须被 parser 拒绝。
+type P { A,,B }
+
+fn main() { print(1) }
+// expect: parse error: expected a variant name (identifier)

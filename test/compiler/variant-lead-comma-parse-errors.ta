@@ -1,0 +1,7 @@
+// variant-lead-comma-parse-errors.ta — 打头的逗号不是分隔符（issue #607）。
+// 逗号分隔与尾逗号在变体列表里合法，但 `type P { , }` 里逗号后面没有变体名，
+// 必须报 parse error，不能造出叫 `,` 的假 variant。本文件必须被 parser 拒绝。
+type P { , }
+
+fn main() { print(1) }
+// expect: parse error: expected a variant name (identifier)
