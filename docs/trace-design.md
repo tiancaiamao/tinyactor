@@ -17,6 +17,7 @@ trace/log/metrics 统一为事件流的初衷在这里落地。
 trace.set_sink(path, count, size)   # 托管文件环，count×size = 全进程总预算
 trace.enable(selector) / disable(selector) / set(selectors) / is_enabled(selector)
 trace.dropped() -> Int              # 队列满丢弃的累计条数
+trace.flush()                       # 阻塞至队列排空 + fsync；测试断言与关停路径用
 ```
 
 - **runtime 默认关**：打开是应用的决定。关闭时 hook 是一次 TLS 空判分支，
