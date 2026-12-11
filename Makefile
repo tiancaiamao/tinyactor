@@ -206,6 +206,9 @@ else
 UNDEF_OK = -undefined dynamic_lookup
 endif
 
+tools/trace_decode: tools/trace_decode.c
+	$(CC) $(WARN_FLAGS) -O2 -o $@ $<
+
 # ============================================================
 # Per-variant module flags: a module dylib's flags follow its TARGET
 # filename suffix, never the ambient configuration (#415 flag-mix).
@@ -238,6 +241,8 @@ lib/%_tsan.$(HTTP_EXT): MOD_LDLIBS := $(TSAN_LDFLAGS)
 # every ambient configuration — previously only a COV=1 build got this.
 lib/%_cov.$(HTTP_EXT): MOD_CFLAGS := $(MOD_BASEFLAGS) -O2 -DTA_MOD_TAG=cov
 lib/%_cov.$(HTTP_EXT): MOD_LDLIBS :=
+
+TR_DECODE := tools/trace_decode
 
 SRC     = src/val.c src/vm.c src/builtin.c src/scheduler.c src/gc.c src/resource.c src/api.c src/prof.c src/trace.c src/main.c
 OBJ     = $(SRC:src/%.c=$(OBJ_DIR)/%.o)
@@ -673,7 +678,7 @@ benchmark-clean:
 # 的第一个 sexp.* 调用就 fatal（`cannot load C module 'sexp' from
 # lib/sexp.so: <dlerror>`，见 main.c find_cfunc_autoload）——以前是静默压 nil，劣化成无限分配（arena exhausted abort）
 # 或符号表缺项（undefined: null?）。
-TEST_DEPS = tinyactor vendor $(DRIVER_DEPS) lib/bootstrap.tabc $(DEMO_MODS) $(MATH_MODS) $(TIME_MODS) $(BUFFER_MODS) $(PROCESS_MODS) $(ENCODING_MODS) $(RANDOM_MODS) $(TLS_MODS) $(SHA256_MODS) $(NET_MODS) $(IO_MODS) $(TIMER_MODS) $(COV_MODS) $(INT_MODS) $(FLOAT_MODS)
+TEST_DEPS = tinyactor vendor $(TR_DECODE) $(DRIVER_DEPS) lib/bootstrap.tabc $(DEMO_MODS) $(MATH_MODS) $(TIME_MODS) $(BUFFER_MODS) $(PROCESS_MODS) $(ENCODING_MODS) $(RANDOM_MODS) $(TLS_MODS) $(SHA256_MODS) $(NET_MODS) $(IO_MODS) $(TIMER_MODS) $(COV_MODS) $(INT_MODS) $(FLOAT_MODS)
 
 test-basic: $(TEST_DEPS)
 	@bash test/run_basic_tests.sh

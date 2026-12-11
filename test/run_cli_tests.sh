@@ -192,13 +192,14 @@ compile_lisp "$WORK/prof.ta" "$WORK/prof.tabc"
 [ -s "$WORK/prof.tabc" ] || { echo "CLI TEST FAIL: lisp compile produced no bytecode" >&2; exit 1; }
 echo "ok lisp backend compile"
 
-# Flight recorder smoke test: TA_TRACE=1 must produce a perfetto jsonl
-# dump covering the whole event catalog (src/trace.c). The program forces
-# every kind: spawn + send (actor round trip), churn (GC pressure → gc
-# events), a crashing actor (die), park (recv). Dump lands via atexit at
-# process exit.
-mkdir -p "$WORK/tracedir"
-cat > "$WORK/trace_smoke.ta" <<'EOF'
+# Trace sink smoke: the unified sink must be opt-in, stream runtime + business
+# events into a file ring, expose drop accounting and decode to jsonl / Perfetto.
+# NWORKERS=4 covers per-worker SPSC queues and single-writer merging.
+# One sink per VM: each phase is a separate run (no sink replacement).
+cat > "$WORK/trace_runtime.ta" <<'EOF'
+import "tinyactor:lib/trace"
+import "tinyactor:lib/vm"
+
 fn churn(n, acc) {
   if n <= 0 { acc } else { churn(n - 1, cons(n, acc)) }
 }
@@ -208,34 +209,222 @@ fn worker(dst) {
 }
 fn crasher() { 1 / 0 }
 fn main() {
-  let me = self()
-  let w = spawn(fn { worker(me) })
-  let _ = spawn(fn { crasher() })
-  send(w, 1)
-  let _ = recv()
-  let _ = recv_after(500)
-  print("done")
+  if trace.set_sink(vm.get_arg(0), 2, 4096) != 0 {
+    print("sink open failed")
+  } else {
+    let _ = trace.set(cons("sched", cons("gc", nil)))
+    if trace.is_enabled("sched") && trace.is_enabled("gc") {
+      print("groups ok")
+    } else { print("groups bad") }
+    let _ = trace.set(cons("gc", nil))
+    if !trace.is_enabled("sched") && trace.is_enabled("gc") {
+      print("set replaces")
+    } else { print("set ors") }
+    let _ = trace.set(cons("all", nil))
+    if trace.is_enabled("sched") && trace.is_enabled("gc") {
+      print("all ok")
+    } else { print("all bad") }
+    let _ = trace.set(cons("sched", cons("gc", nil)))
+    let me = self()
+    let w = spawn(fn { worker(me) })
+    let _ = spawn(fn { crasher() })
+    send(w, 1)
+    let _ = recv()
+    let _ = recv_after(500)
+    print(trace.flush())
+    print("done")
+  }
 }
 EOF
-compile_lisp "$WORK/trace_smoke.ta" "$WORK/trace_smoke.tabc"
-# NWORKERS=4：覆盖 per-worker ring 的 bind 与多 ring 合并排序（review #604
-# P1 教训：只跑单 worker 时 trace_pool_alloc 时序 bug 完全不可见）。tid
-# 分布由调度决定，不断言具体归属。
-NWORKERS=4 TA_TRACE=1 TA_TRACE_DUMP_DIR="$WORK/tracedir" "$TAVM" "$WORK/trace_smoke.tabc" >"$WORK/trace_smoke.out" 2>&1
-grep -Fq "done" "$WORK/trace_smoke.out" || {
-    echo "CLI TEST FAIL: trace smoke run failed" >&2
-    cat "$WORK/trace_smoke.out" >&2
-    exit 1
+cat > "$WORK/trace_biz.ta" <<'EOF'
+import "tinyactor:lib/trace"
+import "tinyactor:lib/vm"
+
+fn emit_many(n) {
+  if n <= 0 { nil } else {
+    let _ = trace.emit("{\"name\":\"turn\",\"phase\":\"X\",\"cat\":\"biz\",\"fields\":{}}")
+    emit_many(n - 1)
+  }
 }
-[ -s "$WORK/tracedir/trace.jsonl" ] || { echo "CLI TEST FAIL: no trace dump produced" >&2; exit 1; }
-for kind in spawn send run park die gc; do
-    grep -q "\"name\":\"$kind\"" "$WORK/tracedir/trace.jsonl" || {
-        echo "CLI TEST FAIL: trace dump missing '$kind' event" >&2
+fn main() {
+  if trace.set_sink(vm.get_arg(0), 2, 4096) != 0 {
+    print("sink open failed")
+  } else {
+    let _ = emit_many(200)
+    print(trace.flush())
+    print("done")
+  }
+}
+EOF
+cat > "$WORK/trace_drop.ta" <<'EOF'
+import "tinyactor:lib/trace"
+import "tinyactor:lib/vm"
+
+fn pad(n, acc) {
+  if n <= 0 { acc } else { pad(n - 1, acc <> "xxxxxxxxxx") }
+}
+fn main() {
+  let small = trace.set_sink(vm.get_arg(0), 1, 80)
+  if small == 0 {
+    print("bad sink accepted")
+  } else { print("bad sink rejected") }
+  if trace.set_sink(vm.get_arg(0), 1, 1024) != 0 {
+
+    print("sink open failed")
+  } else {
+    let big = "{\"name\":\"big\",\"phase\":\"X\",\"cat\":\"biz\",\"fields\":{\"x\":\"" <> pad(100, "") <> "\"}}"
+    let _ = trace.emit(big)
+    print(trace.flush())
+    print(trace.dropped())
+    print("done")
+  }
+}
+EOF
+cat > "$WORK/trace_queue.ta" <<'EOF'
+import "tinyactor:lib/trace"
+import "tinyactor:lib/vm"
+
+fn emit_many(n) {
+  if n <= 0 { nil } else {
+    let _ = trace.emit("{\"name\":\"wrap\",\"phase\":\"i\",\"cat\":\"biz\",\"fields\":{}}")
+    emit_many(n - 1)
+  }
+}
+fn main() {
+  if trace.set_sink(vm.get_arg(0), 4, 1048576) != 0 {
+    print("sink open failed")
+  } else {
+        let _ = emit_many(1200)
+    print(trace.flush())
+    print("done")
+  }
+}
+EOF
+cat > "$WORK/trace_flush.ta" <<'EOF'
+import "tinyactor:lib/trace"
+import "tinyactor:lib/vm"
+
+fn emit_many(n) {
+  if n <= 0 { nil } else {
+    let _ = trace.emit("{\"name\":\"flush\",\"phase\":\"i\",\"cat\":\"biz\",\"fields\":{}}")
+    emit_many(n - 1)
+  }
+}
+fn main() {
+  if trace.set_sink(vm.get_arg(0), 1, 1048576) != 0 {
+    print("sink open failed")
+  } else {
+    let _ = emit_many(200)
+    print(trace.flush())
+    print("done")
+  }
+}
+EOF
+mkdir -p "$WORK/tracedir" "$WORK/tracebiz" "$WORK/tracedrop" "$WORK/tracewrap" "$WORK/traceflush"
+for phase in runtime biz drop queue flush; do
+    compile_lisp "$WORK/trace_$phase.ta" "$WORK/trace_$phase.tabc"
+    case "$phase" in
+        runtime) sink="$WORK/tracedir" ;;
+        biz)     sink="$WORK/tracebiz" ;;
+        drop)    sink="$WORK/tracedrop" ;;
+        queue)   sink="$WORK/tracewrap" ;;
+        flush)   sink="$WORK/traceflush" ;;
+    esac
+    NWORKERS=4 "$TAVM" "$WORK/trace_$phase.tabc" "$sink" >"$WORK/trace_$phase.out" 2>&1
+    grep -Fq "done" "$WORK/trace_$phase.out" || {
+        echo "CLI TEST FAIL: trace $phase run failed" >&2
+        cat "$WORK/trace_$phase.out" >&2
         exit 1
     }
 done
-echo "ok flight recorder dump"
+# Runtime catalog: six kinds in one file ring, decoded across files.
+"$PROJECT_DIR/tools/trace_decode" "$WORK/tracedir"/trace-*.bin >"$WORK/trace.runtime.jsonl"
+for kind in spawn send run park die gc; do
+    grep -q "\"kind\":\"$kind\"" "$WORK/trace.runtime.jsonl" || {
+        echo "CLI TEST FAIL: decoded stream missing '$kind'" >&2
+        exit 1
+    }
+done
+grep -E '"kind":"(run|gc)"' "$WORK/trace.runtime.jsonl" | grep -qv '"c":2147483647' || {
+    echo "CLI TEST FAIL: RUN/GC duration was clamped" >&2
+    exit 1
+}
+for marker in "groups ok" "set replaces" "all ok"; do
+    grep -Fq "$marker" "$WORK/trace_runtime.out" || {
+        echo "CLI TEST FAIL: selector check missing '$marker'" >&2
+        exit 1
+    }
+done
+# Business events wrap a 2 × 4096 file ring; decode both jsonl and Perfetto.
+[ "$(find "$WORK/tracebiz" -name 'trace-*.bin' | wc -l | tr -d ' ')" = "2" ] || {
+    echo "CLI TEST FAIL: file ring did not wrap" >&2
+    exit 1
+}
+"$PROJECT_DIR/tools/trace_decode" "$WORK/tracebiz"/trace-*.bin >"$WORK/trace.jsonl"
+grep -q '"kind":"business"' "$WORK/trace.jsonl" || {
+    echo "CLI TEST FAIL: decoded stream missing 'business'" >&2
+    exit 1
+}
+"$PROJECT_DIR/tools/trace_decode" --perfetto "$WORK/tracebiz"/trace-*.bin >"$WORK/trace.perfetto.json"
+grep -q '^{"traceEvents":\[' "$WORK/trace.perfetto.json" || {
+    echo "CLI TEST FAIL: perfetto wrapper missing" >&2
+    exit 1
+}
+grep -q '"name":"turn"' "$WORK/trace.perfetto.json" || {
+    echo "CLI TEST FAIL: perfetto lost business name" >&2
+    exit 1
+}
+# Queue ring wraps at 64 KiB. A tight emit loop can outrun the writer, so
+# bounded-queue drops are expected; what matters is that records crossing the
+# boundary stay intact (decoder parses them all) and drops are visible.
 
+"$PROJECT_DIR/tools/trace_decode" "$WORK/tracewrap"/trace-*.bin >"$WORK/trace.queue.jsonl"
+wrap_count="$(grep -c '"name":"wrap"' "$WORK/trace.queue.jsonl" || true)"
+[ "$wrap_count" -ge 900 ] || {
+    echo "CLI TEST FAIL: queue ring wrap lost records ($wrap_count/1200)" >&2
+    exit 1
+}
+
+# Small burst fits the queue; flush() must drain every record exactly once.
+"$PROJECT_DIR/tools/trace_decode" "$WORK/traceflush"/trace-*.bin >"$WORK/trace.flush.jsonl"
+flush_count="$(grep -c '"name":"flush"' "$WORK/trace.flush.jsonl" || true)"
+[ "$flush_count" -eq 200 ] || {
+    echo "CLI TEST FAIL: flush lost records ($flush_count/200)" >&2
+    exit 1
+}
+
+# Oversize emit is accounted and visible as a DROP record.
+"$PROJECT_DIR/tools/trace_decode" "$WORK/tracedrop"/trace-*.bin >"$WORK/trace.drop.jsonl"
+grep -q '"kind":"drop"' "$WORK/trace.drop.jsonl" || {
+    echo "CLI TEST FAIL: oversized emit did not produce a drop marker" >&2
+    exit 1
+}
+grep -Fq "bad sink rejected" "$WORK/trace_drop.out" || {
+    echo "CLI TEST FAIL: tiny sink size was accepted" >&2
+    exit 1
+}
+drops="$(grep -E '^[0-9]+$' "$WORK/trace_drop.out" | tail -1 || true)"
+[ "${drops:-0}" -gt 0 ] || {
+    echo "CLI TEST FAIL: dropped() did not account for oversized emit" >&2
+    exit 1
+}
+# Default off: no set_sink means no files, no writer thread.
+cat > "$WORK/trace_off.ta" <<'EOF'
+import "tinyactor:lib/trace"
+fn main() {
+  let _ = trace.emit("{\"name\":\"off\",\"phase\":\"i\",\"cat\":\"biz\",\"fields\":{}}")
+  print("off done")
+}
+EOF
+compile_lisp "$WORK/trace_off.ta" "$WORK/trace_off.tabc"
+mkdir -p "$WORK/traceoff"
+(cd "$WORK/traceoff" && "$TAVM" "$WORK/trace_off.tabc") >"$WORK/trace_off.out" 2>&1
+grep -Fq "off done" "$WORK/trace_off.out" || { echo "CLI TEST FAIL: off run failed" >&2; exit 1; }
+[ -z "$(find "$WORK/traceoff" -type f)" ] || {
+    echo "CLI TEST FAIL: trace default-on regression" >&2
+    exit 1
+}
+echo "ok trace sink"
 # Sig cache: a module name carrying both ':' and '/' must produce a flat
 # .sig filename. The second compile must hit (no rewrite), and a cache dir
 # that cannot be created must fail loudly instead of silently skipping the

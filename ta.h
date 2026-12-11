@@ -33,7 +33,7 @@
  * 的产物由不同工具在不同时间生成（cc 编 .so，TA 编译器出 .tabc），陈旧与否
  * 也不同步，所以不共用一个计数器：加一条 opcode 会同时撞两把（指令集变了，
  * 图像编码也变了），改一个模块可见的结构体只撞这把。 */
-#define TA_ABI_VERSION 4
+#define TA_ABI_VERSION 5
 
 __attribute__((weak)) int ta_abi_version(void) { return TA_ABI_VERSION; }
 
@@ -563,8 +563,9 @@ typedef struct {
     int cap;
 } NameHash;
 
-/* flight recorder 的 ring（src/trace.c 定义本体）；VM 只持 opaque 指针 */
-typedef struct TraceRing TraceRing;
+/* trace sink（src/trace.c 定义本体）；VM 只持 opaque 指针 */
+typedef struct TraceQueue TraceQueue;
+typedef struct TraceSink TraceSink;
 
 struct VM {
     Proc **procs;
@@ -646,11 +647,12 @@ struct VM {
     int host_mod_count;
 
     /* Threading infrastructure */
-    /* Flight recorder（TA_TRACE=1，src/trace.c）：per-worker SPSC ring，
-     * vm_run 时按 worker 数惰性分配；off 时全 NULL/0，hook 是 TLS 空判。 */
-    TraceRing **trace_rings;
-    int trace_rings_count;
-    atomic_int trace_dump_req; /* SIGUSR1 置位，worker_loop 轮询消费 */
+    /* Trace sink（src/trace.c）：每 worker 一条 SPSC 字节队列，vm_run
+     * 起线程前分配；sink 由 TA 显式 set_sink 打开（默认 NULL = 关闭）。
+     * 热路径只经 TLS 队列指针 + queue->sink 空判，不碰 VM。 */
+    TraceQueue **trace_queues;
+    int trace_queues_count;
+    TraceSink *trace_sink;
     atomic_int active_procs;
     atomic_int recv_armed; /* procs with an armed recv_after() deadline;
                               lets deadline scans skip entirely when 0 */
@@ -862,22 +864,21 @@ void prof_collect(VM *vm, Proc *p, uint64_t dt_ns);
 uint64_t prof_now_ns(void);
 
 /* ============================================================
- * flight recorder (src/trace.c) — TA_TRACE=1 开启
+ * trace sink (src/trace.c) — 默认关，TA 侧 trace.set_sink 显式打开
  *
  * 事件目录（ABI：事件名与参数语义是消费脚本的契约，只增不改）：
  *   SPAWN(parent, child)  SEND(from, to)  DIE(pid, reason_sym|-1)
  *   RUN(pid, dur_ns)      PARK(pid)       GC(pid, live_bytes, dur_ns)
  *
- * dump：SIGUSR1 请求（worker_loop 轮询消费）或 vm_free / atexit 兜底，
- * perfetto jsonl 到 $TA_TRACE_DUMP_DIR/trace.jsonl（未设则 stderr）。
- * hook 全部不持锁：TLS gate 关闭时是一次空判分支。
+ * 全进程一条文件环，单写者线程落盘；每 worker 一条 SPSC 字节队列，
+ * 全局字节预算满则丢弃并记数（写者补一条 drop-marker）。
+ * hook 不持锁：TLS gate 关闭时是一次空判分支。
+ * 二进制布局见 src/trace.c 头注释，解码见 tools/trace_decode.c。
  * ============================================================ */
 void trace_init(VM *vm);
 void trace_pool_alloc(VM *vm, int count);
 void trace_bind(VM *vm, int idx);
-void trace_dump(VM *vm);
 void trace_free(VM *vm);
-void trace_atexit_dump(void);
 void trace_spawn(int parent, int child);
 void trace_send(int from, int to);
 void trace_die(int pid, int reason);
@@ -885,6 +886,7 @@ void trace_park(int pid);
 int64_t trace_now(void);
 void trace_run_end(int pid, int64_t t0);
 void trace_gc(int pid, int live, int64_t t0);
+void vm_register_trace_module(VM *vm); /* static host module "trace" */
 
 /* debug */
 void print_val(VM *vm, Val v);

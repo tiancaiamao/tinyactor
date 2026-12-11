@@ -4,6 +4,7 @@
 .pge/*
 tavm
 tavm_debug*
+tools/trace_decode
 tavm_asan
 tavm_tsan
 tac_smoke
