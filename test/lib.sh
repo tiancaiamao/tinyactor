@@ -44,6 +44,9 @@ PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 # 进程组由谁创建（按平台二选一，都是"新会话"，顺带免疫 SIGTTIN/TTOU）：
 #   - Linux:  setsid（util-linux）
 #   - macOS:  /usr/bin/perl 的 POSIX::setsid（macOS 不带 setsid）
+# 能力边界：组 kill 只能收回"组成员"。被测进程若自己调 setsid() 建新会话
+# 即逃出本组，TERM/KILL 收不到它——此时收尾校验看到组已空，不会有
+# WARNING。"不留孤儿"是对本组内进程树的承诺，不是对任意后代的无条件承诺。
 # 计时器统一用 bash 轮询：GNU timeout / gtimeout / 纯 bash 三条旧路径收敛成
 # 这一份实现——超时语义只有一处，不存在平台漂移。退出码语义与 GNU timeout
 # 一致：超时 124，否则命令自身状态（含 128+sig 的信号死亡传播，crash 测试
@@ -68,6 +71,9 @@ _spawn_session_leader() {
 
 # run_with_timeout <secs> <cmd...>
 #   副作用：RUN_TIMEOUT_LAST_PGID 记录本次进程组，供收尾校验/测试断言用。
+#   契约：fd8（stdin 保存）/fd9（stderr 保存）是本函数的实现细节，意味着
+#   同一 shell 内不得并发调用 run_with_timeout——今天所有入口都满足：
+#   pool worker 是独立子进程，fd 天然隔离。
 run_with_timeout() {
   local secs=$1; shift
   # 非交互 bash 会把后台 job 的 stdin 接到 /dev/null；fd 0 是管道时
@@ -86,18 +92,17 @@ run_with_timeout() {
   # 真正的错误不吞。（通告是 bash 在轮询途中异步收割 job 时打的，光给
   # wait 加 2>/dev/null 压不住。）
   exec 9>&2 2>/dev/null
-  # 计时轮询是 1s 粒度：超时预算本身是 60s 级，不差这 1 秒
-  local waited=0
-  while kill -0 "$pgid" 2>/dev/null; do
-    if [ "$waited" -ge "$secs" ]; then
-      break
-    fi
-    sleep 1
-    waited=$((waited + 1))
+  # 计时轮询 0.1s 粒度，且 sleep 放在"先查活"之后：快速用例（毫秒级结束）
+  # 直接穿过循环，不吃固定开销；预算误差也就一个间隔量级，不会取整到 1s
+  local max_ticks=$((secs * 10))
+  local ticks=0
+  while kill -0 "$pgid" 2>/dev/null && [ "$ticks" -lt "$max_ticks" ]; do
+    sleep 0.1
+    ticks=$((ticks + 1))
   done
   exec 2>&9 9>&-
 
-  if [ "$waited" -lt "$secs" ]; then
+  if [ "$ticks" -lt "$max_ticks" ]; then
     # 命令自己退了（含信号死亡）：状态码透传，128+sig 语义与 GNU timeout 一致
     wait "$pgid" 2>/dev/null
     return $?
@@ -238,7 +243,7 @@ run_test() {
   # it for an inherently slower phase without touching this loop. The loop
   # still retries on 124, so a genuine hang costs max_attempts × TEST_TIMEOUT.
   local timeout_secs="$TEST_TIMEOUT"
-    for ((attempt=1; attempt<=max_attempts; attempt++)); do
+  for ((attempt=1; attempt<=max_attempts; attempt++)); do
     run_with_timeout "$timeout_secs" bash -c "cd '$PROJECT_DIR' && $env_prefix '$TINYACTOR' run '$file'" >"$log" 2>&1
     run_status=$?
     exit_code=$run_status
