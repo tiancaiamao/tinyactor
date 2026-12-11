@@ -1,352 +1,682 @@
-/* trace.c — VM flight recorder（TA_TRACE=1 开启）
+/* trace.c — 统一事件流 sink（默认关，TA 侧 trace.set_sink 显式打开）
  *
- * 动机（#472 复盘）：「runtime 里发生了什么」此前没有出口——GC 停顿、
- * actor 调度片、消息流、崩溃都只有 stderr 断面。本文件是进程内环形缓冲：
- * 关闭时 hook 是一次 TLS 空判分支，零分配零输出；开启后每 worker 一条
- * 定长 SPSC ring，满则覆盖，内存有界（默认 6.3 MiB/worker）。dump 为
- * {"traceEvents":[...]} 包装的 Chrome trace JSON（trace_processor 不认 NDJSON，
- * 一行一事件会被静默吞成 0 事件），与业务 trace（ai6）同一 viewer。
+ * 设计见 docs/trace-design.md。形态抄 Erlang trace_port(file,{wrap,...})：
+ * 全进程一条文件环 + 单写者线程（C 层，不是 actor）。业务事件与 runtime
+ * 六类事件共用同一 sink；runtime 事件 payload 定长 12B，热路径零分配。
  *
- * 事件目录（ABI：事件名与参数语义是消费脚本的契约，只增不改）：
- *   SPAWN(parent, child)   SEND(from, to)   DIE(pid, reason_sym|-1)
- *   RUN(pid, dur_ns)       PARK(pid)        GC(pid, live_bytes, dur_ns)
+ * 字节布局（tools/trace_decode.c 按此解码；改这里必须同步改解码器）：
  *
- * 并发模型：每 worker 一条 ring，写者唯一（本 worker 线程），寻址走
- * _Thread_local ring 指针 —— 记录路径无锁、无共享原子（仅单写者发布序）。
- * dump 与写并发：slot 带 1 字节世代号做 seqlock，读者世代不符即跳过该
- * 事件（撕裂容忍是明确的取舍：诊断采样允许丢点，不允许加锁到热路径）。
+ *   文件头 64B（每个文件都写）:
+ *     0  8  magic "TATRACE1"            （无 NUL）
+ *     8  4  uint32 LE  format version = 1
+ *     12 4  uint32 LE  header size = 64
+ *     16 8  int64  LE  epoch ns   (CLOCK_REALTIME, set_sink 时刻)
+ *     24 8  int64  LE  mono ns    (CLOCK_MONOTONIC, set_sink 时刻)
+ *     32 8  uint64 LE  file seq
+ *     40 24 reserved (zero)
  *
- * 已知边界：entry proc 的 spawn 发生在 worker 池启动前（main.c），不记录；
- * abort() 类硬崩（arena exhausted）进程直接死，atexit 不跑，无 dump。
+ *   记录 = 16B 信封 + payload（小端）:
+ *     0  8  int64  LE  ts ns（相对文件头 mono 锚点）
+ *     8  4  uint32 LE  payload 字节数
+ *     12 2  uint16 LE  kind
+ *     14 2  uint16 LE  reserved
+ *     16 .. payload
+ *
+ *   kind: 1 SPAWN(parent,child)  2 SEND(from,to)  3 DIE(pid,reason)
+ *         4 RUN(pid,_,dur_ns)   5 PARK(pid)      6 GC(pid,live,dur_ns)
+ *         7 BUSINESS(原始 JSON 字符串)  8 DROP(delta,0,0)
+ *   runtime / drop payload = 3 × int32 LE = 12B；BUSINESS payload  opaque。
+ *   kind = 0 是队列环形边界的 skip 记录（payload 是 pad-16 字节），不入文件。
+ *
+ * 并发：每 worker 一条有界 SPSC 字节队列（生产者 = 该 worker，消费者 =
+ * 唯一写者线程），全进程 inflight 字节数以 CAS 限流；满则丢弃 + 计数，
+ * 写者恢复时补一条 DROP 记录。热路径不持锁；flush 是 condvar 握手，
+ * 排空所有队列后 fsync（只给测试断言 / 关停路径用）。
  */
-#include <signal.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "ta.h"
 
-#define TRACE_RING_CAP (1u << 18) /* 262144 事件 × 24B = 6.3 MiB / worker */
+#define TRACE_MAGIC "TATRACE1"
+#define TRACE_VERSION 1u
+#define TRACE_HEADER 64u
+#define TRACE_REC_HDR 16u
+#define TRACE_RUNTIME_PAYLOAD 12u
+#define TRACE_DEFAULT_COUNT 4
+#define TRACE_DEFAULT_SIZE (1u << 20) /* 4 × 1 MiB 总预算 */
+#define TRACE_QUEUE_CAP (1u << 16)    /* 每 worker 64 KiB 字节环 */
 
-enum {
-    EV_SPAWN,
-    EV_SEND,
-    EV_DIE,
-    EV_RUN,
-    EV_PARK,
-    EV_GC,
-};
+typedef enum {
+    TR_SPAWN = 1,
+    TR_SEND,
+    TR_DIE,
+    TR_RUN,
+    TR_PARK,
+    TR_GC,
+    TR_BIZ,
+    TR_DROP,
+} TraceKind;
 
-typedef struct {
-    int64_t ts; /* 相对纪元（trace_init 时刻）的 ns */
-    int32_t a, b, c;
-    uint8_t kind;
-    _Atomic uint8_t gen; /* = 绝对序号 / cap（mod 256），seqlock 读校验 */
-    uint16_t pad;
-} TraceEv; /* 24B */
+enum { TR_GROUP_SCHED = 1, TR_GROUP_GC = 2, TR_GROUP_ALL = 3 };
 
-struct TraceRing {
-    _Atomic uint64_t n; /* 已写入事件总数（唯一写者递增） */
+struct TraceQueue {
+    _Atomic uint64_t claim;     /* 生产者预留到的字节位置 */
+    _Atomic uint64_t published; /* 写完 payload 后 release，写者 consume */
+    _Atomic uint64_t tail;      /* 写者推进 */
+    _Atomic(TraceSink *) sink;  /* NULL = 未打开；热路径一次空判 */
     uint32_t cap;
-    TraceEv *ev;
-    int64_t t0;
+    unsigned char *buf;
 };
 
-/* 单 VM per 进程（tavm / C 宿主都只建一个 VM）。signal handler 与 atexit
- * 需要脱离调用链拿到 VM —— 与 lib/cov.c 的 atexit 同款取舍。 */
-static struct {
-    VM *vm;
-    int64_t t0;
-    int dumped;
-} g_trace;
+struct TraceSink {
+    char *dir;
+    int count;
+    uint64_t file_size;
+    FILE *f;
+    char *fname;
+    uint64_t seq, file_bytes;
+    int64_t epoch_ns, mono_ns;
+    int64_t budget, max_payload;
+    _Atomic unsigned groups;
+    _Atomic uint64_t dropped, reported;
+    _Atomic int64_t inflight;
+    _Atomic int stop, flush_req;
+    _Atomic uint64_t flush_seq, flush_done;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    pthread_t writer;
+    int writer_started;
+    TraceQueue **queues;
+    int nqueues;
+};
 
-static _Thread_local TraceRing *tls_ring;
+static _Thread_local TraceQueue *tls_queue;
 
-#ifdef SIGUSR1
-static void trace_sigusr1(int sig) {
-    (void)sig;
-    /* TA_TRACE 未设时 g_trace.vm 为 NULL，判空 no-op —— handler 无条件注册
-     * （见 trace_init），不能在这里解引用空指针。 */
-    if (g_trace.vm)
-        atomic_store(&g_trace.vm->trace_dump_req, 1);
-}
-#endif
-
-void trace_atexit_dump(void);
-#ifdef SIGUSR1
-static void trace_sigusr1(int sig);
-#endif
-
-static int64_t mono_now_ns(void) {
+static int64_t mono_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
 }
 
-/* ---- 记录（热路径）---- */
+static int64_t real_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
 
-static void ev(TraceRing *r, int kind, int32_t a, int32_t b, int32_t c) {
-    uint64_t i = atomic_load_explicit(&r->n, memory_order_relaxed);
-    TraceEv *s = &r->ev[i % r->cap];
-    /* seqlock 写序：先失效（gen=0），再写 payload，最后发布新世代 ——
-     * 读者在 payload 写入中途只会看到 gen==0，不可能拿到半新半旧。 */
-    atomic_store_explicit(&s->gen, 0, memory_order_relaxed);
-    s->ts = mono_now_ns() - r->t0;
-    s->a = a;
-    s->b = b;
-    s->c = c;
-    s->kind = (uint8_t)kind;
-    atomic_store_explicit(&s->gen, (uint8_t)((i / r->cap) & 0xffu), memory_order_release);
-    atomic_store_explicit(&r->n, i + 1, memory_order_release);
+/* ---- 生产者热路径 ---- */
+
+static void enqueue(TraceSink *s, const void *payload, uint32_t len, TraceKind kind) {
+    uint32_t total = TRACE_REC_HDR + len;
+    if (len > s->max_payload) {
+        atomic_fetch_add_explicit(&s->dropped, 1, memory_order_relaxed);
+        return;
+    }
+    TraceQueue *q = tls_queue;
+    /* 跨环形边界：多留 pad 字节写一条 kind=0 的 skip，写者据此跳到边界。 */
+    int64_t reserve = total;
+    uint64_t h = atomic_load_explicit(&q->claim, memory_order_relaxed);
+    uint32_t off = (uint32_t)(h & (q->cap - 1));
+    if (off + total > q->cap)
+        reserve += q->cap - off;
+
+    int64_t n = atomic_load_explicit(&s->inflight, memory_order_relaxed);
+    for (;;) {
+        if (n + reserve > s->budget) {
+            atomic_fetch_add_explicit(&s->dropped, 1, memory_order_relaxed);
+            return;
+        }
+        if (atomic_compare_exchange_weak_explicit(&s->inflight, &n, n + reserve,
+                                                  memory_order_relaxed, memory_order_relaxed))
+            break;
+    }
+    for (;;) {
+        uint64_t tail = atomic_load_explicit(&q->tail, memory_order_acquire);
+        if (h - tail + (uint64_t)reserve > q->cap) {
+            atomic_fetch_sub_explicit(&s->inflight, reserve, memory_order_relaxed);
+            atomic_fetch_add_explicit(&s->dropped, 1, memory_order_relaxed);
+            return;
+        }
+        if (atomic_compare_exchange_weak_explicit(&q->claim, &h, h + (uint64_t)reserve,
+                                                  memory_order_relaxed, memory_order_relaxed))
+            break;
+    }
+
+    unsigned char *dst = q->buf + off;
+    if (reserve != (int64_t)total) {
+        uint32_t pad = (uint32_t)reserve - total;
+        if (pad >= TRACE_REC_HDR) {
+            unsigned char skip[TRACE_REC_HDR] = {0};
+            uint32_t skip_len = pad - TRACE_REC_HDR;
+            uint16_t k = 0;
+            memcpy(skip + 8, &skip_len, 4);
+            memcpy(skip + 12, &k, 2);
+            memcpy(dst, skip, TRACE_REC_HDR);
+        }
+        /* pad == cap - off：跳过尾部到环首，不能写到 buf+cap（越界）。 */
+        dst = q->buf;
+    }
+    int64_t ts = mono_ns() - s->mono_ns;
+    uint32_t plen = len;
+    uint16_t k = (uint16_t)kind, zero = 0;
+    memcpy(dst, &ts, 8);
+    memcpy(dst + 8, &plen, 4);
+    memcpy(dst + 12, &k, 2);
+    memcpy(dst + 14, &zero, 2);
+    if (len)
+        memcpy(dst + TRACE_REC_HDR, payload, len);
+    /* payload 写完才发布：写者 acquire 到这里就能安全 memcpy 整条记录。 */
+    atomic_store_explicit(&q->published, h + (uint64_t)reserve, memory_order_release);
+}
+
+static void emit_rec(TraceKind kind, const void *payload, uint32_t len, unsigned group) {
+    TraceQueue *q = tls_queue;
+    if (!q)
+        return;
+    TraceSink *s = atomic_load_explicit(&q->sink, memory_order_relaxed);
+    if (!s || (group && !(atomic_load_explicit(&s->groups, memory_order_relaxed) & group)))
+        return;
+    enqueue(s, payload, len, kind);
 }
 
 void trace_spawn(int parent, int child) {
-    TraceRing *r = tls_ring;
-    if (r)
-        ev(r, EV_SPAWN, parent, child, 0);
+    int32_t v[3] = {parent, child, 0};
+    emit_rec(TR_SPAWN, v, sizeof v, TR_GROUP_SCHED);
 }
 
 void trace_send(int from, int to) {
-    TraceRing *r = tls_ring;
-    if (r)
-        ev(r, EV_SEND, from, to, 0);
+    int32_t v[3] = {from, to, 0};
+    emit_rec(TR_SEND, v, sizeof v, TR_GROUP_SCHED);
 }
 
 void trace_die(int pid, int reason) {
-    TraceRing *r = tls_ring;
-    if (r)
-        ev(r, EV_DIE, pid, reason, 0);
+    int32_t v[3] = {pid, reason, 0};
+    emit_rec(TR_DIE, v, sizeof v, TR_GROUP_SCHED);
 }
 
 void trace_park(int pid) {
-    TraceRing *r = tls_ring;
-    if (r)
-        ev(r, EV_PARK, pid, 0, 0);
+    int32_t v[3] = {pid, 0, 0};
+    emit_rec(TR_PARK, v, sizeof v, TR_GROUP_SCHED);
 }
 
-/* t0 = 0 表示记录关闭（trace_now 返回 0），end/gc 相应跳过。 */
-int64_t trace_now(void) { return tls_ring ? mono_now_ns() : 0; }
+int64_t trace_now(void) {
+    TraceQueue *q = tls_queue;
+    if (!q)
+        return 0;
+    TraceSink *s = atomic_load_explicit(&q->sink, memory_order_relaxed);
+    return s ? mono_ns() - s->mono_ns : 0;
+}
 
-/* 时长字段是 int32 ns（>2.1s 截为 INT32_MAX，不回绕成负数）。 */
-static int32_t dur_ns(int64_t t0) {
-    int64_t d = mono_now_ns() - t0;
+/* t0 = 0 表示 trace_now 记录关闭时（sink 未开）的跳过哨兵。
+ * trace_now 与这里都用相对 sink 锚点的时钟，不能混用绝对 mono_ns。 */
+static int32_t elapsed_ns(int64_t t0) {
+    int64_t d = trace_now() - t0;
+    if (d < 0)
+        d = 0;
     return d > INT32_MAX ? INT32_MAX : (int32_t)d;
 }
 
 void trace_run_end(int pid, int64_t t0) {
-    TraceRing *r = tls_ring;
-    if (r && t0)
-        ev(r, EV_RUN, pid, 0, dur_ns(t0));
+    if (!t0)
+        return;
+    int32_t v[3] = {pid, 0, elapsed_ns(t0)};
+    emit_rec(TR_RUN, v, sizeof v, TR_GROUP_SCHED);
 }
 
 void trace_gc(int pid, int live, int64_t t0) {
-    TraceRing *r = tls_ring;
-    if (r && t0)
-        ev(r, EV_GC, pid, live, dur_ns(t0));
+    if (!t0)
+        return;
+    int32_t v[3] = {pid, live, elapsed_ns(t0)};
+    emit_rec(TR_GC, v, sizeof v, TR_GROUP_GC);
+}
+
+/* ---- 写者线程 ---- */
+
+static void write_file_header(TraceSink *s) {
+    unsigned char h[TRACE_HEADER] = {0};
+    memcpy(h, TRACE_MAGIC, 8);
+    uint32_t version = TRACE_VERSION, hsize = TRACE_HEADER;
+    uint64_t seq = s->seq;
+    memcpy(h + 8, &version, 4);
+    memcpy(h + 12, &hsize, 4);
+    memcpy(h + 16, &s->epoch_ns, 8);
+    memcpy(h + 24, &s->mono_ns, 8);
+    memcpy(h + 32, &seq, 8);
+    fwrite(h, 1, sizeof h, s->f);
+    s->file_bytes = TRACE_HEADER;
+}
+
+static void rotate_file(TraceSink *s) {
+    if (s->f)
+        fclose(s->f);
+    s->seq = (s->seq + 1) % (uint64_t)s->count;
+    size_t n = strlen(s->dir) + 40;
+    char *name = malloc(n);
+    if (!name) {
+        s->f = NULL;
+        return;
+    }
+    snprintf(name, n, "%s/trace-%06llu.bin", s->dir, (unsigned long long)s->seq);
+    free(s->fname);
+    s->fname = name;
+    s->f = fopen(name, "wb");
+    if (s->f)
+        write_file_header(s);
+    else
+        fprintf(stderr, "trace: cannot open %s: %s\n", name, strerror(errno));
+}
+
+static void write_record(TraceSink *s, const unsigned char *rec, uint32_t len) {
+    if (!s->f)
+        return;
+    if (s->file_bytes + len > s->file_size)
+        rotate_file(s);
+    if (!s->f)
+        return;
+    fwrite(rec, 1, len, s->f);
+    s->file_bytes += len;
+}
+
+/* 消费一条队列字节；返回是否推动了 tail。 */
+static int drain_one(TraceSink *s, TraceQueue *q) {
+    uint64_t tail = atomic_load_explicit(&q->tail, memory_order_relaxed);
+    uint64_t head = atomic_load_explicit(&q->published, memory_order_acquire);
+    if (head == tail)
+        return 0;
+    uint32_t off = (uint32_t)(tail & (q->cap - 1));
+    uint64_t step;
+    if (q->cap - off < TRACE_REC_HDR) {
+        step = q->cap - off; /* 尾部不足一个信封：跳到环起点 */
+    } else {
+        unsigned char env[TRACE_REC_HDR], *rec;
+        memcpy(env, q->buf + off, TRACE_REC_HDR);
+        uint16_t kind;
+        uint32_t len;
+        memcpy(&kind, env + 12, 2);
+        memcpy(&len, env + 8, 4);
+        step = TRACE_REC_HDR + len;
+        if (kind != 0 && step <= (uint64_t)TRACE_REC_HDR + (uint64_t)s->max_payload &&
+            step <= head - tail) {
+            rec = malloc((size_t)step);
+            if (rec) {
+                memcpy(rec, env, TRACE_REC_HDR);
+                memcpy(rec + TRACE_REC_HDR, q->buf + off + TRACE_REC_HDR, len);
+                write_record(s, rec, (uint32_t)step);
+                free(rec);
+            }
+        }
+    }
+    atomic_store_explicit(&q->tail, tail + step, memory_order_release);
+    atomic_fetch_sub_explicit(&s->inflight, (int64_t)step, memory_order_relaxed);
+    return 1;
+}
+
+static void write_drop_marker(TraceSink *s) {
+    uint64_t now = atomic_load_explicit(&s->dropped, memory_order_relaxed);
+    uint64_t last = atomic_load_explicit(&s->reported, memory_order_relaxed);
+    if (now == last)
+        return;
+    atomic_store_explicit(&s->reported, now, memory_order_relaxed);
+    int32_t v[3] = {(int32_t)(now - last), 0, 0};
+    unsigned char rec[TRACE_REC_HDR + TRACE_RUNTIME_PAYLOAD];
+    int64_t ts = mono_ns() - s->mono_ns;
+    uint32_t len = sizeof v;
+    uint16_t k = TR_DROP, zero = 0;
+    memcpy(rec, &ts, 8);
+    memcpy(rec + 8, &len, 4);
+    memcpy(rec + 12, &k, 2);
+    memcpy(rec + 14, &zero, 2);
+    memcpy(rec + TRACE_REC_HDR, v, sizeof v);
+    write_record(s, rec, sizeof rec);
+}
+
+static void wait_1ms(TraceSink *s) {
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_nsec += 1000000;
+    if (until.tv_nsec >= 1000000000) {
+        until.tv_nsec -= 1000000000;
+        until.tv_sec++;
+    }
+    pthread_cond_timedwait(&s->cv, &s->mu, &until);
+}
+
+static void drain_all(TraceSink *s) {
+    int progressed;
+    do {
+        progressed = 0;
+        for (int i = 0; i < s->nqueues; i++)
+            if (s->queues[i])
+                progressed |= drain_one(s, s->queues[i]);
+        uint64_t before = atomic_load_explicit(&s->reported, memory_order_relaxed);
+        write_drop_marker(s);
+        progressed |= before != atomic_load_explicit(&s->reported, memory_order_relaxed);
+    } while (progressed);
+}
+
+static void *trace_writer(void *arg) {
+    TraceSink *s = arg;
+    for (;;) {
+        drain_all(s);
+
+        pthread_mutex_lock(&s->mu);
+        if (atomic_load_explicit(&s->stop, memory_order_relaxed)) {
+            pthread_mutex_unlock(&s->mu);
+            break;
+        }
+        int flushing = atomic_exchange_explicit(&s->flush_req, 0, memory_order_relaxed);
+        uint64_t target = atomic_load_explicit(&s->flush_seq, memory_order_relaxed);
+        pthread_mutex_unlock(&s->mu);
+
+        /* flush 标记之前发出的事件必须落盘；之后再发的属并发事件，不保证。 */
+        if (flushing)
+            drain_all(s);
+
+        pthread_mutex_lock(&s->mu);
+        if (flushing) {
+            if (s->f) {
+                fflush(s->f);
+                fsync(fileno(s->f));
+            }
+            atomic_store_explicit(&s->flush_done, target, memory_order_release);
+            pthread_cond_broadcast(&s->cv);
+        }
+        wait_1ms(s);
+        pthread_mutex_unlock(&s->mu);
+    }
+    return NULL;
 }
 
 /* ---- 生命周期 ---- */
 
 void trace_init(VM *vm) {
-    const char *s = getenv("TA_TRACE");
-    if (s && *s && strcmp(s, "0") != 0) {
-        g_trace.vm = vm;
-        g_trace.t0 = mono_now_ns();
-        atexit(trace_atexit_dump);
-    }
-#ifdef SIGUSR1
-    /* handler 无条件注册：SIGUSR1 的默认处置是终止进程。曾只在 TA_TRACE
-     * 设了才注册 —— 未设时对进程发 USR1（比如想抓 dump）会直接把 VM 杀死
-     * （2026-12-11 实测事故：长跑 tavm 现场丢失）。判空 handler 下未设
-     * TA_TRACE 时是安全的 no-op。 */
-    struct sigaction sa;
-    memset(&sa, 0, sizeof sa);
-    sa.sa_handler = trace_sigusr1;
-    sigaction(SIGUSR1, &sa, NULL);
-#endif
+    vm->trace_queues = NULL;
+    vm->trace_queues_count = 0;
+    vm->trace_sink = NULL;
 }
 
 void trace_pool_alloc(VM *vm, int count) {
-    if (!g_trace.vm || count <= vm->trace_rings_count)
+    if (count <= vm->trace_queues_count)
         return;
-    TraceRing **rings = realloc(vm->trace_rings, (size_t)count * sizeof(TraceRing *));
-    if (!rings)
+    TraceQueue **qs = realloc(vm->trace_queues, (size_t)count * sizeof(TraceQueue *));
+    if (!qs)
         return;
-    for (int i = vm->trace_rings_count; i < count; i++) {
-        TraceRing *r = calloc(1, sizeof(TraceRing));
-        if (r && (r->ev = malloc(TRACE_RING_CAP * sizeof(TraceEv)))) {
-            r->cap = TRACE_RING_CAP;
-            r->t0 = g_trace.t0;
-            atomic_store(&r->n, 0);
-            rings[i] = r;
+    for (int i = vm->trace_queues_count; i < count; i++) {
+        TraceQueue *q = calloc(1, sizeof(TraceQueue));
+        if (q && (q->buf = malloc(TRACE_QUEUE_CAP))) {
+            q->cap = TRACE_QUEUE_CAP;
+            qs[i] = q;
         } else {
-            /* 分配失败 = 该 worker 无 ring（tls_ring NULL，hook 自动空转），
-             * 不 fatal：观测设施不能反过来杀死被观测的程序。 */
-            free(r);
-            rings[i] = NULL;
+            if (q)
+                free(q);
+            qs[i] = NULL; /* 观测设施不反过来杀死被观测程序 */
         }
     }
-    vm->trace_rings = rings;
-    vm->trace_rings_count = count;
+    vm->trace_queues = qs;
+    vm->trace_queues_count = count;
 }
 
 void trace_bind(VM *vm, int idx) {
-    tls_ring = (idx < vm->trace_rings_count) ? vm->trace_rings[idx] : NULL;
+    tls_queue = (idx >= 0 && idx < vm->trace_queues_count) ? vm->trace_queues[idx] : NULL;
+}
+
+/* 关停（正常 vm_free / set_sink 替换）：join 写者、关文件、清 gate。
+ * 不自动 flush —— 设计明确删掉 atexit/vm_free 兜底 dump，落盘由显式
+ * trace.flush() 负责；这里只保证没有后台线程残留。 */
+static void sink_stop(TraceSink *s) {
+    if (s->writer_started) {
+        pthread_mutex_lock(&s->mu);
+        atomic_store_explicit(&s->stop, 1, memory_order_relaxed);
+        pthread_cond_broadcast(&s->cv);
+        pthread_mutex_unlock(&s->mu);
+        pthread_join(s->writer, NULL);
+        s->writer_started = 0;
+    }
+    if (s->f) {
+        fclose(s->f);
+        s->f = NULL;
+    }
+    for (int i = 0; i < s->nqueues; i++)
+        if (s->queues[i])
+            atomic_store_explicit(&s->queues[i]->sink, NULL, memory_order_release);
+}
+
+static void sink_free(TraceSink *s) {
+    sink_stop(s);
+    pthread_cond_destroy(&s->cv);
+    pthread_mutex_destroy(&s->mu);
+    free(s->dir);
+    free(s->fname);
+    free(s);
 }
 
 void trace_free(VM *vm) {
-    if (g_trace.vm != vm)
-        return;
-    if (!g_trace.dumped) {
-        g_trace.dumped = 1;
-        trace_dump(vm); /* 正常收场：释放前落盘 */
+    if (vm->trace_sink) {
+        sink_free(vm->trace_sink);
+        vm->trace_sink = NULL;
     }
-    g_trace.vm = NULL;
-    for (int i = 0; i < vm->trace_rings_count; i++) {
-        if (vm->trace_rings[i]) {
-            free(vm->trace_rings[i]->ev);
-            free(vm->trace_rings[i]);
+    for (int i = 0; i < vm->trace_queues_count; i++) {
+        if (vm->trace_queues[i]) {
+            free(vm->trace_queues[i]->buf);
+            free(vm->trace_queues[i]);
         }
     }
-    free(vm->trace_rings);
-    vm->trace_rings = NULL;
-    vm->trace_rings_count = 0;
+    free(vm->trace_queues);
+    vm->trace_queues = NULL;
+    vm->trace_queues_count = 0;
+    tls_queue = NULL;
 }
 
-/* ---- dump：perfetto jsonl ---- */
+/* ---- TA→C external fn（静态宿主模块 trace）---- */
 
-static int ev_cmp(const void *x, const void *y) {
-    int64_t a = ((const TraceEv *)x)->ts, b = ((const TraceEv *)y)->ts;
-    return a < b ? -1 : a > b ? 1 : 0;
+static int selector_to_group(const char *s) {
+    if (!strcmp(s, "all"))
+        return TR_GROUP_ALL;
+    if (!strcmp(s, "sched"))
+        return TR_GROUP_SCHED;
+    if (!strcmp(s, "gc"))
+        return TR_GROUP_GC;
+    return 0; /* 业务事件名 / 未知名字由 TA 侧处理，C 层对业务词汇无知 */
 }
 
-static void ev_print(FILE *f, const TraceEv *e) {
-    /* Chrome trace events 格式（ts/dur 单位 µs）；tid = actor pid。
-     * 不带尾随换行：dump 处以 "," 分隔后包进 {"traceEvents":[...]}。 */
-    double us = (double)e->ts / 1000.0;
-    switch (e->kind) {
-    case EV_RUN:
-        fprintf(f,
-                "{\"ph\":\"X\",\"cat\":\"sched\",\"name\":\"run\",\"pid\":1,"
-                "\"tid\":%d,\"ts\":%.1f,\"dur\":%.1f}",
-                e->a, us, (double)e->c / 1000.0);
-        break;
-    case EV_GC:
-        fprintf(f,
-                "{\"ph\":\"i\",\"cat\":\"sched\",\"name\":\"gc\",\"pid\":1,"
-                "\"tid\":%d,\"ts\":%.1f,\"args\":{\"live\":%d,\"dur_us\":%.1f}}",
-                e->a, us, e->b, (double)e->c / 1000.0);
-        break;
-    case EV_SEND:
-        fprintf(f,
-                "{\"ph\":\"i\",\"cat\":\"sched\",\"name\":\"send\",\"pid\":1,"
-                "\"tid\":%d,\"ts\":%.1f,\"args\":{\"to\":%d}}",
-                e->a, us, e->b);
-        break;
-    case EV_SPAWN:
-        fprintf(f,
-                "{\"ph\":\"i\",\"cat\":\"sched\",\"name\":\"spawn\",\"pid\":1,"
-                "\"tid\":%d,\"ts\":%.1f,\"args\":{\"child\":%d}}",
-                e->a, us, e->b);
-        break;
-    case EV_DIE:
-        fprintf(f,
-                "{\"ph\":\"i\",\"cat\":\"sched\",\"name\":\"die\",\"pid\":1,"
-                "\"tid\":%d,\"ts\":%.1f,\"args\":{\"reason\":%d}}",
-                e->a, us, e->b);
-        break;
-    case EV_PARK:
-        fprintf(f,
-                "{\"ph\":\"i\",\"cat\":\"sched\",\"name\":\"park\",\"pid\":1,"
-                "\"tid\":%d,\"ts\":%.1f}",
-                e->a, us);
-        break;
+static Val trace_set_sink_fn(VM *vm, Proc *p, Val *args, int nargs) {
+    (void)p;
+    (void)nargs;
+    if (!val_is_string(args[0]) || !val_is_int(args[1]) || !val_is_int(args[2]))
+        return val_int(-1);
+    HeapString *path = val_get_string(args[0]);
+    int count = (int)val_get_int(args[1]);
+    int64_t size = val_get_int(args[2]);
+    if (count <= 0)
+        count = TRACE_DEFAULT_COUNT;
+    if (size <= 0)
+        size = TRACE_DEFAULT_SIZE;
+    if (count > 1024 || size > ((int64_t)1 << 30) ||
+        size < TRACE_HEADER + TRACE_REC_HDR + TRACE_RUNTIME_PAYLOAD)
+        return val_int(-1);
+    if (mkdir(path->data, 0777) != 0 && errno != EEXIST)
+        return val_int(-1);
+    if (!vm->trace_queues_count)
+        return val_int(-1); /* vm_run 还没建 worker 队列 */
+
+    if (vm->trace_sink)
+        return val_int(-1); /* 一进程一次：替换 sink 与无锁 emit 无法安全并发 */
+
+    TraceSink *s = calloc(1, sizeof(TraceSink));
+    if (!s)
+        return val_int(-1);
+    s->dir = strndup(path->data, (size_t)path->len);
+    if (!s->dir) {
+        free(s);
+        return val_int(-1);
     }
+    s->count = count;
+    s->file_size = (uint64_t)size;
+    s->budget = count * size;
+    int64_t room = (int64_t)s->file_size - TRACE_HEADER - TRACE_REC_HDR;
+    s->max_payload =
+        room < TRACE_QUEUE_CAP - TRACE_REC_HDR ? (uint32_t)room : TRACE_QUEUE_CAP - TRACE_REC_HDR;
+    s->epoch_ns = real_ns();
+    s->mono_ns = mono_ns();
+    s->queues = vm->trace_queues;
+    s->nqueues = vm->trace_queues_count;
+    pthread_mutex_init(&s->mu, NULL);
+    pthread_cond_init(&s->cv, NULL);
+    rotate_file(s);
+    if (!s->f) {
+        sink_free(s);
+        return val_int(-1);
+    }
+    for (int i = 0; i < s->nqueues; i++)
+        if (s->queues[i])
+            atomic_store_explicit(&s->queues[i]->sink, s, memory_order_release);
+    if (pthread_create(&s->writer, NULL, trace_writer, s) != 0) {
+        sink_free(s);
+        return val_int(-1);
+    }
+    s->writer_started = 1;
+    vm->trace_sink = s;
+    return val_int(0);
 }
 
-void trace_dump(VM *vm) {
-    if (!vm->trace_rings)
-        return;
-    /* 第一趟只做快照：记下每条 ring 的 n，总量与第二趟的读界一致 ——
-     * 写者活跃时重读 n 会超出 all 的容量（review #604 P1，实测越界）。 */
-    uint64_t *snaps = malloc((size_t)vm->trace_rings_count * sizeof(uint64_t));
-    if (!snaps)
-        return;
-    int total = 0;
-    for (int i = 0; i < vm->trace_rings_count; i++) {
-        TraceRing *r = vm->trace_rings[i];
-        uint64_t n = r ? atomic_load_explicit(&r->n, memory_order_acquire) : 0;
-        snaps[i] = n;
-        total += (int)(n < r->cap ? n : r->cap);
-    }
-    if (total == 0) {
-        free(snaps);
-        return;
-    }
-    /* 全量收集 + 按时间排序：跨 worker 的因果顺序才有读头。诊断工具，
-     * 最坏 ~6.3 MiB × nworkers 的临时数组，不为其做增量流式。 */
-    TraceEv *all = malloc((size_t)total * sizeof(TraceEv));
-    if (!all) {
-        fprintf(stderr, "trace: dump OOM, skipped\n");
-        free(snaps);
-        return;
-    }
-    int cnt = 0;
-    for (int i = 0; i < vm->trace_rings_count; i++) {
-        TraceRing *r = vm->trace_rings[i];
-        if (!r)
-            continue;
-        uint64_t n = snaps[i]; /* 读界用快照，不重读（见上） */
-        uint64_t lo = n > r->cap ? n - r->cap : 0;
-        for (uint64_t j = lo; j < n; j++) {
-            TraceEv *s = &r->ev[j % r->cap];
-            uint8_t want = (uint8_t)((j / r->cap) & 0xffu);
-            if (atomic_load_explicit(&s->gen, memory_order_acquire) != want)
-                continue;
-            TraceEv e = *s; /* 撕裂再核：拷贝后世代变了就丢弃这条 */
-            if (atomic_load_explicit(&s->gen, memory_order_acquire) != want)
-                continue;
-            all[cnt++] = e;
+static Val trace_enable_fn(VM *vm, Proc *p, Val *args, int nargs) {
+    (void)p;
+    (void)nargs;
+    if (!val_is_string(args[0]))
+        return val_int(-1);
+    HeapString *sel = val_get_string(args[0]);
+    char name[32];
+    if (sel->len >= (int)sizeof name)
+        return val_int(0);
+    memcpy(name, sel->data, (size_t)sel->len);
+    name[sel->len] = 0;
+    int g = selector_to_group(name);
+    if (!g)
+        return val_int(0); /* 业务名：TA 侧 gate，不是 C 的错 */
+    TraceSink *s = vm->trace_sink;
+    if (!s)
+        return val_int(-1);
+    atomic_fetch_or_explicit(&s->groups, (unsigned)g, memory_order_relaxed);
+    return val_int(0);
+}
+
+static Val trace_disable_fn(VM *vm, Proc *p, Val *args, int nargs) {
+    (void)p;
+    (void)nargs;
+    if (!val_is_string(args[0]))
+        return val_int(-1);
+    HeapString *sel = val_get_string(args[0]);
+    char name[32];
+    if (sel->len >= (int)sizeof name)
+        return val_int(0);
+    memcpy(name, sel->data, (size_t)sel->len);
+    name[sel->len] = 0;
+    int g = selector_to_group(name);
+    if (!g)
+        return val_int(0);
+    TraceSink *s = vm->trace_sink;
+    if (!s)
+        return val_int(-1);
+    atomic_fetch_and_explicit(&s->groups, ~(unsigned)g, memory_order_relaxed);
+    return val_int(0);
+}
+
+static Val trace_set_fn(VM *vm, Proc *p, Val *args, int nargs) {
+    (void)p;
+    (void)nargs;
+    TraceSink *s = vm->trace_sink;
+    if (!s)
+        return val_int(-1);
+    unsigned groups = 0;
+    Val selectors = args[0];
+    while (val_is_pair(selectors)) {
+        Val one = val_get_car(selectors);
+        if (val_is_string(one)) {
+            HeapString *sel = val_get_string(one);
+            char name[32];
+            if (sel->len < (int)sizeof name) {
+                memcpy(name, sel->data, (size_t)sel->len);
+                name[sel->len] = 0;
+                groups |= (unsigned)selector_to_group(name);
+            }
         }
+        selectors = val_get_cdr(selectors);
     }
-    free(snaps);
-    qsort(all, (size_t)cnt, sizeof(TraceEv), ev_cmp);
-    const char *dir = getenv("TA_TRACE_DUMP_DIR");
-    FILE *f = stderr;
-    char path[512];
-    if (dir && *dir) {
-        snprintf(path, sizeof path, "%s/trace.jsonl", dir);
-        f = fopen(path, "w");
-        if (!f) {
-            fprintf(stderr, "trace: dump open failed: %s\n", path);
-            free(all);
-            return;
-        }
-    }
-    /* 包裹为合法 Chrome trace JSON（与 ai6 R8.24 同因同修）：NDJSON 会被
-     * trace_processor 静默吞成 0 事件。 */
-    fprintf(f, "{\"traceEvents\":[");
-    for (int i = 0; i < cnt; i++) {
-        if (i)
-            fputc(',', f);
-        ev_print(f, &all[i]);
-    }
-    fprintf(f, "\n]}");
-    if (f == stderr) {
-        fputc('\n', stderr);
-        fflush(stderr);
-    } else
-        fclose(f);
-    free(all);
+    atomic_store_explicit(&s->groups, groups, memory_order_relaxed);
+    return val_int(0);
 }
 
-void trace_atexit_dump(void) {
-    /* fatal() 直接 exit(1)，vm_free 不跑：靠 atexit 兜底落盘。vm_free 已
-     * dump 过则这里跳过（dumped 标志在 vm 释放前置位，无 UAF）。 */
-    if (g_trace.vm && !g_trace.dumped) {
-        g_trace.dumped = 1;
-        trace_dump(g_trace.vm);
-    }
+static Val trace_is_enabled_fn(VM *vm, Proc *p, Val *args, int nargs) {
+    (void)p;
+    (void)nargs;
+    if (!val_is_string(args[0]) || !vm->trace_sink)
+        return val_false();
+    HeapString *sel = val_get_string(args[0]);
+    char name[32];
+    if (sel->len >= (int)sizeof name)
+        return val_false();
+    memcpy(name, sel->data, (size_t)sel->len);
+    name[sel->len] = 0;
+    int g = selector_to_group(name);
+    unsigned groups = atomic_load_explicit(&vm->trace_sink->groups, memory_order_relaxed);
+    return (g && (groups & (unsigned)g) == (unsigned)g) ? val_true() : val_false();
 }
+
+static Val trace_dropped_fn(VM *vm, Proc *p, Val *args, int nargs) {
+    (void)p;
+    (void)args;
+    (void)nargs;
+    TraceSink *s = vm->trace_sink;
+    return val_int(s ? (int64_t)atomic_load_explicit(&s->dropped, memory_order_relaxed) : 0);
+}
+
+static Val trace_emit_fn(VM *vm, Proc *p, Val *args, int nargs) {
+    (void)vm;
+    (void)p;
+    (void)nargs;
+    if (!val_is_string(args[0]))
+        return val_int(-1);
+    HeapString *payload = val_get_string(args[0]);
+    /* 超限由 enqueue 统一丢弃并计入 dropped()，这里不另设门槛。 */
+    emit_rec(TR_BIZ, payload->data, (uint32_t)payload->len, 0);
+    return val_int(0);
+}
+
+static Val trace_flush_fn(VM *vm, Proc *p, Val *args, int nargs) {
+    (void)p;
+    (void)args;
+    (void)nargs;
+    TraceSink *s = vm->trace_sink;
+    if (!s || !s->writer_started)
+        return val_int(-1);
+    pthread_mutex_lock(&s->mu);
+    uint64_t seq = atomic_fetch_add_explicit(&s->flush_seq, 1, memory_order_relaxed) + 1;
+    atomic_store_explicit(&s->flush_req, 1, memory_order_relaxed);
+    pthread_cond_broadcast(&s->cv);
+
+    while (atomic_load_explicit(&s->flush_done, memory_order_acquire) < seq)
+        pthread_cond_wait(&s->cv, &s->mu);
+    pthread_mutex_unlock(&s->mu);
+    return val_int(0);
+}
+
+static TaFunc trace_funcs[] = {{"set_sink", trace_set_sink_fn, 3},
+                               {"enable", trace_enable_fn, 1},
+                               {"disable", trace_disable_fn, 1},
+                               {"set", trace_set_fn, 1},
+                               {"is_enabled", trace_is_enabled_fn, 1},
+                               {"dropped", trace_dropped_fn, 0},
+                               {"emit", trace_emit_fn, 1},
+                               {"flush", trace_flush_fn, 0},
+                               {NULL, NULL, 0}};
+
+void vm_register_trace_module(VM *vm) { vm_register_module(vm, "trace", trace_funcs, 8); }

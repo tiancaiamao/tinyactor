@@ -603,6 +603,7 @@ static VM *host_vm_init(void) {
      * 下沉为 lazy dylib（首个 file.* / os.raw_* / int.* 引用时
      * find_cfunc_autoload 自动 dlopen），不在宿主静态注册。 */
     extern void vm_register_vm_module(VM * vm);
+    extern void vm_register_trace_module(VM * vm);
 
     VM *vm = vm_new();
     if (!vm)
@@ -611,6 +612,7 @@ static VM *host_vm_init(void) {
     for (size_t i = 0; i < sizeof bare_preds / sizeof bare_preds[0]; i++)
         vm_register(vm, bare_preds[i].name, bare_preds[i].fn, 1);
     vm_register_vm_module(vm);
+    vm_register_trace_module(vm);
     vm_register_actor_primitives(vm);
 #ifdef __EMSCRIPTEN__
     host_wasm_static_modules(vm);

@@ -1,0 +1,37 @@
+// trace module — unified runtime/business event sink (src/trace.c).
+//
+// Runtime is OFF by default: nothing is recorded until set_sink succeeds, and
+// runtime groups stay off until enable/set turns them on. The C side owns one
+// process-wide file ring written by a single writer thread; the TA side owns
+// business selector filtering (see docs/trace-design.md).
+//
+//   set_sink(path, count, size) -> Int   0 on success, -1 on failure.
+//       path is a directory (created if absent); files are trace-000000.bin,
+//       trace-000001.bin, ... count files, each ~size bytes, total budget
+//       count×size. count<=0 / size<=0 select the defaults (4 × 1 MiB).
+//       One VM accepts one sink; a second call fails. Startup calls it once
+//       (one process = one run) so producer hot paths stay lock-free.
+//   enable/disable(selector : String) -> Int
+//       runtime groups: "sched" (spawn/send/die/run/park), "gc", "all".
+//       Unknown names (business event names, typos) are a no-op: the C layer
+//       knows nothing about business vocabulary.
+//   set(selectors : List(String)) -> Int
+//       enables exactly these runtime groups (empty list disables all);
+//       unknown/business names are ignored.
+
+//   is_enabled(selector : String) -> Bool
+//   dropped() -> Int                  cumulative drops (queue full / oversize)
+//   emit(payload_json : String) -> Int
+//       payload is an opaque JSON object {name, phase, cat, fields}; emit does
+//       not parse or filter it. Decode with tools/trace_decode.
+//   flush() -> Int                    drain all queues + fsync; assertions and
+//                                    shutdown paths only (blocking).
+
+external fn trace.set_sink(path : String, count : Int, size : Int) -> Int
+external fn trace.enable(selector : String) -> Int
+external fn trace.disable(selector : String) -> Int
+external fn trace.set(selectors : List(String)) -> Int
+external fn trace.is_enabled(selector : String) -> Bool
+external fn trace.dropped() -> Int
+external fn trace.emit(payload_json : String) -> Int
+external fn trace.flush() -> Int

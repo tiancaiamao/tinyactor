@@ -245,7 +245,6 @@ VM *vm_new(void) {
     atomic_init(&vm->main_dead, 0);
     atomic_init(&vm->main_crashed, 0);
     atomic_init(&vm->entry_done, 0);
-    atomic_init(&vm->trace_dump_req, 0);
     vm->main_pid = -1;
     trace_init(vm);
 

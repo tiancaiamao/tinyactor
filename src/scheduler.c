@@ -1099,12 +1099,6 @@ static void worker_loop(VM *vm, int entry_pid, int ring_idx) {
     int suspect = 0; /* 连续「空转」采样次数（判据见 DEADLOCK_SAMPLES） */
     trace_bind(vm, ring_idx);
     for (;;) {
-        /* SIGUSR1 → dump 请求（trace.c 置位）：这里正常上下文里做 IO/排序。
-         * exchange 认领：两个 worker 同时看到置位时只有一个 dump（并发 dump
-         * 会对同一文件各自 fopen("w") 互相覆盖）。 */
-        if (atomic_exchange(&vm->trace_dump_req, 0))
-            trace_dump(vm);
-
         /* 收场已决策（别的 worker，或 proc_die 的无活进程清算）：退出。
          * 这里是读决策的唯一地方，写决策的唯一地方是 vm_request_stop。 */
         if (atomic_load(&vm->stop))
@@ -1217,8 +1211,7 @@ void vm_run(VM *vm, Proc *entry) {
     int nthreads = vm->nworkers - 1;
     if (nthreads > MAX_WORKERS)
         nthreads = MAX_WORKERS;
-    /* ring 分配必须在起线程之前：worker 起手 trace_bind，ring 不在就
-     * 整条线程的 TLS gate 为 NULL，事件静默丢弃（review #604 P1）。 */
+    /* trace 队列必须在起线程之前分配：worker 起手 trace_bind 拿 TLS 门。 */
     trace_pool_alloc(vm, nthreads + 1);
     pthread_t workers[MAX_WORKERS];
     WorkerCtx ctxs[MAX_WORKERS];

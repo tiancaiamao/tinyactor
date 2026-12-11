@@ -1,0 +1,311 @@
+/* trace_decode.c — decode the binary trace sink file ring (src/trace.c).
+ *
+ * Usage: trace_decode [--perfetto] <trace-*.bin>...
+ *   default: one JSON object per record (jsonl)
+ *   --perfetto: {"traceEvents":[...]} wrapper for trace_processor / Perfetto
+ *
+ * The decoder only understands the 64B file header + 16B record envelope.
+ * Runtime payloads are decoded by kind; BUSINESS payloads stay opaque JSON
+ * (only the {name, phase, cat} shape is read for the Perfetto wrapper).
+ * Records from all files are merged by timestamp.
+ */
+#include <inttypes.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define TRACE_MAGIC "TATRACE1"
+#define TRACE_VERSION 1u
+#define TRACE_HEADER 64u
+#define TRACE_REC_HDR 16u
+
+enum { TR_SPAWN = 1, TR_SEND, TR_DIE, TR_RUN, TR_PARK, TR_GC, TR_BIZ, TR_DROP };
+
+typedef struct {
+    int64_t ts;
+    uint32_t len;
+    uint16_t kind;
+    uint32_t seq;
+    unsigned char *payload;
+} Record;
+
+typedef struct {
+    Record *v;
+    size_t n, cap;
+} Records;
+
+static void push(Records *rs, Record r) {
+    if (rs->n == rs->cap) {
+        size_t cap = rs->cap ? rs->cap * 2 : 256;
+        Record *v = realloc(rs->v, cap * sizeof(Record));
+        if (!v) {
+            fprintf(stderr, "trace_decode: OOM\n");
+            exit(1);
+        }
+        rs->v = v;
+        rs->cap = cap;
+    }
+    rs->v[rs->n++] = r;
+}
+
+static uint32_t rd32(const unsigned char *p) {
+    uint32_t v;
+    memcpy(&v, p, 4);
+    return v;
+}
+
+static uint16_t rd16(const unsigned char *p) {
+    uint16_t v;
+    memcpy(&v, p, 2);
+    return v;
+}
+
+static int64_t rd64(const unsigned char *p) {
+    int64_t v;
+    memcpy(&v, p, 8);
+    return v;
+}
+
+static void decode_file(Records *rs, const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        fprintf(stderr, "trace_decode: cannot open %s\n", path);
+        exit(1);
+    }
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        fprintf(stderr, "trace_decode: cannot seek %s\n", path);
+        exit(1);
+    }
+    long sz = ftell(f);
+    rewind(f);
+    if (sz < (long)TRACE_HEADER) {
+        fprintf(stderr, "trace_decode: %s: too short for a header\n", path);
+        exit(1);
+    }
+    unsigned char *buf = malloc((size_t)sz);
+    if (!buf || fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
+        fprintf(stderr, "trace_decode: %s: read failed\n", path);
+        exit(1);
+    }
+    fclose(f);
+    if (memcmp(buf, TRACE_MAGIC, 8) || rd32(buf + 8) != TRACE_VERSION ||
+        rd32(buf + 12) != TRACE_HEADER) {
+        fprintf(stderr, "trace_decode: %s: bad trace header\n", path);
+        exit(1);
+    }
+    uint32_t seq = (uint32_t)rd64(buf + 32);
+    size_t pos = TRACE_HEADER;
+    while (pos + TRACE_REC_HDR <= (size_t)sz) {
+        int64_t ts = rd64(buf + pos);
+        uint32_t len = rd32(buf + pos + 8);
+        uint16_t kind = rd16(buf + pos + 12);
+        if (len > (size_t)sz - pos - TRACE_REC_HDR) {
+            fprintf(stderr, "trace_decode: %s: truncated record at %zu\n", path, pos);
+            break;
+        }
+        if (kind >= TR_SPAWN && kind <= TR_DROP) {
+            Record r = {ts, len, kind, seq, NULL};
+            if (len) {
+                r.payload = malloc(len);
+                if (!r.payload) {
+                    fprintf(stderr, "trace_decode: OOM\n");
+                    exit(1);
+                }
+                memcpy(r.payload, buf + pos + TRACE_REC_HDR, len);
+            }
+            push(rs, r);
+        }
+        pos += TRACE_REC_HDR + len;
+    }
+    free(buf);
+}
+
+static int cmp_record(const void *x, const void *y) {
+    const Record *a = x, *b = y;
+    if (a->ts != b->ts)
+        return a->ts < b->ts ? -1 : 1;
+    if (a->seq != b->seq)
+        return a->seq < b->seq ? -1 : 1;
+    return a->kind < b->kind ? -1 : a->kind > b->kind ? 1 : 0;
+}
+
+static const char *kind_name(uint16_t kind) {
+    switch (kind) {
+    case TR_SPAWN:
+        return "spawn";
+    case TR_SEND:
+        return "send";
+    case TR_DIE:
+        return "die";
+    case TR_RUN:
+        return "run";
+    case TR_PARK:
+        return "park";
+    case TR_GC:
+        return "gc";
+    case TR_BIZ:
+        return "business";
+    case TR_DROP:
+        return "drop";
+    default:
+        return "unknown";
+    }
+}
+
+/* 原样嵌入 JSON 对象；非对象则按 JSON 字符串转义（payload 不透明）。 */
+static void print_json_value(const unsigned char *p, uint32_t len) {
+    if (len && p[0] == '{') {
+        fwrite(p, 1, len, stdout);
+        return;
+    }
+    putchar('"');
+    for (uint32_t i = 0; i < len; i++) {
+        unsigned char c = p[i];
+        if (c == '"' || c == '\\')
+            printf("\\%c", c);
+        else if (c < 0x20)
+            printf("\\u%04x", c);
+        else
+            putchar(c);
+    }
+    putchar('"');
+}
+
+static int32_t field(const Record *r, int i) {
+    int32_t v = 0;
+    if (r->len >= (uint32_t)(i + 1) * 4)
+        memcpy(&v, r->payload + i * 4, 4);
+    return v;
+}
+
+/* 只读 {name, phase, cat} 三个字符串值；转义序列原样保留。业务词汇不解释。 */
+static char *json_string_field(const unsigned char *p, uint32_t len, const char *key) {
+    size_t klen = strlen(key);
+    for (uint32_t i = 0; i + klen + 1 < len; i++) {
+        if (p[i] != '"' || memcmp(p + i + 1, key, klen) || p[i + 1 + klen] != ':')
+            continue;
+        uint32_t j = i + (uint32_t)klen + 2;
+        while (j < len && (p[j] == ' ' || p[j] == '\t' || p[j] == '\n'))
+            j++;
+        if (j >= len || p[j] != '"')
+            return NULL;
+        uint32_t start = ++j;
+        while (j < len) {
+            if (p[j] == '\\' && j + 1 < len) {
+                j += 2;
+                continue;
+            }
+            if (p[j] == '"')
+                break;
+            j++;
+        }
+        if (j >= len)
+            return NULL;
+        char *out = malloc(j - start + 1);
+        if (!out)
+            exit(1);
+        memcpy(out, p + start, j - start);
+        out[j - start] = 0;
+        return out;
+    }
+    return NULL;
+}
+
+static void print_jsonl(const Record *r) {
+    printf("{\"ts_ns\":%" PRId64 ",\"file\":%u,\"kind\":\"%s\"", r->ts, r->seq, kind_name(r->kind));
+    if (r->kind >= TR_SPAWN && r->kind <= TR_GC) {
+        printf(",\"a\":%d,\"b\":%d,\"c\":%d", field(r, 0), field(r, 1), field(r, 2));
+    } else if (r->kind == TR_DROP) {
+        printf(",\"count\":%d", field(r, 0));
+    } else if (r->kind == TR_BIZ) {
+        printf(",\"payload\":");
+        print_json_value(r->payload, r->len);
+    }
+    printf("}\n");
+}
+
+static void print_perfetto(const Record *r) {
+    double us = (double)r->ts / 1000.0;
+    switch (r->kind) {
+    case TR_RUN:
+        printf("{\"ph\":\"X\",\"cat\":\"sched\",\"name\":\"run\",\"pid\":1,\"tid\":%d,"
+               "\"ts\":%.1f,\"dur\":%.1f}",
+               field(r, 0), us, (double)field(r, 2) / 1000.0);
+        break;
+    case TR_GC:
+        printf("{\"ph\":\"i\",\"cat\":\"sched\",\"name\":\"gc\",\"pid\":1,\"tid\":%d,"
+               "\"ts\":%.1f,\"args\":{\"live\":%d,\"dur_us\":%.1f}}",
+               field(r, 0), us, field(r, 1), (double)field(r, 2) / 1000.0);
+        break;
+    case TR_SPAWN:
+    case TR_SEND:
+    case TR_DIE:
+    case TR_PARK: {
+        const char *names[] = {"spawn", "send", "die", "park"};
+        const char *args[] = {"child", "to", "reason", NULL};
+        int i = r->kind - TR_SPAWN;
+        printf("{\"ph\":\"i\",\"cat\":\"sched\",\"name\":\"%s\",\"pid\":1,\"tid\":%d,"
+               "\"ts\":%.1f",
+               names[i], field(r, 0), us);
+        if (args[i])
+            printf(",\"args\":{\"%s\":%d}", args[i], field(r, 1));
+        printf("}");
+        break;
+    }
+    case TR_DROP:
+        printf("{\"ph\":\"i\",\"cat\":\"trace\",\"name\":\"drop\",\"pid\":1,\"tid\":0,"
+               "\"ts\":%.1f,\"args\":{\"count\":%d}}",
+               us, field(r, 0));
+        break;
+    case TR_BIZ: {
+        char *name = json_string_field(r->payload, r->len, "name");
+        char *cat = json_string_field(r->payload, r->len, "cat");
+        char *phase = json_string_field(r->payload, r->len, "phase");
+        const char *ph = (phase && strchr("XBiE", phase[0]) && phase[1] == 0) ? phase : "i";
+        printf("{\"ph\":\"%s\",\"cat\":\"%s\",\"name\":\"%s\",\"pid\":1,\"tid\":0,\"ts\":%.1f,"
+               "\"args\":{\"payload\":",
+               ph, cat ? cat : "biz", name ? name : "business", us);
+        print_json_value(r->payload, r->len);
+        printf("}}");
+        free(name);
+        free(cat);
+        free(phase);
+        break;
+    }
+    }
+}
+
+int main(int argc, char **argv) {
+    int perfetto = 0, i = 1;
+    if (i < argc && !strcmp(argv[i], "--perfetto")) {
+        perfetto = 1;
+        i++;
+    }
+    if (i == argc) {
+        fprintf(stderr, "usage: %s [--perfetto] <trace-*.bin>...\n", argv[0]);
+        return 1;
+    }
+    Records rs = {0};
+    for (; i < argc; i++)
+        decode_file(&rs, argv[i]);
+    qsort(rs.v, rs.n, sizeof(Record), cmp_record);
+    if (perfetto)
+        fputs("{\"traceEvents\":[", stdout);
+    for (size_t j = 0; j < rs.n; j++) {
+        if (perfetto) {
+            if (j)
+                putchar(',');
+            print_perfetto(&rs.v[j]);
+        } else {
+            print_jsonl(&rs.v[j]);
+        }
+    }
+    if (perfetto)
+        fputs("]}\n", stdout);
+    for (size_t j = 0; j < rs.n; j++)
+        free(rs.v[j].payload);
+    free(rs.v);
+    return 0;
+}
