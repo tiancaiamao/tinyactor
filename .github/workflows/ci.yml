@@ -161,16 +161,15 @@ jobs:
         run: make test-1m-actor
 
 
-      # Non-blocking (continue-on-error) per issue #107: surfaces benchmark
-  # regressions in CI without gating merges. Flip to blocking once the
-  # suite proves stable. run_benchmarks.sh exits 1 on any benchmark FAIL.
+  # Non-blocking (continue-on-error) per issue #107: surfaces benchmark
+  # regressions in CI without gating merges. run_benchmarks.sh exits 1 on
+  # any benchmark FAIL. Ubuntu-only: the macOS runner pool is scarce, and
+  # an observational benchmark job can take the runner needed by the
+  # correctness gate test (macOS); that job then gets cancelled and fails
+  # the whole run (#608).
   benchmark:
     continue-on-error: true
-    strategy:
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
 
     steps:
       - uses: actions/checkout@v4
