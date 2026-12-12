@@ -273,13 +273,19 @@ static void *net_resolver_thread(void *arg) {
          *
          * Holding the lock across the write cannot serialize DNS: only
          * this one byte is under the lock, getaddrinfo stays outside.
-         * It cannot block either: every request has its own pipe and
-         * receives exactly this one byte, far below PIPE_BUF. */
+         * It cannot block either: every request has its own pipe and at
+         * most this one byte ever accumulates in its buffer (the worker
+         * never reads the byte — it only waits for POLLIN — so the byte
+         * just sits there until the ends are closed), far below
+         * PIPE_BUF. */
         char b = 'R';
         if (write(r->pipe_w, &b, 1) < 0) {
-            /* Worker already claimed the entry under ns->lock (it will
-             * close the ends and consume r) or the proc died; either
-             * way nothing to recover here. */
+            /* Either the worker already claimed the entry under ns->lock
+             * (it will close the ends and consume r), or the proc died
+             * while the request was parked: nobody closes the pipe ends
+             * and nobody frees the entry — a known, process-bounded
+             * leak (the NetState registry lives for the process, entries
+             * are reclaimed at exit), not something recovered here. */
         }
         pthread_mutex_unlock(&ns->lock);
     }
