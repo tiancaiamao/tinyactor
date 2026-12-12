@@ -253,13 +253,35 @@ static void *net_resolver_thread(void *arg) {
         r->state = 2; /* done */
         r->next = ns->resolves;
         ns->resolves = r;
-        pthread_mutex_unlock(&ns->lock);
 
+        /* Wake-pipe ownership handshake (issue #634) — the invariant is:
+         *
+         *   pipe_r: owned by the requesting worker. Only the worker
+         *     closes it, and only after it has claimed the NetResolve
+         *     entry (removed it from ns->resolves / set cancelled)
+         *     under ns->lock. The resolver never touches pipe_r.
+         *   pipe_w: handed to the resolver through the queue. The
+         *     resolver writes it exactly once, HERE, while still
+         *     holding ns->lock. The worker closes it only after it has
+         *     acquired ns->lock and claimed the entry.
+         *
+         * So write and close can never interleave: any worker close is
+         * ordered after the write by ns->lock itself. Writing outside
+         * the lock (the pre-#634 code) left a window where the worker
+         * had already claimed the entry and closed both ends while the
+         * resolver's write went to a closed / reused fd.
+         *
+         * Holding the lock across the write cannot serialize DNS: only
+         * this one byte is under the lock, getaddrinfo stays outside.
+         * It cannot block either: every request has its own pipe and
+         * receives exactly this one byte, far below PIPE_BUF. */
         char b = 'R';
         if (write(r->pipe_w, &b, 1) < 0) {
-            /* Reader gone (proc died): the entry leaks until process exit
-             * (registry is process-lifetime) and pipe_w is closed then. */
+            /* Worker already claimed the entry under ns->lock (it will
+             * close the ends and consume r) or the proc died; either
+             * way nothing to recover here. */
         }
+        pthread_mutex_unlock(&ns->lock);
     }
     return NULL;
 }
