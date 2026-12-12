@@ -697,9 +697,13 @@ fn main() {
 }
 EOF
 compile_lisp "$WORK/prof-live.ta" "$WORK/prof-live.tabc"
-TA_PROF=1 timeout 60 "$TAVM" -q --profile="$WORK/prof-live-final" "$WORK/prof-live.tabc" \
-    >"$WORK/prof-live.out" 2>&1
-LIVE_RC=$?
+# The script's own convention is bare "$TAVM" (no timeout wrapper — GNU
+# timeout is not on the macOS runner and this script doesn't source
+# lib.sh's portable fallback). || LIVE_RC=$? keeps the failure diagnostic
+# reachable under set -e.
+LIVE_RC=0
+TA_PROF=1 "$TAVM" -q --profile="$WORK/prof-live-final" "$WORK/prof-live.tabc" \
+    >"$WORK/prof-live.out" 2>&1 || LIVE_RC=$?
 [ "$LIVE_RC" = "0" ] || {
     echo "CLI TEST FAIL: prof-live run exited $LIVE_RC (hang or crash)" >&2
     cat "$WORK/prof-live.out" >&2
