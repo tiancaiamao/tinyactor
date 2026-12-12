@@ -25,8 +25,12 @@
  *   kind: 1 SPAWN(parent,child)  2 SEND(from,to)  3 DIE(pid,reason)
  *         4 RUN(pid,_,dur_ns)   5 PARK(pid)      6 GC(pid,live,dur_ns)
  *         7 BUSINESS(原始 JSON 字符串)  8 DROP(delta,0,0)
+ *         9 SPAN(B/E business payload; also copied to trace-spans.bin)
  *   runtime / drop payload = 3 × int32 LE = 12B；BUSINESS payload  opaque。
  *   kind = 0 是队列环形边界的 skip 记录（payload 是 pad-16 字节），不入文件。
+ *
+ *   trace-spans.bin uses the same header/record format but is append-only.
+ *   SPAN records survive ring rotation; the decoder dedupes their copies.
  *
  * 并发：每 worker 一条有界 SPSC 字节队列（生产者 = 该 worker，消费者 =
  * 唯一写者线程），全进程 inflight 字节数以 CAS 限流；满则丢弃 + 计数，
@@ -54,6 +58,7 @@
 #define TRACE_DEFAULT_COUNT 4
 #define TRACE_DEFAULT_SIZE (1u << 20) /* 4 × 1 MiB 总预算 */
 #define TRACE_QUEUE_CAP (1u << 16)    /* 每 worker 64 KiB 字节环 */
+#define TRACE_LEDGER_NAME "trace-spans.bin"
 
 typedef enum {
     TR_SPAWN = 1,
@@ -64,6 +69,7 @@ typedef enum {
     TR_GC,
     TR_BIZ,
     TR_DROP,
+    TR_SPAN,
 } TraceKind;
 
 enum { TR_GROUP_SCHED = 1, TR_GROUP_GC = 2, TR_GROUP_ALL = 3 };
@@ -82,7 +88,9 @@ struct TraceSink {
     int count;
     uint64_t file_size;
     FILE *f;
+    FILE *ledger;
     char *fname;
+    char *ledger_name;
     uint64_t seq, file_bytes;
     int64_t epoch_ns, mono_ns;
     int64_t budget, max_payload;
@@ -241,17 +249,20 @@ void trace_gc(int pid, int live, int64_t t0) {
 
 /* ---- 写者线程 ---- */
 
-static void write_file_header(TraceSink *s) {
+static void write_header(FILE *f, int64_t epoch_ns, int64_t mono_ns, uint64_t seq) {
     unsigned char h[TRACE_HEADER] = {0};
     memcpy(h, TRACE_MAGIC, 8);
     uint32_t version = TRACE_VERSION, hsize = TRACE_HEADER;
-    uint64_t seq = s->seq;
     memcpy(h + 8, &version, 4);
     memcpy(h + 12, &hsize, 4);
-    memcpy(h + 16, &s->epoch_ns, 8);
-    memcpy(h + 24, &s->mono_ns, 8);
+    memcpy(h + 16, &epoch_ns, 8);
+    memcpy(h + 24, &mono_ns, 8);
     memcpy(h + 32, &seq, 8);
-    fwrite(h, 1, sizeof h, s->f);
+    fwrite(h, 1, sizeof h, f);
+}
+
+static void write_file_header(TraceSink *s) {
+    write_header(s->f, s->epoch_ns, s->mono_ns, s->seq);
     s->file_bytes = TRACE_HEADER;
 }
 
@@ -286,6 +297,12 @@ static void write_record(TraceSink *s, const unsigned char *rec, uint32_t len) {
     s->file_bytes += len;
 }
 
+/* Append-only span ledger: never rotates, so B/E metadata outlives the ring. */
+static void write_ledger(TraceSink *s, const unsigned char *rec, uint32_t len) {
+    if (s->ledger)
+        fwrite(rec, 1, len, s->ledger);
+}
+
 /* 消费一条队列字节；返回是否推动了 tail。 */
 static int drain_one(TraceSink *s, TraceQueue *q) {
     uint64_t tail = atomic_load_explicit(&q->tail, memory_order_relaxed);
@@ -311,6 +328,8 @@ static int drain_one(TraceSink *s, TraceQueue *q) {
                 memcpy(rec, env, TRACE_REC_HDR);
                 memcpy(rec + TRACE_REC_HDR, q->buf + off + TRACE_REC_HDR, len);
                 write_record(s, rec, (uint32_t)step);
+                if (kind == TR_SPAN)
+                    write_ledger(s, rec, (uint32_t)step);
                 free(rec);
             }
         }
@@ -387,6 +406,10 @@ static void *trace_writer(void *arg) {
                 fflush(s->f);
                 fsync(fileno(s->f));
             }
+            if (s->ledger) {
+                fflush(s->ledger);
+                fsync(fileno(s->ledger));
+            }
             atomic_store_explicit(&s->flush_done, target, memory_order_release);
             pthread_cond_broadcast(&s->cv);
         }
@@ -445,6 +468,10 @@ static void sink_stop(TraceSink *s) {
         fclose(s->f);
         s->f = NULL;
     }
+    if (s->ledger) {
+        fclose(s->ledger);
+        s->ledger = NULL;
+    }
     for (int i = 0; i < s->nqueues; i++)
         if (s->queues[i])
             atomic_store_explicit(&s->queues[i]->sink, NULL, memory_order_release);
@@ -456,6 +483,7 @@ static void sink_free(TraceSink *s) {
     pthread_mutex_destroy(&s->mu);
     free(s->dir);
     free(s->fname);
+    free(s->ledger_name);
     free(s);
 }
 
@@ -519,6 +547,20 @@ static Val trace_set_sink_fn(VM *vm, Proc *p, Val *args, int nargs) {
         free(s);
         return val_int(-1);
     }
+    size_t ledger_len = strlen(s->dir) + sizeof TRACE_LEDGER_NAME + 2;
+    s->ledger_name = malloc(ledger_len);
+    if (!s->ledger_name) {
+        sink_free(s);
+        return val_int(-1);
+    }
+    snprintf(s->ledger_name, ledger_len, "%s/%s", s->dir, TRACE_LEDGER_NAME);
+    unlink(s->ledger_name);
+    s->ledger = fopen(s->ledger_name, "ab");
+    if (!s->ledger) {
+        sink_free(s);
+        return val_int(-1);
+    }
+    write_header(s->ledger, s->epoch_ns, s->mono_ns, 0);
     s->count = count;
     s->file_size = (uint64_t)size;
     s->budget = count * size;
@@ -651,6 +693,17 @@ static Val trace_emit_fn(VM *vm, Proc *p, Val *args, int nargs) {
     return val_int(0);
 }
 
+static Val trace_span_fn(VM *vm, Proc *p, Val *args, int nargs) {
+    (void)vm;
+    (void)p;
+    (void)nargs;
+    if (!val_is_string(args[0]))
+        return val_int(-1);
+    HeapString *payload = val_get_string(args[0]);
+    emit_rec(TR_SPAN, payload->data, (uint32_t)payload->len, 0);
+    return val_int(0);
+}
+
 static Val trace_flush_fn(VM *vm, Proc *p, Val *args, int nargs) {
     (void)p;
     (void)args;
@@ -675,8 +728,9 @@ static TaFunc trace_funcs[] = {{"set_sink", trace_set_sink_fn, 3},
                                {"set", trace_set_fn, 1},
                                {"is_enabled", trace_is_enabled_fn, 1},
                                {"dropped", trace_dropped_fn, 0},
-                               {"emit", trace_emit_fn, 1},
+                                                                                             {"emit", trace_emit_fn, 1},
+                               {"span", trace_span_fn, 1},
                                {"flush", trace_flush_fn, 0},
                                {NULL, NULL, 0}};
 
-void vm_register_trace_module(VM *vm) { vm_register_module(vm, "trace", trace_funcs, 8); }
+void vm_register_trace_module(VM *vm) { vm_register_module(vm, "trace", trace_funcs, 9); }

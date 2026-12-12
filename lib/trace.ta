@@ -24,6 +24,9 @@
 //   emit(payload_json : String) -> Int
 //       payload is an opaque JSON object {name, phase, cat, fields}; emit does
 //       not parse or filter it. Decode with tools/trace_decode.
+//   span(payload_json : String) -> Int
+//       same payload, for B/E business spans. Also copied to append-only
+//       trace-spans.bin so span hierarchy survives ring rotation.
 //   flush() -> Int                    drain all queues + fsync; assertions and
 //                                    shutdown paths only (blocking).
 
@@ -34,4 +37,5 @@ external fn trace.set(selectors : List(String)) -> Int
 external fn trace.is_enabled(selector : String) -> Bool
 external fn trace.dropped() -> Int
 external fn trace.emit(payload_json : String) -> Int
+external fn trace.span(payload_json : String) -> Int
 external fn trace.flush() -> Int

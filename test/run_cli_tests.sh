@@ -242,7 +242,7 @@ import "tinyactor:lib/vm"
 
 fn emit_many(n) {
   if n <= 0 { nil } else {
-    let _ = trace.emit("{\"name\":\"turn\",\"phase\":\"X\",\"cat\":\"biz\",\"fields\":{}}")
+    let _ = trace.emit("{\"name\":\"turn\",\"phase\":\"X\",\"cat\":\"biz\",\"fields\":{\"dur_ms\":12,\"step\":1}}")
     emit_many(n - 1)
   }
 }
@@ -251,6 +251,8 @@ fn main() {
     print("sink open failed")
   } else {
     let _ = emit_many(200)
+    let _ = trace.emit("{\"name\":\"orphan-b\",\"phase\":\"B\",\"cat\":\"biz\",\"spanId\":\"orphan-b\",\"fields\":{}}")
+    let _ = trace.emit("{\"name\":\"orphan-e\",\"phase\":\"E\",\"cat\":\"biz\",\"spanId\":\"orphan-e\",\"fields\":{}}")
     print(trace.flush())
     print("done")
   }
@@ -320,8 +322,30 @@ fn main() {
   }
 }
 EOF
-mkdir -p "$WORK/tracedir" "$WORK/tracebiz" "$WORK/tracedrop" "$WORK/tracewrap" "$WORK/traceflush"
-for phase in runtime biz drop queue flush; do
+cat > "$WORK/trace_span.ta" <<'EOF'
+import "tinyactor:lib/trace"
+import "tinyactor:lib/vm"
+
+fn fill(n) {
+  if n <= 0 { nil } else {
+    let _ = trace.emit("{\"name\":\"wrap\",\"phase\":\"i\",\"cat\":\"biz\",\"fields\":{}}")
+    fill(n - 1)
+  }
+}
+fn main() {
+  if trace.set_sink(vm.get_arg(0), 2, 4096) != 0 {
+    print("sink open failed")
+  } else {
+    let b = trace.span("{\"name\":\"prompt\",\"phase\":\"B\",\"cat\":\"event\",\"spanId\":\"ledger-1\",\"parentSpanId\":\"\",\"fields\":{}}")
+    let e = trace.span("{\"name\":\"prompt\",\"phase\":\"E\",\"cat\":\"event\",\"spanId\":\"ledger-1\",\"parentSpanId\":\"\",\"fields\":{}}")
+    let _ = fill(400)
+    print(trace.flush())
+    print("done")
+  }
+}
+EOF
+mkdir -p "$WORK/tracedir" "$WORK/tracebiz" "$WORK/tracedrop" "$WORK/tracewrap" "$WORK/traceflush" "$WORK/tracespan"
+for phase in runtime biz drop queue flush span; do
     compile_lisp "$WORK/trace_$phase.ta" "$WORK/trace_$phase.tabc"
     case "$phase" in
         runtime) sink="$WORK/tracedir" ;;
@@ -329,6 +353,7 @@ for phase in runtime biz drop queue flush; do
         drop)    sink="$WORK/tracedrop" ;;
         queue)   sink="$WORK/tracewrap" ;;
         flush)   sink="$WORK/traceflush" ;;
+        span)    sink="$WORK/tracespan" ;;
     esac
     NWORKERS=4 "$TAVM" "$WORK/trace_$phase.tabc" "$sink" >"$WORK/trace_$phase.out" 2>&1
     grep -Fq "done" "$WORK/trace_$phase.out" || {
@@ -356,7 +381,7 @@ for marker in "groups ok" "set replaces" "all ok"; do
     }
 done
 # Business events wrap a 2 × 4096 file ring; decode both jsonl and Perfetto.
-[ "$(find "$WORK/tracebiz" -name 'trace-*.bin' | wc -l | tr -d ' ')" = "2" ] || {
+[ "$(find "$WORK/tracebiz" -name 'trace-*.bin' ! -name 'trace-spans.bin' | wc -l | tr -d ' ')" = "2" ] || {
     echo "CLI TEST FAIL: file ring did not wrap" >&2
     exit 1
 }
@@ -366,6 +391,7 @@ grep -q '"kind":"business"' "$WORK/trace.jsonl" || {
     exit 1
 }
 "$PROJECT_DIR/tools/trace_decode" --perfetto "$WORK/tracebiz"/trace-*.bin >"$WORK/trace.perfetto.json"
+"$PROJECT_DIR/tools/trace_decode" --perfetto "$WORK/tracedir"/trace-*.bin >"$WORK/trace.runtime.perfetto.json"
 grep -q '^{"traceEvents":\[' "$WORK/trace.perfetto.json" || {
     echo "CLI TEST FAIL: perfetto wrapper missing" >&2
     exit 1
@@ -374,6 +400,30 @@ grep -q '"name":"turn"' "$WORK/trace.perfetto.json" || {
     echo "CLI TEST FAIL: perfetto lost business name" >&2
     exit 1
 }
+python3 - "$WORK/trace.runtime.perfetto.json" "$WORK/trace.perfetto.json" <<'PY'
+import json
+import sys
+
+runtime, biz = (json.load(open(p))["traceEvents"] for p in sys.argv[1:])
+if not any(e["cat"] == "sched" and e["name"] == "park" for e in runtime):
+    raise SystemExit("CLI TEST FAIL: perfetto lost park name")
+if not any(e["name"] == "run" and e["ph"] == "X" and e.get("dur", 0) > 0
+           for e in runtime):
+    raise SystemExit("CLI TEST FAIL: perfetto lost runtime run span")
+if not any(e["name"] == "park" and e["ph"] == "i" and e.get("s") == "t"
+           for e in runtime):
+    raise SystemExit("CLI TEST FAIL: perfetto lost runtime park instant")
+if not any(e["name"] == "turn" and e["cat"] == "biz" and e["ph"] == "X"
+           for e in biz):
+    raise SystemExit("CLI TEST FAIL: perfetto lost business name/cat/phase")
+span = next(e for e in biz if e["name"] == "turn")
+if span.get("tid") != 1 or span.get("dur") != 12000:
+    raise SystemExit("CLI TEST FAIL: perfetto lost business span shape: %r" % span)
+if span.get("args") != {"dur_ms": 12, "step": 1}:
+    raise SystemExit("CLI TEST FAIL: perfetto wrapped fields in payload: %r" % span)
+if any(e["name"] in ("orphan-b", "orphan-e") for e in biz):
+    raise SystemExit("CLI TEST FAIL: perfetto kept unbalanced B/E span")
+PY
 # Queue ring wraps at 64 KiB. A tight emit loop can outrun the writer, so
 # bounded-queue drops are expected; what matters is that records crossing the
 # boundary stay intact (decoder parses them all) and drops are visible.
@@ -390,6 +440,28 @@ wrap_count="$(grep -c '"name":"wrap"' "$WORK/trace.queue.jsonl" || true)"
 flush_count="$(grep -c '"name":"flush"' "$WORK/trace.flush.jsonl" || true)"
 [ "$flush_count" -eq 200 ] || {
     echo "CLI TEST FAIL: flush lost records ($flush_count/200)" >&2
+    exit 1
+}
+
+# Span ledger keeps B/E after the 8 KiB ring has wrapped many times.
+"$PROJECT_DIR/tools/trace_decode" "$WORK/tracespan"/trace-*.bin >"$WORK/trace.span.jsonl"
+span_b="$(grep -c '"phase":"B"' "$WORK/trace.span.jsonl" || true)"
+span_e="$(grep -c '"phase":"E"' "$WORK/trace.span.jsonl" || true)"
+[ "$span_b" -eq 1 ] || {
+    echo "CLI TEST FAIL: span ledger lost B ($span_b)" >&2
+    exit 1
+}
+[ "$span_e" -eq 1 ] || {
+    echo "CLI TEST FAIL: span ledger lost E ($span_e)" >&2
+    exit 1
+}
+"$PROJECT_DIR/tools/trace_decode" --perfetto "$WORK/tracespan"/trace-*.bin >"$WORK/trace.span.perfetto.json"
+grep -Fq '"name":"prompt","cat":"event","ph":"B"' "$WORK/trace.span.perfetto.json" || {
+    echo "CLI TEST FAIL: span ledger B missing from Perfetto" >&2
+    exit 1
+}
+grep -Fq '"name":"prompt","cat":"event","ph":"E"' "$WORK/trace.span.perfetto.json" || {
+    echo "CLI TEST FAIL: span ledger E missing from Perfetto" >&2
     exit 1
 }
 

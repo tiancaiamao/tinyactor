@@ -19,6 +19,7 @@ trace.set_sink(path, count, size)   # 托管文件环；count/size 可省（默�
 trace.enable(selector) / disable(selector) / set(selectors) / is_enabled(selector)
 trace.dropped() -> Int              # 丢弃累计条数（队列满 + 单条超限两类）
 trace.emit(payload_json)            # 业务事件入口（TA→C external fn）
+trace.span(payload_json)            # business B/E; ring copy + append-only ledger
 trace.flush()                       # 排空全部队列 + fsync；测试断言与关停路径用
 ```
 
@@ -52,6 +53,9 @@ trace.flush()                       # 排空全部队列 + fsync；测试断言�
   改版。信封宽度与超限策略
     （单条超过队列容量的记录整条丢弃并计数，计入 `dropped()`）由实现定，字节布局以
   `src/trace.c` 与 `tools/trace_decode` 为准。
+- **span ledger**：B/E 业务事件（kind=9 `SPAN`）除写入有界环外，还复制进
+  `trace-spans.bin`；该文件不轮转，长 run 环绕后仍保留完整层级。解码器
+  按 `ts + payload` 去掉 ledger/ring 重复副本，Perfetto 输出再丢弃孤儿 B/E。
 - **`List(TraceEvent)` 不跨 C→TA 边界**：热路径红线，不变。
 
 ## 删除清单
@@ -64,17 +68,20 @@ dump 生成代码。API 是唯一入口，没有过渡层。
 
 `tools/trace_decode` 归 runtime（谁定义格式谁带解码器），输出逐条 jsonl
 和 Perfetto 包装 JSON 两种形态。Perfetto 转换离线做，进程内不生成
-Chrome trace。
+Chrome trace。解码器同时读环文件和 `trace-spans.bin`；JSONL 保留全部
+不重复原始记录，Perfetto 只保留成对 span。
 
 ## 应用侧（ai6）
 
 - 业务事件（llm/tool/log/delta/actor_spawn 登记）经 TA→C external fn
-  `emit` 进同一 sink；业务事件频率低（每 turn 几十条），TA 侧序列化
-  JSON 一次的分配成本可接受。
+  `emit` 进同一 sink；B/E span 走 `span`，额外进 append-only ledger。业务事件
+  频率低（每 turn 几十条），TA 侧序列化 JSON 一次的分配成本可接受。Perfetto
+  的配对检查放在离线 decoder：孤儿 B/E 不参与输出，避免 importer 因不完整
+  层级报错；JSONL 仍保留原始记录。
 - ai6 现有 trace 管线（jsonl 写入器、perfetto 分段重建、trace actor、
   spans 记账）删除——selector 解析仍在应用侧（config.ta）；模块退化为
-  无状态纯函数封装（span id 生成 + 序列化 + emit）；parent 校验取消
-  （perfetto 本就容忍孤儿事件）。
+  无状态纯函数封装（span id 生成 + 序列化 + emit）；parent 校验由 decoder
+  的 B/E 配对承担。
 - `/set trace-events` 双层分发：runtime 组走本 API（**默认出厂关闭**，
   `/set` 随时开），业务组在 TA 侧 emit 封装过滤（C 层对业务 payload
   无知）。
