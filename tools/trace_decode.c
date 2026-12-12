@@ -28,6 +28,7 @@ typedef struct {
     uint16_t kind;
     uint32_t seq;
     unsigned char *payload;
+    int skip;
 } Record;
 
 typedef struct {
@@ -106,7 +107,7 @@ static void decode_file(Records *rs, const char *path) {
             break;
         }
         if (kind >= TR_SPAWN && kind <= TR_DROP) {
-            Record r = {ts, len, kind, seq, NULL};
+            Record r = {ts, len, kind, seq, NULL, 0};
             if (len) {
                 r.payload = malloc(len);
                 if (!r.payload) {
@@ -396,6 +397,76 @@ static void print_perfetto(const Record *r) {
     }
 }
 
+/* Perfetto 不 tolerate 孤儿 B/E：文件环截断后只保留完整 span。 */
+static void drop_unbalanced_spans(Records *rs) {
+    size_t nspan = 0;
+    int *idx = malloc((rs->n ? rs->n : 1) * sizeof(int));
+    if (!idx)
+        exit(1);
+    for (size_t i = 0; i < rs->n; i++) {
+        if (rs->v[i].kind != TR_BIZ)
+            continue;
+        char *ph = json_string_field(rs->v[i].payload, rs->v[i].len, "phase");
+        if (ph && ph[1] == 0 && (ph[0] == 'B' || ph[0] == 'E')) {
+            rs->v[i].skip = 1;
+            idx[nspan++] = (int)i;
+        }
+        free(ph);
+    }
+    if (!nspan) {
+        free(idx);
+        return;
+    }
+    unsigned char *done = calloc(nspan, 1);
+    if (!done)
+        exit(1);
+    for (size_t a = 0; a < nspan; a++) {
+        if (done[a])
+            continue;
+        char *sid = json_string_field(rs->v[idx[a]].payload, rs->v[idx[a]].len, "spanId");
+        size_t *group = malloc(nspan * sizeof(size_t));
+        if (!group)
+            exit(1);
+        size_t g = 0;
+        for (size_t b = a; b < nspan; b++) {
+            if (done[b])
+                continue;
+            char *s = json_string_field(rs->v[idx[b]].payload, rs->v[idx[b]].len, "spanId");
+            int same = (!sid && !s) || (sid && s && !strcmp(sid, s));
+            free(s);
+            if (same) {
+                group[g++] = b;
+                done[b] = 1;
+            }
+        }
+        int want_begin = 1;
+        size_t last_begin = (size_t)-1;
+        for (size_t k = 0; k < g; k++) {
+            Record *r = &rs->v[idx[group[k]]];
+            char *ph = json_string_field(r->payload, r->len, "phase");
+            int is_b = ph && ph[1] == 0 && ph[0] == 'B';
+            int is_e = ph && ph[1] == 0 && ph[0] == 'E';
+            if (want_begin && is_b) {
+                r->skip = 0;
+                last_begin = group[k];
+                want_begin = 0;
+            } else if (!want_begin && is_e) {
+                r->skip = 0;
+                want_begin = 1;
+            } else {
+                r->skip = 1;
+            }
+            free(ph);
+        }
+        if (!want_begin && last_begin != (size_t)-1)
+            rs->v[idx[last_begin]].skip = 1;
+        free(group);
+        free(sid);
+    }
+    free(done);
+    free(idx);
+}
+
 int main(int argc, char **argv) {
     int perfetto = 0, i = 1;
     if (i < argc && !strcmp(argv[i], "--perfetto")) {
@@ -411,8 +482,12 @@ int main(int argc, char **argv) {
         decode_file(&rs, argv[i]);
     qsort(rs.v, rs.n, sizeof(Record), cmp_record);
     if (perfetto)
+        drop_unbalanced_spans(&rs);
+    if (perfetto)
         fputs("{\"traceEvents\":[", stdout);
     for (size_t j = 0; j < rs.n; j++) {
+        if (perfetto && rs.v[j].skip)
+            continue;
         if (perfetto) {
             if (j)
                 putchar(',');
