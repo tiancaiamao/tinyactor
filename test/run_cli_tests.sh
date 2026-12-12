@@ -242,7 +242,7 @@ import "tinyactor:lib/vm"
 
 fn emit_many(n) {
   if n <= 0 { nil } else {
-    let _ = trace.emit("{\"name\":\"turn\",\"phase\":\"X\",\"cat\":\"biz\",\"fields\":{}}")
+    let _ = trace.emit("{\"name\":\"turn\",\"phase\":\"X\",\"cat\":\"biz\",\"fields\":{\"dur_ms\":12,\"step\":1}}")
     emit_many(n - 1)
   }
 }
@@ -382,10 +382,20 @@ import sys
 runtime, biz = (json.load(open(p))["traceEvents"] for p in sys.argv[1:])
 if not any(e["cat"] == "sched" and e["name"] == "park" for e in runtime):
     raise SystemExit("CLI TEST FAIL: perfetto lost park name")
-if not any(e["name"] == "turn" and e["cat"] == "biz" and e["ph"] == "X" for e in biz):
+if not any(e["name"] == "run" and e["ph"] == "X" and e.get("dur", 0) > 0
+           for e in runtime):
+    raise SystemExit("CLI TEST FAIL: perfetto lost runtime run span")
+if not any(e["name"] == "park" and e["ph"] == "I" and e.get("s") == "t"
+           for e in runtime):
+    raise SystemExit("CLI TEST FAIL: perfetto lost runtime park instant")
+if not any(e["name"] == "turn" and e["cat"] == "biz" and e["ph"] == "X"
+           for e in biz):
     raise SystemExit("CLI TEST FAIL: perfetto lost business name/cat/phase")
-if not any(e.get("args", {}).get("payload", {}).get("name") == "turn" for e in biz):
-    raise SystemExit("CLI TEST FAIL: perfetto lost business payload")
+span = next(e for e in biz if e["name"] == "turn")
+if span.get("tid") != 1 or span.get("dur") != 12000:
+    raise SystemExit("CLI TEST FAIL: perfetto lost business span shape: %r" % span)
+if span.get("args") != {"dur_ms": 12, "step": 1}:
+    raise SystemExit("CLI TEST FAIL: perfetto wrapped fields in payload: %r" % span)
 PY
 # Queue ring wraps at 64 KiB. A tight emit loop can outrun the writer, so
 # bounded-queue drops are expected; what matters is that records crossing the
