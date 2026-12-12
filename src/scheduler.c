@@ -1120,6 +1120,7 @@ static void worker_loop(VM *vm, int entry_pid, int ring_idx) {
             if (p && atomic_load(&p->state) == PROC_RUNNING &&
                 atomic_compare_exchange_strong(&p->owner, &expected, 1)) {
                 int64_t run_t0 = trace_now();
+                prof_arm_proc(p); /* 首片起点 = 真正开跑时刻：入队等待不进账 */
                 int r = run_proc(vm, p);
                 trace_run_end(pid, run_t0);
                 /* 收尾换手：exchange 拿下 owner 的瞬间就让出所有权，同时拿到

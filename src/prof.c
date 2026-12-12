@@ -27,15 +27,16 @@
  *     mystery C-frame instead.
  *   - Portable and deterministic (no async-signal-safety concerns).
  *
- * Output (written by prof_finish):
+ * Dump paths (prof_finish at run end, prof_dump_snapshot for live dumps):
  *   <base>.json    — Speedscope format: open in https://www.speedscope.app
  *   <base>.folded  — Brendan Gregg folded stacks: flamegraph.pl compatible
  *   stderr summary — total time, samples, top-10 hot functions
  *
- * vm->prof_on is set once in prof_init (before the run loop starts) and
- * cleared in prof_finish; the run loop only reads it at budget
- * boundaries (the TICK check on control-transfer instructions), so the
- * hot path pays ~zero when profiling is off.
+ * prof_on reads: the TICK check samples at budget boundaries; prof_init /
+ * prof_init / prof_finish flip it — all run on a worker thread (TICK
+ * publishers, cfunc dispatch, the live-dump call site), never from a signal
+ * handler or another thread mid-slice, so plain int stays sound.
+ * When off, the hot loop pays ~zero.
  */
 
 #include "ta.h"
@@ -191,6 +192,13 @@ void prof_init(VM *vm, const char *out_path) {
     vm->prof_on = 1;
     ps->wall_start_ns = prof_now_ns();
 }
+
+/* Reset p->prof_last before run_proc's first slice: run_proc anchors each
+ * entry's slice time at its own start (below), so a proc's FIRST slice after
+ * spawn/queue would otherwise charge its queue-wait time to a stale timestamp
+ * (usually 0 → one gigantic bogus sample). Called when the proc leaves the
+ * runq: only a worker's run_proc runs it next, so no fence needed. */
+void prof_arm_proc(Proc *p) { p->prof_last = prof_now_ns(); }
 
 void prof_collect(VM *vm, Proc *p, uint64_t dt_ns) {
     ProfState *ps = vm->prof;
@@ -414,6 +422,20 @@ static void prof_write_file(const char *base, const char *ext, const VM *vm, con
         fprintf(stderr, "profiler: cannot write %s\n", path);
     }
     free(path);
+}
+
+/* 快照 → <path>.json + <path>.folded（不做摘要、不排序、不释放：采样继续，
+ * 与终局 dump 共用同一份状态）。每个文件独立 fopen，一半失败不拦另一半 ——
+ * 输出是可选产物（prof_write_file 同一立场）。活体 dump 的输出路径由调用方
+ * 提供（cfunc = TA 传入），终局 dump 沿用 prof_init 的 base。 */
+void prof_dump_snapshot(VM *vm, const char *path) {
+    ProfState *ps = vm->prof;
+    if (!ps)
+        return;
+    pthread_mutex_lock(&ps->lock);
+    prof_write_file(path, "json", vm, ps, prof_write_json);
+    prof_write_file(path, "folded", vm, ps, prof_write_folded);
+    pthread_mutex_unlock(&ps->lock);
 }
 
 void prof_finish(VM *vm) {

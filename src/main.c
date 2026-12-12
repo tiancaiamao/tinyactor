@@ -737,7 +737,13 @@ int main(int argc, char **argv) {
         }
     }
     if (!path) {
-        fprintf(stderr, "usage: %s [-q] [--profile[=base]] prog.tabc [target-args...]\n", argv[0]);
+        fprintf(stderr,
+                "usage: %s [-q] [--profile[=base]] prog.tabc [target-args...]\n"
+                "  --profile[=base]  sampling profiler; writes <base>.json (speedscope) +\n"
+                "                    <base>.folded (flamegraph.pl) at run end\n"
+                "  TA_PROF=1         arms vm.prof_dump: a running image can dump live\n"
+                "                    snapshots mid-run (same --profile requirement)\n",
+                argv[0]);
         return 1;
     }
     Proc *entry = host_init();
@@ -757,8 +763,13 @@ int main(int argc, char **argv) {
     parse_unit(path);
     link_unit();
     install_frame_hooks();
-    if (prof_out)
+    if (prof_out) {
         prof_init(g_vm, prof_out);
+        /* TA_PROF=1（与 --profile 同设）：武装 vm.prof_dump —— 长跑进程中途
+         * 抓火焰图的门。只在 worker 正常上下文读，布尔语义无同步需求。 */
+        const char *live = getenv("TA_PROF");
+        g_vm->prof_live_armed = (live && *live && strcmp(live, "0") != 0);
+    }
     vm_run(g_vm, entry);
     /* PR #104 诊断：TA_DUMP_INTERNS=<path> 时 dump 全局 intern 表（每行
      * "idx name"，按 intern 序，非可打印字符转 ?）；未设置 → 零影响。 */

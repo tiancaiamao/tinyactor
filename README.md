@@ -35,6 +35,7 @@ $ ./tinyactor run hello.ta
 
 - **Builtin modules** — `net` / `http` / `bufio` / `result` / `option` / `list` / `str` / `math`.
 - **Lightweight** — the C VM is only a few thousand lines (VM / scheduler / per-process GC / NaN-boxed values). Full design in [docs/design.md](docs/design.md).
+- **Observability** — sampling profiler (`tavm --profile[=base]`: speedscope json + folded stacks at run end) and a unified event sink (`trace.set_sink`, see [docs/trace-design.md](docs/trace-design.md)). With `--profile` + `TA_PROF=1`, a running image can dump live TA-level flame graphs mid-run via `vm.prof_dump(path)` — no restart needed.
 
 ## Quick start
 
