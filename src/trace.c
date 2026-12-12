@@ -728,7 +728,7 @@ static TaFunc trace_funcs[] = {{"set_sink", trace_set_sink_fn, 3},
                                {"set", trace_set_fn, 1},
                                {"is_enabled", trace_is_enabled_fn, 1},
                                {"dropped", trace_dropped_fn, 0},
-                                                                                             {"emit", trace_emit_fn, 1},
+                               {"emit", trace_emit_fn, 1},
                                {"span", trace_span_fn, 1},
                                {"flush", trace_flush_fn, 0},
                                {NULL, NULL, 0}};

@@ -143,8 +143,8 @@ static int cmp_record(const void *x, const void *y) {
 
 /* trace-spans.bin duplicates ring B/E records; normal emits are never deduped. */
 static int same_span_copy(const Record *a, const Record *b) {
-    int pair = (a->kind == TR_BIZ && b->kind == TR_SPAN) ||
-               (a->kind == TR_SPAN && b->kind == TR_BIZ);
+    int pair =
+        (a->kind == TR_BIZ && b->kind == TR_SPAN) || (a->kind == TR_SPAN && b->kind == TR_BIZ);
     return pair && a->ts == b->ts && a->len == b->len &&
            (!a->len || !memcmp(a->payload, b->payload, a->len));
 }
@@ -152,7 +152,7 @@ static int same_span_copy(const Record *a, const Record *b) {
 static void dedup_business(Records *rs) {
     size_t w = 0;
     for (size_t i = 0; i < rs->n; i++) {
-                        if (rs->v[i].kind == TR_SPAN) {
+        if (rs->v[i].kind == TR_SPAN) {
             int duplicate = 0;
             /* Ledger records carry seq=0, so they sort before ring copies. */
             for (size_t k = i + 1; k < rs->n && rs->v[k].ts == rs->v[i].ts; k++) {
@@ -532,7 +532,7 @@ int main(int argc, char **argv) {
         drop_unbalanced_spans(&rs);
     if (perfetto)
         fputs("{\"traceEvents\":[", stdout);
-        int first = 1;
+    int first = 1;
     for (size_t j = 0; j < rs.n; j++) {
         if (perfetto && rs.v[j].skip)
             continue;
