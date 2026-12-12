@@ -385,7 +385,7 @@ if not any(e["cat"] == "sched" and e["name"] == "park" for e in runtime):
 if not any(e["name"] == "run" and e["ph"] == "X" and e.get("dur", 0) > 0
            for e in runtime):
     raise SystemExit("CLI TEST FAIL: perfetto lost runtime run span")
-if not any(e["name"] == "park" and e["ph"] == "I" and e.get("s") == "t"
+if not any(e["name"] == "park" and e["ph"] == "i" and e.get("s") == "t"
            for e in runtime):
     raise SystemExit("CLI TEST FAIL: perfetto lost runtime park instant")
 if not any(e["name"] == "turn" and e["cat"] == "biz" and e["ph"] == "X"

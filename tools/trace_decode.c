@@ -324,18 +324,18 @@ static void print_jsonl(const Record *r) {
 }
 
 static void print_perfetto(const Record *r) {
-    double us = (double)r->ts / 1000.0;
+    int64_t us = r->ts / 1000;
     switch (r->kind) {
     case TR_RUN:
-        printf("{\"name\":\"run\",\"cat\":\"sched\",\"ph\":\"X\",\"ts\":%.1f,"
-               "\"pid\":1,\"tid\":%d,\"dur\":%.1f}",
-               us, field(r, 0), (double)field(r, 2) / 1000.0);
+        printf("{\"name\":\"run\",\"cat\":\"sched\",\"ph\":\"X\",\"ts\":%" PRId64 ","
+               "\"pid\":1,\"tid\":%d,\"dur\":%" PRId64 "}",
+               us, field(r, 0), field(r, 0) ? (int64_t)field(r, 2) / 1000 : 0);
         break;
     case TR_GC:
-        printf("{\"name\":\"gc\",\"cat\":\"sched\",\"ph\":\"I\",\"ts\":%.1f,"
+        printf("{\"name\":\"gc\",\"cat\":\"sched\",\"ph\":\"i\",\"ts\":%" PRId64 ","
                "\"pid\":1,\"tid\":%d,\"s\":\"t\","
-               "\"args\":{\"live\":%d,\"dur_us\":%.1f}}",
-               us, field(r, 0), field(r, 1), (double)field(r, 2) / 1000.0);
+               "\"args\":{\"live\":%d,\"dur_us\":%" PRId64 "}}",
+               us, field(r, 0), field(r, 1), (int64_t)field(r, 2) / 1000);
         break;
     case TR_SPAWN:
     case TR_SEND:
@@ -345,7 +345,7 @@ static void print_perfetto(const Record *r) {
         const char *names[] = {"spawn", "send", "die", NULL, "park"};
         const char *args[] = {"child", "to", "reason", NULL, NULL};
         int i = r->kind - TR_SPAWN;
-        printf("{\"name\":\"%s\",\"cat\":\"sched\",\"ph\":\"I\",\"ts\":%.1f,"
+        printf("{\"name\":\"%s\",\"cat\":\"sched\",\"ph\":\"i\",\"ts\":%" PRId64 ","
                "\"pid\":1,\"tid\":%d,\"s\":\"t\"",
                names[i], us, field(r, 0));
         if (args[i])
@@ -354,7 +354,7 @@ static void print_perfetto(const Record *r) {
         break;
     }
     case TR_DROP:
-        printf("{\"name\":\"drop\",\"cat\":\"trace\",\"ph\":\"I\",\"ts\":%.1f,"
+        printf("{\"name\":\"drop\",\"cat\":\"trace\",\"ph\":\"i\",\"ts\":%" PRId64 ","
                "\"pid\":1,\"tid\":1,\"s\":\"t\",\"args\":{\"count\":%d}}",
                us, field(r, 0));
         break;
@@ -367,19 +367,19 @@ static void print_perfetto(const Record *r) {
         int32_t dur_ms = json_int_field(r->payload, r->len, "dur_ms");
         if (!dur_ms)
             dur_ms = json_int_field(r->payload, r->len, "duration_ms");
-        const char *ph = "I";
+        const char *ph = "i";
         if (phase && phase[1] == 0) {
-            if (strchr("XBEI", phase[0]))
+            if (strchr("XBE", phase[0]))
                 ph = phase;
-            else if (phase[0] == 'i')
-                ph = "I";
+            else if (phase[0] == 'I' || phase[0] == 'i')
+                ph = "i";
         }
-        printf("{\"name\":\"%s\",\"cat\":\"%s\",\"ph\":\"%s\",\"ts\":%.1f,"
+        printf("{\"name\":\"%s\",\"cat\":\"%s\",\"ph\":\"%s\",\"ts\":%" PRId64 ","
                "\"pid\":1,\"tid\":1",
                name ? name : "business", cat ? cat : "biz", ph, us);
         if (!strcmp(ph, "X") && dur_ms > 0)
-            printf(",\"dur\":%ld", (long)dur_ms * 1000);
-        if (!strcmp(ph, "I"))
+            printf(",\"dur\":%lld", (long long)dur_ms * 1000);
+        if (!strcmp(ph, "i"))
             fputs(",\"s\":\"t\"", stdout);
         fputs(",\"args\":", stdout);
         if (fields && fields_len && fields[0] == '{')
