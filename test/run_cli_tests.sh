@@ -251,6 +251,8 @@ fn main() {
     print("sink open failed")
   } else {
     let _ = emit_many(200)
+    let _ = trace.emit("{\"name\":\"orphan-b\",\"phase\":\"B\",\"cat\":\"biz\",\"spanId\":\"orphan-b\",\"fields\":{}}")
+    let _ = trace.emit("{\"name\":\"orphan-e\",\"phase\":\"E\",\"cat\":\"biz\",\"spanId\":\"orphan-e\",\"fields\":{}}")
     print(trace.flush())
     print("done")
   }
@@ -396,6 +398,8 @@ if span.get("tid") != 1 or span.get("dur") != 12000:
     raise SystemExit("CLI TEST FAIL: perfetto lost business span shape: %r" % span)
 if span.get("args") != {"dur_ms": 12, "step": 1}:
     raise SystemExit("CLI TEST FAIL: perfetto wrapped fields in payload: %r" % span)
+if any(e["name"] in ("orphan-b", "orphan-e") for e in biz):
+    raise SystemExit("CLI TEST FAIL: perfetto kept unbalanced B/E span")
 PY
 # Queue ring wraps at 64 KiB. A tight emit loop can outrun the writer, so
 # bounded-queue drops are expected; what matters is that records crossing the
