@@ -213,6 +213,46 @@ expected_pattern() {
   grep -m1 '^// expect: ' "$file" 2>/dev/null | sed 's/^\/\/ expect: //'
 }
 
+# sanitizer_reports LOG -> print sanitizer report blocks (TSAN / ASAN /
+# UBSAN) verbatim, each capped in aggregate by SANITIZER_REPORT_MAX_LINES.
+# A block runs from its header (a `WARNING:|ERROR: <X>Sanitizer:` line or a
+# UBSAN `: runtime error:` line — both pid-prefixed forms tolerated) through
+# its `SUMMARY: <X>Sanitizer:` line, with one leading `====` separator kept
+# for visual framing. A report is ~40 lines before the two racing stacks'
+# #0/#1 frames appear, so printing it whole is what makes a red sanitizer
+# gate diagnosable (tail -10 cuts exactly those frames); the cap keeps a
+# log peppered with dozens of reports from flooding CI output.
+SANITIZER_REPORT_MAX_LINES="${SANITIZER_REPORT_MAX_LINES:-200}"
+sanitizer_reports() {
+  awk -v max_lines="$SANITIZER_REPORT_MAX_LINES" '
+    { line[NR] = $0 }
+    start == 0 && (/WARNING: [A-Za-z]*Sanitizer: / || /ERROR: [A-Za-z]*Sanitizer: / ||
+                   /: runtime error: /) { start = NR }
+    /^SUMMARY: [A-Za-z]*Sanitizer:/ {
+      s = (start > 0) ? start : NR
+      start = 0
+      if (s > 1 && line[s-1] ~ /^={5,}$/) s--
+      for (i = s; i <= NR && printed < max_lines; i++) {
+        print line[i]
+        printed++
+      }
+    }
+  ' "$1"
+}
+
+# print_fail_context LOG — the failure-scene printer shared by every
+# positive-test FAIL branch: sanitizer reports are extracted whole (see
+# sanitizer_reports), everything else keeps the short readable tail.
+print_fail_context() {
+  local reports
+  reports=$(sanitizer_reports "$1")
+  if [ -n "$reports" ]; then
+    echo "$reports" | sed 's/^/    | /'
+  else
+    sed 's/^/    | /' "$1" | tail -10
+  fi
+}
+
 # run_test: run a single .ta file via tinyactor run
 run_test() {
   local file="$1"
@@ -315,7 +355,7 @@ run_test() {
     elif [ $exit_code -ne 0 ]; then
     echo -e "${RED}❌ FAIL${NC} (exit $exit_code) (${elapsed}s)"
     # 失败现场：正例 exit!=0 时把捕获的输出留痕，CI 上才有得查
-    sed 's/^/    | /' "$log" | tail -10
+    print_fail_context "$log"
     FAILED=$((FAILED + 1))
     FAILED_TESTS+=("run $base")
   elif [ -z "$output" ]; then
@@ -333,7 +373,7 @@ run_test() {
     if [ -n "$fail" ]; then
       echo -e "${RED}❌ FAIL${NC} ($fail) (${elapsed}s)"
       # 失败现场：期望输出缺失时同样留痕（CI 上才有得查）
-      sed 's/^/    | /' "$log" | tail -10
+      print_fail_context "$log"
       FAILED=$((FAILED + 1))
       FAILED_TESTS+=("run $base ($fail)")
     else
