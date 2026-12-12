@@ -34,39 +34,100 @@ PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 # 摊到 TEST_JOBS 个 worker 上——为什么、怎么记账都写在该文件顶部。
 . "$SCRIPT_DIR/pool.sh"
 
-# Portable timeout: GNU timeout is not installed on macOS by default.
-# Fall back to gtimeout (coreutils via Homebrew) or a shell implementation
-# with the same semantics for the harness: exit 124 when the command exceeds
-# the limit, otherwise the command's own exit status.
-if ! command -v timeout >/dev/null 2>&1; then
-  if command -v gtimeout >/dev/null 2>&1; then
-        timeout() { gtimeout "$@"; }
-  else
-    timeout() {
-      local secs=$1; shift
-      # 后台命令的默认 stdin 是 /dev/null；fd 0 是管道时（stdin-fd0 用例）
-      # 必须先存一份，否则被测进程一上来就读到 EOF。
-      exec 9<&0
-      "$@" <&9 &
-      local pid=$!
-      local waited=0
-      while kill -0 "$pid" 2>/dev/null; do
-        if [ "$waited" -ge "$secs" ]; then
-          kill -TERM "$pid" 2>/dev/null
-          wait "$pid" 2>/dev/null
-          exec 9<&-
-          return 124
-        fi
-        sleep 1
-        waited=$((waited + 1))
-      done
-      wait "$pid"
-      local status=$?
-      exec 9<&-
-      return $status
-    }
+# ---- run_with_timeout：被测命令的整树超时（issue #623）------------------
+# 事故链路：timeout -> bash 包装层 -> tinyactor(shell) -> $TAVM。外层 timeout
+# 的 SIGTERM 只落在链条中间的 bash 包装层，包装层死后 $TAVM 被 reparent 到
+# PID 1，成为孤儿继续烧核。修法不是换信号，而是让被测命令从出生就独占
+# 进程组：超时时按**进程组** TERM -> 宽限 -> KILL，收尾后确认组已空——
+# 不允许"发了信号就假定成功"。
+#
+# 进程组由谁创建（按平台二选一，都是"新会话"，顺带免疫 SIGTTIN/TTOU）：
+#   - Linux:  setsid（util-linux）
+#   - macOS:  /usr/bin/perl 的 POSIX::setsid（macOS 不带 setsid）
+# 能力边界：组 kill 只能收回"组成员"。被测进程若自己调 setsid() 建新会话
+# 即逃出本组，TERM/KILL 收不到它——此时收尾校验看到组已空，不会有
+# WARNING。"不留孤儿"是对本组内进程树的承诺，不是对任意后代的无条件承诺。
+# 计时器统一用 bash 轮询：GNU timeout / gtimeout / 纯 bash 三条旧路径收敛成
+# 这一份实现——超时语义只有一处，不存在平台漂移。退出码语义与 GNU timeout
+# 一致：超时 124，否则命令自身状态（含 128+sig 的信号死亡传播，crash 测试
+# 靠这个断言退出码）。
+
+# SIGTERM 之后、SIGKILL 之前的宽限（秒），给忽略 SIGTERM 的进程升级窗口。
+# 回归门 test/run_kill_tree_tests.sh 要在 <10s 内证明 KILL 升级，默认值按
+# 它的预算校准；要拉长用环境变量，不加配置面。
+RUN_TIMEOUT_KILL_GRACE="${RUN_TIMEOUT_KILL_GRACE:-3}"
+
+# _spawn_session_leader cmd...：调用方必须以 `_spawn_session_leader ... &`
+# 调用并在后台子壳里 exec——这样 $! 恰好就是 setsid() 之后自任组领袖的那个
+# pid，超时路径才能按 -PGID 精确收整棵树。
+_spawn_session_leader() {
+  if command -v setsid >/dev/null 2>&1; then
+    exec setsid "$@"
   fi
-fi
+  # setsid() 失败（子壳恰为既有组领袖，概率≈0）时 perl 直接退出非零，
+  # run_with_timeout 的 wait 会把这个失败亮出来，不会静默退化。
+  exec perl -e 'use POSIX qw(setsid); setsid(); exec @ARGV or exit 127' -- "$@"
+}
+
+# run_with_timeout <secs> <cmd...>
+#   副作用：RUN_TIMEOUT_LAST_PGID 记录本次进程组，供收尾校验/测试断言用。
+#   契约：fd8（stdin 保存）/fd9（stderr 保存）是本函数的实现细节，意味着
+#   同一 shell 内不得并发调用 run_with_timeout——今天所有入口都满足：
+#   pool worker 是独立子进程，fd 天然隔离。
+run_with_timeout() {
+  local secs=$1; shift
+  # 非交互 bash 会把后台 job 的 stdin 接到 /dev/null；fd 0 是管道时
+  # （stdin-fd0 / io-fd0 用例）被测进程就会一上来读到 EOF。后台化之前先把
+  # fd0 存到高位 fd，再把这份重定向给被测进程（9 已被上面的 stderr 保存
+  # 占用，stdin 用 8）。子进程持有自己的 dup，spawn 完立刻关掉 8。
+  exec 8<&0
+  _spawn_session_leader "$@" <&8 &
+  local pgid=$!
+  exec 8<&-
+  RUN_TIMEOUT_LAST_PGID=$pgid
+
+  # 轮询期间压掉 bash 的后台 job 死亡通告（"... Segmentation fault: 11 ..."）：
+  # crash 测试里的信号死亡是**预期**行为，通告只会污染 runner 输出。fd2 先
+  # 存到 9，轮询一结束就换回——TERM/KILL 与下面的 WARNING 都走原始 stderr，
+  # 真正的错误不吞。（通告是 bash 在轮询途中异步收割 job 时打的，光给
+  # wait 加 2>/dev/null 压不住。）
+  exec 9>&2 2>/dev/null
+  # 计时轮询 0.1s 粒度，且 sleep 放在"先查活"之后：快速用例（毫秒级结束）
+  # 直接穿过循环，不吃固定开销；预算误差也就一个间隔量级，不会取整到 1s
+  local max_ticks=$((secs * 10))
+  local ticks=0
+  while kill -0 "$pgid" 2>/dev/null && [ "$ticks" -lt "$max_ticks" ]; do
+    sleep 0.1
+    ticks=$((ticks + 1))
+  done
+  exec 2>&9 9>&-
+
+  if [ "$ticks" -lt "$max_ticks" ]; then
+    # 命令自己退了（含信号死亡）：状态码透传，128+sig 语义与 GNU timeout 一致
+    wait "$pgid" 2>/dev/null
+    return $?
+  fi
+
+  # 超时：按组 TERM -> 宽限 -> 组内仍活着的（忽略 SIGTERM 的）升级 KILL
+  kill -TERM -- -"$pgid" 2>/dev/null
+  local grace=0
+  while [ "$grace" -lt "$RUN_TIMEOUT_KILL_GRACE" ] && kill -0 -- -"$pgid" 2>/dev/null; do
+    sleep 1
+    grace=$((grace + 1))
+  done
+  kill -KILL -- -"$pgid" 2>/dev/null
+  wait "$pgid" 2>/dev/null
+  # 收尾校验（AC3）：组必须已空。先睡 1s 等刚被 KILL 的孙进程被 init
+  # 收割——defunct 残留正是事故现场的另一半。ps 按 PGID 过滤只能用
+  # -eo（Linux 的 ps -g 选的是 GID 不是 PGID）。
+  sleep 1
+  if kill -0 -- -"$pgid" 2>/dev/null; then
+    echo "run_with_timeout: WARNING: process group -$pgid still alive after SIGKILL:" >&2
+    ps -eo pid=,pgid=,command= | awk -v g="$pgid" '$2 == g' | sed 's/^/    /' >&2
+  fi
+  return 124
+}
+
 TINYACTOR="$PROJECT_DIR/tinyactor"
 
 # Per-attempt wall-clock budget (seconds) for a single test. Most tests finish
@@ -183,11 +244,7 @@ run_test() {
   # still retries on 124, so a genuine hang costs max_attempts × TEST_TIMEOUT.
   local timeout_secs="$TEST_TIMEOUT"
   for ((attempt=1; attempt<=max_attempts; attempt++)); do
-    if command -v timeout >/dev/null 2>&1; then
-      timeout $timeout_secs bash -c "cd '$PROJECT_DIR' && $env_prefix '$TINYACTOR' run '$file'" >"$log" 2>&1
-    else
-      bash -c "cd '$PROJECT_DIR' && $env_prefix '$TINYACTOR' run '$file'" >"$log" 2>&1
-    fi
+    run_with_timeout "$timeout_secs" bash -c "cd '$PROJECT_DIR' && $env_prefix '$TINYACTOR' run '$file'" >"$log" 2>&1
     run_status=$?
     exit_code=$run_status
     # Retry timeouts (124) always. Also retry SIGABRT (134) for GC stress

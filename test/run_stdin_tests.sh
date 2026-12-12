@@ -29,7 +29,7 @@ run_stdin_tests() {
     sleep 0.6
     printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize"}'
     sleep 0.3
-  ) | timeout 60 "$TINYACTOR" run "$prog" >"$log" 2>&1
+    ) | run_with_timeout 60 "$TINYACTOR" run "$prog" >"$log" 2>&1
   local status=$?
 
   # Heartbeats emitted strictly before the request is read (i.e. while the

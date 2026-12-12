@@ -15,17 +15,14 @@
 # test/basic/*-errors.ta 不计入：负例本来就该被拒，拒了不能说明 lisp 对。
 set -u
 cd "$(dirname "$0")/../.."
-source test/pool.sh
+# 超时统一走 lib.sh 的 run_with_timeout（issue #623：按进程组整树回收）
+source test/lib.sh
 
 TAVM=${TAVM:-./tavm}
 CORPUS=test/backend/corpus
 OUT=test/backend/corpus.report
 LOGS=$CORPUS/logs
 PER_FILE_TIMEOUT=${PER_FILE_TIMEOUT:-20}
-
-# timeout 在 macOS 上是 coreutils 的（brew 装 gtimeout），两个名字都试。
-TO=timeout
-command -v timeout >/dev/null 2>&1 || TO=gtimeout
 
 # scan_one <name>：扫一个语料文件，往 stdout 打一行报告（= pool_run 的 log）。
 #   只跑到「进得来」会高估，ok 之后再对拍两边的 stdout。
@@ -39,7 +36,7 @@ scan_one() {
   local one="$LOGS/$name.one"
   printf '%s\n' "$CORPUS/src/$name" > "$one"
   local line rc status
-  line=$("$TO" "$PER_FILE_TIMEOUT" ./tinyactor run test/backend/corpus1.ta "$one" 2>/dev/null)
+  line=$(run_with_timeout "$PER_FILE_TIMEOUT" ./tinyactor run test/backend/corpus1.ta "$one" 2>/dev/null)
   rc=$?
   if [ "$rc" -ge 124 ]; then
     line=$(printf '%s\thang\t' "$name")
@@ -53,11 +50,11 @@ scan_one() {
       # 数值必然不同——语义比对按 [TS] 占位
       local NORM='s/\[[0-9]{10,}\]/[TS]/g'
       local ta_out vm_out
-      ta_out=$("$TO" "$PER_FILE_TIMEOUT" ./tinyactor run "$f" 2>&1 | grep -v '^warning: dlopen failed' | sed -E "$NORM")
+      ta_out=$(run_with_timeout "$PER_FILE_TIMEOUT" ./tinyactor run "$f" 2>&1 | grep -v '^warning: dlopen failed' | sed -E "$NORM")
       # tavm -q：只取程序自己的输出。TA 的 runtime 丢弃 main 的返回值
       # （`fn main() { 42 }` 在 tinyactor 下无输出），而 tavm 默认会把
       # entry 的值也打出来，且 print 不换行——那句没法从输出里摘掉。
-      vm_out=$("$TO" "$PER_FILE_TIMEOUT" "$TAVM" -q "$CORPUS/$(printf '%s' "$name" | sed 's/\.ta$//').tabc" 2>&1 | sed -E "$NORM")
+      vm_out=$(run_with_timeout "$PER_FILE_TIMEOUT" "$TAVM" -q "$CORPUS/$(printf '%s' "$name" | sed 's/\.ta$//').tabc" 2>&1 | sed -E "$NORM")
       if [ "$ta_out" = "$vm_out" ]; then
         printf '%s\t%s\t%s\n' "$name" "$status" same
       else
