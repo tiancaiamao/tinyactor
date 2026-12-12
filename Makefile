@@ -727,7 +727,13 @@ test-kl-link: $(TEST_DEPS)
 
 # 步 3 .kl 语义正例：--from-kl 编译 -> 运行 -> cmp（test/kl/*.kl）。
 test-kl-sem: $(TEST_DEPS)
-	@sh test/run_kl_sem_tests.sh
+	@bash test/run_kl_sem_tests.sh
+
+# runner 超时整树回收的回归门（issue #623）：被测物是 lib.sh 的
+# run_with_timeout 本身，不依赖 tinyactor，~7s。双 OS 都跑——pgid/信号语义
+# 正是平台差异所在。
+test-kill-tree:
+	@bash test/run_kill_tree_tests.sh
 
 test-1m-actor: $(TEST_DEPS)
 	@bash test/run_1m_actor.sh
@@ -766,7 +772,7 @@ wasm: $(TEST_DEPS)
 #                  默认核数封顶 8）。coverage-ta 这类在 recipe 里跑 test 的地方
 #                  就是这条路，别处也可以不用 -j。
 # TEST_JOBS=1 退回完全串行——定位单个用例或怀疑并发交互时用。
-test: test-basic test-gc test-actor test-module test-compiler test-example test-cli test-unit-gate test-opcode-mirror test-kl-link test-kl-sem test-fmt-guard test-tour
+test: test-basic test-gc test-actor test-module test-compiler test-example test-cli test-unit-gate test-opcode-mirror test-kl-link test-kl-sem test-kill-tree test-fmt-guard test-tour
 
 # ============================================================
 # Coverage targets
