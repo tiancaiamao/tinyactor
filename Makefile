@@ -735,6 +735,12 @@ test-kl-sem: $(TEST_DEPS)
 test-kill-tree:
 	@bash test/run_kill_tree_tests.sh
 
+# 信号优雅停机回归门（issue #624）：长驻程序 SIGINT/SIGTERM + 多 worker
+# 忙转中途 SIGINT，探针整体在 run_with_timeout 之下（打不停 = 124 = FAIL）。
+# 依赖 TEST_DEPS：要编 .ta fixture 并跑 tavm。预算 ~6s。
+test-signal: $(TEST_DEPS)
+	@bash test/run_signal_tests.sh
+
 test-1m-actor: $(TEST_DEPS)
 	@bash test/run_1m_actor.sh
 
@@ -772,7 +778,7 @@ wasm: $(TEST_DEPS)
 #                  默认核数封顶 8）。coverage-ta 这类在 recipe 里跑 test 的地方
 #                  就是这条路，别处也可以不用 -j。
 # TEST_JOBS=1 退回完全串行——定位单个用例或怀疑并发交互时用。
-test: test-basic test-gc test-actor test-module test-compiler test-example test-cli test-unit-gate test-opcode-mirror test-kl-link test-kl-sem test-kill-tree test-fmt-guard test-tour
+test: test-basic test-gc test-actor test-module test-compiler test-example test-cli test-unit-gate test-opcode-mirror test-kl-link test-kl-sem test-kill-tree test-signal test-fmt-guard test-tour
 
 # ============================================================
 # Coverage targets

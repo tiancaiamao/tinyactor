@@ -814,6 +814,15 @@ void vm_wait_register(VM *vm, Proc *p);
 int vm_wait_count(VM *vm);
 void vm_wait_unregister(VM *vm, Proc *p);
 void vm_wake_poller(VM *vm);
+/* 信号 → 停机的交接（issue #624）：信号处理器只调 vm_signal_mark()（写一个
+ * volatile sig_atomic_t，C 标准钦定的 async-signal-safe 访问——atomic 内建
+ * 会被 TSAN 等插桩进运行时抢锁，见 scheduler.c g_signal_stop 的注释）；置
+ * stop 的决策由正常线程经 vm_signal_pending() 看到标志后交给
+ * vm_request_stop()。标志单调 0→1，唯一清零点是无并发的 vm_signal_reset()
+ * （run_reset 收尾）。 */
+void vm_signal_mark(void);
+void vm_signal_reset(void);
+int vm_signal_pending(void);
 /* 关闭 fd 并唤醒所有挂在该 fd 上的 proc（PROC_WAIT_IO, wait_fd==fd）：
  * net_close 等资源关闭方统一走这里，不许裸 close（见 scheduler.c）。 */
 void vm_close_fd(VM *vm, int fd);
