@@ -183,10 +183,17 @@ static int32_t field(const Record *r, int i) {
 /* 只读 {name, phase, cat} 三个字符串值；转义序列原样保留。业务词汇不解释。 */
 static char *json_string_field(const unsigned char *p, uint32_t len, const char *key) {
     size_t klen = strlen(key);
-    for (uint32_t i = 0; i + klen + 1 < len; i++) {
-        if (p[i] != '"' || memcmp(p + i + 1, key, klen) || p[i + 1 + klen] != ':')
+    for (uint32_t i = 0; i < len; i++) {
+        if (i + (uint32_t)klen + 2 >= len)
+            continue;
+        if (p[i] != '"' || memcmp(p + i + 1, key, klen) || p[i + 1 + klen] != '"')
             continue;
         uint32_t j = i + (uint32_t)klen + 2;
+        while (j < len && (p[j] == ' ' || p[j] == '\t' || p[j] == '\n'))
+            j++;
+        if (j >= len || p[j] != ':')
+            continue;
+        j++;
         while (j < len && (p[j] == ' ' || p[j] == '\t' || p[j] == '\n'))
             j++;
         if (j >= len || p[j] != '"')
@@ -243,8 +250,9 @@ static void print_perfetto(const Record *r) {
     case TR_SEND:
     case TR_DIE:
     case TR_PARK: {
-        const char *names[] = {"spawn", "send", "die", "park"};
-        const char *args[] = {"child", "to", "reason", NULL};
+        /* TR_RUN sits between TR_DIE and TR_PARK in the enum; keep the slot. */
+        const char *names[] = {"spawn", "send", "die", NULL, "park"};
+        const char *args[] = {"child", "to", "reason", NULL, NULL};
         int i = r->kind - TR_SPAWN;
         printf("{\"ph\":\"i\",\"cat\":\"sched\",\"name\":\"%s\",\"pid\":1,\"tid\":%d,"
                "\"ts\":%.1f",

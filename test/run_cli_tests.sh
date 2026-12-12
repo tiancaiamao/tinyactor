@@ -339,6 +339,7 @@ for phase in runtime biz drop queue flush; do
 done
 # Runtime catalog: six kinds in one file ring, decoded across files.
 "$PROJECT_DIR/tools/trace_decode" "$WORK/tracedir"/trace-*.bin >"$WORK/trace.runtime.jsonl"
+"$PROJECT_DIR/tools/trace_decode" --perfetto "$WORK/tracedir"/trace-*.bin >"$WORK/trace.runtime.perfetto.json"
 for kind in spawn send run park die gc; do
     grep -q "\"kind\":\"$kind\"" "$WORK/trace.runtime.jsonl" || {
         echo "CLI TEST FAIL: decoded stream missing '$kind'" >&2
@@ -374,6 +375,18 @@ grep -q '"name":"turn"' "$WORK/trace.perfetto.json" || {
     echo "CLI TEST FAIL: perfetto lost business name" >&2
     exit 1
 }
+python3 - "$WORK/trace.runtime.perfetto.json" "$WORK/trace.perfetto.json" <<'PY'
+import json
+import sys
+
+runtime, biz = (json.load(open(p))["traceEvents"] for p in sys.argv[1:])
+if not any(e["cat"] == "sched" and e["name"] == "park" for e in runtime):
+    raise SystemExit("CLI TEST FAIL: perfetto lost park name")
+if not any(e["name"] == "turn" and e["cat"] == "biz" and e["ph"] == "X" for e in biz):
+    raise SystemExit("CLI TEST FAIL: perfetto lost business name/cat/phase")
+if not any(e.get("args", {}).get("payload", {}).get("name") == "turn" for e in biz):
+    raise SystemExit("CLI TEST FAIL: perfetto lost business payload")
+PY
 # Queue ring wraps at 64 KiB. A tight emit loop can outrun the writer, so
 # bounded-queue drops are expected; what matters is that records crossing the
 # boundary stay intact (decoder parses them all) and drops are visible.
