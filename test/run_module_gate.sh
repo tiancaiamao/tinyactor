@@ -40,7 +40,7 @@ check_unit() {
   cache="$WORK/$name.cache"
   out="$WORK/$name.tabc"
   log="$WORK/$name.log"
-      mkdir -p "$cache"
+  mkdir -p "$cache"
   # 每个单元一个独立进程 + 300s 预算；超时按进程组整树回收（issue #623）
   if ! TA_SIG_CACHE_DIR="$cache" run_with_timeout 300 ./tinyactor build "$f" "$out" > "$log" 2>&1; then
     echo "FAIL build $f"
