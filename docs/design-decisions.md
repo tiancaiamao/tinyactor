@@ -425,3 +425,29 @@ C 侧 DOWN 消息原先也是唯一没跟着改的例外（`['DOWN, ref, pid, re
 - **标签不进模式**：`Point(x = a)` 这种按名解构没做。模式一侧已有位置绑定，再加一套
   按名绑定会同时引入「能不能混」和「重不重复」两个问题。
 - **`..rest` 模式**（解构时忽略若干字段）同上，没有需求驱动先不做。
+
+## D17. 并发安全权威门 = Linux TSAN CI（issue #622）
+
+**结论**：并发安全验证的权威门是 ci.yml 的 `tsan` job（`ubuntu-latest`，`make
+test-tsan-ci`）。**本机 macOS 的 TSAN 结果不可信，两向都不可信**：
+
+- macOS 的 TSAN 运行时（compiler-rt）在多线程首次 TLS 实例化 / 信号路径上会
+  集体饿死在全局 `SlotLock`（栈里没有竞争对，plain 构建不挂死），属 llvm 已知
+  问题族——详见 issue #622 的两次实证。
+- 所以本机 macOS 上「TSAN 全绿」不能当作并发安全的证明；反过来「TSAN 挂死」
+  也不能当作被测代码有 bug 的证据。**本机 TSAN 挂了先怀疑运行时，别先怀疑
+  自己的改动**；权威结论看 CI 的 `tsan` job（Linux libtsan 没有这条问题）。
+
+**落地物**：
+
+- `make test-tsan-ci`：TSAN=1 构建 + 按「并发相关优先」裁剪的 runner 子集
+  （basic / gc / actor / module），裁剪理由写在 Makefile 目标注释里——CI job
+  墙钟预算 ~20 分钟，全量 SANITIZER_RUNNERS 在 TSAN 下必然超预算。
+- `tsan` job 里的 race probe：编译一个故意有 data race 的微型程序，断言同款
+  `TSAN_OPTIONS` 下退出码非 0。这是门的负例自证——TSAN 静默失效（运行时缺失、
+  环境变量没传到子进程）会让 suite 永远绿，probe 红 = 检测确实活着。
+- `TSAN_OPTIONS=halt_on_error=1:exitcode=66`：只收紧（见到竞态立即非零退出），
+  不放松（不关检测项、不加玄学参数）。
+
+**不做**：不在 macOS 上「修」TSAN 运行时（改参数盖盖子、加 sleep/重试都是
+拿症状当病治）；不为绕开 #622 减少并发测试覆盖（多线程用例一条不 skip）。
