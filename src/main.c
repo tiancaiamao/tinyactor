@@ -697,9 +697,18 @@ static void run_reset(void) {
  * 窗口里为 NULL，必须防空；窗口内到达的信号由 run_reset 清标志丢弃
  * （同旧行为）。 */
 __attribute__((no_sanitize("thread"))) static void on_signal(int sig) {
-    (void)sig;
-    vm_signal_mark();
     VM *vm = g_vm;
+    if (sig == SIGUSR2) {
+        /* attach 门铃（#625 的 TA_PROF 门只管启动时武装；这个补「没设就
+         * 启动了」的进程）：handler 只置原子标志，消费在 worker 正常上下文。
+         * 这里与 vm_signal_mark 同一条 async-signal-safe 纪律（#624）——
+         * handler 及直调链 no_sanitize("thread")，atomic_store 不进 TSAN
+         * 运行时抢锁。 */
+        if (vm)
+            atomic_store(&vm->prof_dump_req, 1);
+        return;
+    }
+    vm_signal_mark();
     if (vm)
         vm_wake_poller(vm);
 }
@@ -751,14 +760,22 @@ int main(int argc, char **argv) {
                 "  --profile[=base]  sampling profiler; writes <base>.json (speedscope) +\n"
                 "                    <base>.folded (flamegraph.pl) at run end\n"
                 "  TA_PROF=1         arms vm.prof_dump: a running image can dump live\n"
-                "                    snapshots mid-run (same --profile requirement)\n",
+                "                    snapshots mid-run (same --profile requirement)\n"
+                "  TA_PROF_REQ=dir   SIGUSR2 attach: `kill -USR2 <pid>` toggles live\n"
+                "                    profiling on/off (no --profile needed); each ON\n"
+                "                    writes <dir>/prof-<n>.{json,folded} and reports\n"
+                "                    the path on stderr. Off by default: USR2 is\n"
+                "                    consumed as a no-op bell, never kills.\n",
                 argv[0]);
         return 1;
     }
     Proc *entry = host_init();
     /* 优雅停机（#358）：进程级信号处置，在 VM 就绪后装配；wasm 重入会
      * 反复经过这里，signal() 幂等。SIGPIPE 的忽略在 lib/net.c 的 vm_load_self
-     * （懒加载单次入口），不在这里——它不是宿主启动路径的职责（#323/#357）。 */
+     * （懒加载单次入口），不在这里——它不是宿主启动路径的职责（#323/#357）。
+     * SIGUSR2 门铃无条件注册（#612 的教训：默认处置是杀进程，装了 handler
+     * 没设 TA_PROF_REQ 时消费点是 no-op，进程不再被 USR2 意外杀死）。 */
+    signal(SIGUSR2, on_signal);
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
     extern void vm_set_argv(int argc, char **argv);

@@ -1144,6 +1144,39 @@ Proc *vm_proc_lookup(VM *vm, int pid) {
     return p;
 }
 
+/* SIGUSR2 attach 的消费点：worker_loop 顶部轮询认领后调到（正常上下文，
+ * 可以做 IO / malloc——这些绝不能进 signal handler，#612 同一条纪律）。
+ *
+ * 状态机（无锁，消费点只有一个 worker 同一时刻在跑）：
+ *   off → on    prof_init(base) + 置 armed 门；stderr 报文件前缀
+ *   on  → dump  采集中再来一发 USR2 = 「现在就要快照」：写 prof-<n> 并继续
+ *   off → resume（disarm 后数据保留）
+ *   finish → prof_finish 自然出终局报告
+ * 简单可预测：一发 USR2 一定有可见响应，不会猜。dump 时序 = 快照发生在
+ * 下一轮 worker_loop 顶部，采样计数含「arm 到 dump」整段。
+ * 无 TA_PROF_REQ：消费点 no-op（handler 已无条件注册，USR2 不杀进程）。
+ * base 取自 env：宿主不用传参，信号本身带不了负载。 */
+static void prof_attach_consume(VM *vm) {
+    const char *dir = getenv("TA_PROF_REQ");
+    if (!dir || !*dir)
+        return; /* 没装请求目录：门铃空响，安全 no-op */
+    if (!vm->prof) {
+        prof_arm(vm, dir);
+        if (vm->prof) {
+            vm->prof_live_armed = 1;
+            fprintf(stderr, "profiler attached (SIGUSR2); next USR2 dumps to %s/prof-<n>\n", dir);
+        } else {
+            fprintf(stderr, "profiler attach failed (out of memory)\n");
+        }
+    } else {
+        /* 已武装：这次 USR2 = 立即 dump 快照（采集继续，进程不死）。
+         * off（disarm/未开）状态下也照 dump——把保留的数据交出来。 */
+        if (!vm->prof_on)
+            vm->prof_on = 1;
+        prof_dump_live(vm);
+    }
+}
+
 static void worker_loop(VM *vm, int entry_pid, int ring_idx) {
     int suspect = 0; /* 连续「空转」采样次数（判据见 DEADLOCK_SAMPLES） */
     trace_bind(vm, ring_idx);
@@ -1159,6 +1192,11 @@ static void worker_loop(VM *vm, int entry_pid, int ring_idx) {
             vm_request_stop(vm);
             return;
         }
+        /* SIGUSR2 attach（prof.c prof_arm/prof_dump_live）：这里正常上下文里
+         * 做 IO/开关切换。exchange 认领——两个 worker 同时看到置位时只有
+         * 一个消费（并发 arm/disarm 对调用的先后顺序无意义，谁认领谁赢）。 */
+        if (atomic_exchange(&vm->prof_dump_req, 0))
+            prof_attach_consume(vm);
         /* 忙窗口开：先标忙再出队。出队到跑完之间 rq_count 已经是 0，只有
          * busy_workers 能说明「还有 proc 在我手里」—— 封住采样者看到
          * busy==0 && rq_count==0 的假空窗（真死锁 vs 我正跑着）。 */
