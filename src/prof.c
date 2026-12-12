@@ -33,9 +33,12 @@
  *   stderr summary — total time, samples, top-10 hot functions
  *
  * prof_on reads: the TICK check samples at budget boundaries; prof_init /
- * prof_init / prof_finish flip it — all run on a worker thread (TICK
+ * prof_finish flip it — all run on a worker thread (TICK
  * publishers, cfunc dispatch, the live-dump call site), never from a signal
- * handler or another thread mid-slice, so plain int stays sound.
+ * handler or another thread mid-slice, so plain int stays sound.  prof_arm
+ * / prof_disarm (SIGUSR2 attach path) also flip it from that same worker
+ * context — arming mid-run means the loop starts paying sampling cost
+ * suddenly, acceptable because attaching is a deliberate diagnostic act.
  * When off, the hot loop pays ~zero.
  */
 
@@ -71,6 +74,7 @@ typedef struct ProfState {
     uint64_t total_ns;
     uint64_t total_samples;
     uint64_t wall_start_ns; /* prof_init timestamp — for coverage context */
+    int dump_seq;           /* attach 会话内 dump 计数：prof-<n> 文件名去重 */
 } ProfState;
 
 /* ------------------------------------------------------------------ */
@@ -436,6 +440,32 @@ void prof_dump_snapshot(VM *vm, const char *path) {
     prof_write_file(path, "json", vm, ps, prof_write_json);
     prof_write_file(path, "folded", vm, ps, prof_write_folded);
     pthread_mutex_unlock(&ps->lock);
+}
+
+/* SIGUSR2 attach 路径：给「启动时没 --profile / TA_PROF」的进程中途开采样。
+ * arm 复用 prof_init（分配 ProfState + 开采样 + 设 out_base）；disarm 只停
+ * 采样、**不释放状态** —— 累计数据留着，下次 arm 接着累积、dump 照常可出。
+ * 两条都在 prof_dump_req 的消费点跑（worker 正常上下文），与 prof_init /
+ * prof_finish 拨 prof_on 的上下文约束一致（见文件头注释）。 */
+void prof_arm(VM *vm, const char *base) { prof_init(vm, base); }
+
+void prof_disarm(VM *vm) { vm->prof_on = 0; }
+
+/* 附加路径的 dump：prof-<序号>.{json,folded}，序号 = 本次 attach 会话内
+ * 递增（ProfState.dump_seq，跨 dump 不重置）。运行在 prof_dump_req 消费点
+ * （worker 正常上下文），单消费者，序号无竞争。 */
+void prof_dump_live(VM *vm) {
+    ProfState *ps = vm->prof;
+    if (!ps)
+        return;
+    size_t n = strlen(ps->out_base) + 32;
+    char *path = malloc(n);
+    if (!path)
+        return;
+    snprintf(path, n, "%s/prof-%d", ps->out_base, ++ps->dump_seq);
+    prof_dump_snapshot(vm, path);
+    fprintf(stderr, "profiler dump written: %s.{json,folded}\n", path);
+    free(path);
 }
 
 void prof_finish(VM *vm) {

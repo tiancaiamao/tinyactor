@@ -243,6 +243,7 @@ VM *vm_new(void) {
     vm->wake_pipe_r = -1;
     vm->wake_pipe_w = -1;
     vm->prof_live_armed = 0;
+    atomic_init(&vm->prof_dump_req, 0);
     atomic_init(&vm->main_dead, 0);
     atomic_init(&vm->main_crashed, 0);
     atomic_init(&vm->entry_done, 0);

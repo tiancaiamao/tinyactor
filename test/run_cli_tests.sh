@@ -1999,3 +1999,83 @@ fi
 echo "ok external fn exports get hints (no duplicates)"
 
 echo "CLI TEST PASS"
+# ---- SIGUSR2 attach: attach to a process started WITHOUT --profile ----
+# The original ask (adme/ai6 live flame graphs) is precisely this: the flag
+# wasn't set at startup, the process is burning CPU right now. TA_PROF_REQ
+# + USR2 bell: 1st USR2 arms (prof_init from env dir), 2nd dumps a snapshot
+# and keeps running. Handler is registered unconditionally (#612 lesson):
+# without TA_PROF_REQ the bell is a no-op, never kills.
+echo "-- SIGUSR2 attach --"
+mkdir -p "$WORK/attachdir"
+cat > "$WORK/attach.ta" <<INNER
+fn work(n, acc) {
+  if n <= 0 { acc } else { work(n - 1, acc + 1) }
+}
+fn main() {
+  let me = self()
+  let w = spawn(fn { work(200000000, 0) |> send(me) })
+  let r1 = recv()
+  let r2 = recv()
+  print(r1 + r2)
+}
+INNER
+compile_lisp "$WORK/attach.ta" "$WORK/attach.tabc"
+TA_PROF_REQ="$WORK/attachdir" "$TAVM" -q "$WORK/attach.tabc" >"$WORK/attach.out" 2>&1 &
+ATTACH_PID=$!
+sleep 1
+kill -USR2 "$ATTACH_PID"   # arm (TA_PROF_REQ is exported for the whole script)
+sleep 0.5
+kill -USR2 "$ATTACH_PID"   # dump snapshot #1, keep running
+sleep 1
+kill -USR2 "$ATTACH_PID"   # dump snapshot #2 (worker still churning)
+sleep 0.5
+kill -TERM "$ATTACH_PID" 2>/dev/null || true   # graceful stop (on_signal)
+wait "$ATTACH_PID" || ATTACH_RC=$?
+grep -q "profiler attached" "$WORK/attach.out" || {
+    echo "CLI TEST FAIL: USR2 attach did not arm" >&2
+    cat "$WORK/attach.out" >&2
+    exit 1
+}
+grep -q "prof-1" "$WORK/attach.out" || {
+    echo "CLI TEST FAIL: first USR2 dump missing" >&2
+    cat "$WORK/attach.out" >&2
+    exit 1
+}
+[ -s "$WORK/attachdir/prof-1.folded" ] || {
+    echo "CLI TEST FAIL: attach dump produced no folded stacks" >&2
+    cat "$WORK/attach.out" >&2
+    exit 1
+}
+grep -qF "work" "$WORK/attachdir/prof-1.folded" || {
+    echo "CLI TEST FAIL: attach dump missing the hot function" >&2
+    cat "$WORK/attachdir/prof-1.folded" >&2
+    exit 1
+}
+[ -s "$WORK/attachdir/prof-2.folded" ] || {
+    echo "CLI TEST FAIL: second USR2 dump missing" >&2
+    exit 1
+}
+echo "ok SIGUSR2 attach (no --profile at startup)"
+# Unconsumed bell: without TA_PROF_REQ visible to the VM... the env IS set
+# for the whole script, so cover the no-bell semantics differently: SIGUSR2
+# to a VM must never kill it (the #612 regression this handler shape fixes).
+cat > "$WORK/nobell.ta" <<'EOF'
+fn work(n, acc) {
+  if n <= 0 { acc } else { work(n - 1, acc + 1) }
+}
+fn main() {
+  print(work(2000000, 0))
+}
+EOF
+compile_lisp "$WORK/nobell.ta" "$WORK/nobell.tabc"
+env -u TA_PROF_REQ "$TAVM" -q "$WORK/nobell.tabc" >"$WORK/nobell.out" 2>&1 &
+NOBELL_PID=$!
+sleep 0.3
+kill -USR2 "$NOBELL_PID" 2>/dev/null || true
+wait "$NOBELL_PID" || true
+grep -qx '2000000' "$WORK/nobell.out" || {
+    echo "CLI TEST FAIL: USR2 disturbed a VM without TA_PROF_REQ" >&2
+    cat "$WORK/nobell.out" >&2
+    exit 1
+}
+echo "ok USR2 to unarmed process is a safe no-op"

@@ -742,6 +742,10 @@ struct VM {
     /* TA_PROF=1 中途抓火焰图：--profile 开了采样（prof_init）之后，这个
      * cfunc（prof.dump）才可用；缺省 0 = 未武装，dump 返回 -1。 */
     int prof_live_armed;
+    /* SIGUSR2 attach：handler 只置这个原子标志（async-signal-safe），
+     * worker_loop 顶部与 trace 消费点同一位置认领消费。请求文件路径由
+     * 宿主 env 给出（TA_PROF_REQ），dump 输出名前缀同源。0 = 无请求。 */
+    atomic_int prof_dump_req;
 };
 
 /* Actor primitive cfuncs (src/builtin.c); called from ta_host_init. */
@@ -879,6 +883,13 @@ void prof_collect(VM *vm, Proc *p, uint64_t dt_ns);
  * （TICK 发布方、cfunc 分发），信号 handler 与别的线程禁入，见 prof.c 头注释。 */
 void prof_dump_snapshot(VM *vm, const char *path);
 void prof_arm_proc(Proc *p); /* run_proc 入口调：锚定首片起点，队等不算账 */
+/* SIGUSR2 attach：未武装的进程中途开/关采样。arm = prof_init + 置门；两条
+ * 都只准从 worker 正常上下文调（prof_dump_req 消费点），handler 只置标志。
+ * dump_live = 按会话序号名（<base>/prof-<n>.{json,folded}）写一份快照并报
+ * 路径到 stderr；disarm 保留状态，再 arm/resume 接着累积。 */
+void prof_arm(VM *vm, const char *base); /* base = dump 输出目录前缀 */
+void prof_disarm(VM *vm);
+void prof_dump_live(VM *vm);
 uint64_t prof_now_ns(void);
 
 /* ============================================================
