@@ -6,7 +6,7 @@
  *
  * The decoder only understands the 64B file header + 16B record envelope.
  * Runtime payloads are decoded by kind; BUSINESS payloads stay opaque JSON
- * (only the {name, phase, cat} shape is read for the Perfetto wrapper).
+ * (the {name, phase, cat, fields} shape is read for the Perfetto wrapper).
  * Records from all files are merged by timestamp.
  */
 #include <inttypes.h>
@@ -28,6 +28,7 @@ typedef struct {
     uint16_t kind;
     uint32_t seq;
     unsigned char *payload;
+    int skip;
 } Record;
 
 typedef struct {
@@ -106,7 +107,7 @@ static void decode_file(Records *rs, const char *path) {
             break;
         }
         if (kind >= TR_SPAWN && kind <= TR_DROP) {
-            Record r = {ts, len, kind, seq, NULL};
+            Record r = {ts, len, kind, seq, NULL, 0};
             if (len) {
                 r.payload = malloc(len);
                 if (!r.payload) {
@@ -180,13 +181,110 @@ static int32_t field(const Record *r, int i) {
     return v;
 }
 
-/* 只读 {name, phase, cat} 三个字符串值；转义序列原样保留。业务词汇不解释。 */
-static char *json_string_field(const unsigned char *p, uint32_t len, const char *key) {
+/* 只读一个 JSON 键的值；对象/数组按括号深度取整，字符串按引号取整。 */
+static char *json_value_field(const unsigned char *p, uint32_t len, const char *key,
+                              uint32_t *out_len) {
     size_t klen = strlen(key);
-    for (uint32_t i = 0; i + klen + 1 < len; i++) {
-        if (p[i] != '"' || memcmp(p + i + 1, key, klen) || p[i + 1 + klen] != ':')
+    for (uint32_t i = 0; i + (uint32_t)klen + 2 < len; i++) {
+        if (p[i] != '"' || memcmp(p + i + 1, key, klen) || p[i + 1 + klen] != '"')
             continue;
         uint32_t j = i + (uint32_t)klen + 2;
+        while (j < len && (p[j] == ' ' || p[j] == '\t' || p[j] == '\n' || p[j] == '\r'))
+            j++;
+        if (j >= len || p[j] != ':')
+            return NULL;
+        j++;
+        while (j < len && (p[j] == ' ' || p[j] == '\t' || p[j] == '\n' || p[j] == '\r'))
+            j++;
+        if (j >= len)
+            return NULL;
+        uint32_t start = j;
+        unsigned char open = p[j];
+        if (open == '{' || open == '[') {
+            unsigned char close = open == '{' ? '}' : ']';
+            int depth = 0, in_str = 0, esc = 0;
+            for (; j < len; j++) {
+                unsigned char c = p[j];
+                if (in_str) {
+                    if (esc)
+                        esc = 0;
+                    else if (c == '\\')
+                        esc = 1;
+                    else if (c == '"')
+                        in_str = 0;
+                    continue;
+                }
+                if (c == '"')
+                    in_str = 1;
+                else if (c == open)
+                    depth++;
+                else if (c == close) {
+                    depth--;
+                    if (depth == 0) {
+                        j++;
+                        break;
+                    }
+                }
+            }
+            if (depth != 0)
+                return NULL;
+        } else if (open == '"') {
+            j++;
+            int esc = 0;
+            for (; j < len; j++) {
+                if (esc) {
+                    esc = 0;
+                    continue;
+                }
+                if (p[j] == '\\') {
+                    esc = 1;
+                    continue;
+                }
+                if (p[j] == '"') {
+                    j++;
+                    break;
+                }
+            }
+        } else {
+            while (j < len && p[j] != ',' && p[j] != '}' && p[j] != ']' && p[j] != ' ' &&
+                   p[j] != '\t' && p[j] != '\n' && p[j] != '\r')
+                j++;
+        }
+        *out_len = j - start;
+        char *out = malloc(*out_len + 1);
+        if (!out)
+            exit(1);
+        memcpy(out, p + start, *out_len);
+        out[*out_len] = 0;
+        return out;
+    }
+    return NULL;
+}
+
+static int32_t json_int_field(const unsigned char *p, uint32_t len, const char *key) {
+    uint32_t vlen = 0;
+    char *v = json_value_field(p, len, key, &vlen);
+    if (!v)
+        return 0;
+    long n = strtol(v, NULL, 10);
+    free(v);
+    return (int32_t)n;
+}
+
+/* 只读字符串值；转义序列原样保留。业务词汇不解释。 */
+static char *json_string_field(const unsigned char *p, uint32_t len, const char *key) {
+    size_t klen = strlen(key);
+    for (uint32_t i = 0; i < len; i++) {
+        if (i + (uint32_t)klen + 2 >= len)
+            continue;
+        if (p[i] != '"' || memcmp(p + i + 1, key, klen) || p[i + 1 + klen] != '"')
+            continue;
+        uint32_t j = i + (uint32_t)klen + 2;
+        while (j < len && (p[j] == ' ' || p[j] == '\t' || p[j] == '\n'))
+            j++;
+        if (j >= len || p[j] != ':')
+            continue;
+        j++;
         while (j < len && (p[j] == ' ' || p[j] == '\t' || p[j] == '\n'))
             j++;
         if (j >= len || p[j] != '"')
@@ -227,54 +325,146 @@ static void print_jsonl(const Record *r) {
 }
 
 static void print_perfetto(const Record *r) {
-    double us = (double)r->ts / 1000.0;
+    int64_t us = r->ts / 1000;
     switch (r->kind) {
     case TR_RUN:
-        printf("{\"ph\":\"X\",\"cat\":\"sched\",\"name\":\"run\",\"pid\":1,\"tid\":%d,"
-               "\"ts\":%.1f,\"dur\":%.1f}",
-               field(r, 0), us, (double)field(r, 2) / 1000.0);
+        printf("{\"name\":\"run\",\"cat\":\"sched\",\"ph\":\"X\",\"ts\":%" PRId64 ","
+               "\"pid\":1,\"tid\":%d,\"dur\":%" PRId64 "}",
+               us, field(r, 0), field(r, 0) ? (int64_t)field(r, 2) / 1000 : 0);
         break;
     case TR_GC:
-        printf("{\"ph\":\"i\",\"cat\":\"sched\",\"name\":\"gc\",\"pid\":1,\"tid\":%d,"
-               "\"ts\":%.1f,\"args\":{\"live\":%d,\"dur_us\":%.1f}}",
-               field(r, 0), us, field(r, 1), (double)field(r, 2) / 1000.0);
+        printf("{\"name\":\"gc\",\"cat\":\"sched\",\"ph\":\"i\",\"ts\":%" PRId64 ","
+               "\"pid\":1,\"tid\":%d,\"s\":\"t\","
+               "\"args\":{\"live\":%d,\"dur_us\":%" PRId64 "}}",
+               us, field(r, 0), field(r, 1), (int64_t)field(r, 2) / 1000);
         break;
     case TR_SPAWN:
     case TR_SEND:
     case TR_DIE:
     case TR_PARK: {
-        const char *names[] = {"spawn", "send", "die", "park"};
-        const char *args[] = {"child", "to", "reason", NULL};
+        /* TR_RUN sits between TR_DIE and TR_PARK in the enum; keep the slot. */
+        const char *names[] = {"spawn", "send", "die", NULL, "park"};
+        const char *args[] = {"child", "to", "reason", NULL, NULL};
         int i = r->kind - TR_SPAWN;
-        printf("{\"ph\":\"i\",\"cat\":\"sched\",\"name\":\"%s\",\"pid\":1,\"tid\":%d,"
-               "\"ts\":%.1f",
-               names[i], field(r, 0), us);
+        printf("{\"name\":\"%s\",\"cat\":\"sched\",\"ph\":\"i\",\"ts\":%" PRId64 ","
+               "\"pid\":1,\"tid\":%d,\"s\":\"t\"",
+               names[i], us, field(r, 0));
         if (args[i])
             printf(",\"args\":{\"%s\":%d}", args[i], field(r, 1));
         printf("}");
         break;
     }
     case TR_DROP:
-        printf("{\"ph\":\"i\",\"cat\":\"trace\",\"name\":\"drop\",\"pid\":1,\"tid\":0,"
-               "\"ts\":%.1f,\"args\":{\"count\":%d}}",
+        printf("{\"name\":\"drop\",\"cat\":\"trace\",\"ph\":\"i\",\"ts\":%" PRId64 ","
+               "\"pid\":1,\"tid\":1,\"s\":\"t\",\"args\":{\"count\":%d}}",
                us, field(r, 0));
         break;
     case TR_BIZ: {
         char *name = json_string_field(r->payload, r->len, "name");
         char *cat = json_string_field(r->payload, r->len, "cat");
         char *phase = json_string_field(r->payload, r->len, "phase");
-        const char *ph = (phase && strchr("XBiE", phase[0]) && phase[1] == 0) ? phase : "i";
-        printf("{\"ph\":\"%s\",\"cat\":\"%s\",\"name\":\"%s\",\"pid\":1,\"tid\":0,\"ts\":%.1f,"
-               "\"args\":{\"payload\":",
-               ph, cat ? cat : "biz", name ? name : "business", us);
-        print_json_value(r->payload, r->len);
-        printf("}}");
+        uint32_t fields_len = 0;
+        char *fields = json_value_field(r->payload, r->len, "fields", &fields_len);
+        int32_t dur_ms = json_int_field(r->payload, r->len, "dur_ms");
+        if (!dur_ms)
+            dur_ms = json_int_field(r->payload, r->len, "duration_ms");
+        const char *ph = "i";
+        if (phase && phase[1] == 0) {
+            if (strchr("XBE", phase[0]))
+                ph = phase;
+            else if (phase[0] == 'I' || phase[0] == 'i')
+                ph = "i";
+        }
+        printf("{\"name\":\"%s\",\"cat\":\"%s\",\"ph\":\"%s\",\"ts\":%" PRId64 ","
+               "\"pid\":1,\"tid\":1",
+               name ? name : "business", cat ? cat : "biz", ph, us);
+        if (!strcmp(ph, "X") && dur_ms > 0)
+            printf(",\"dur\":%lld", (long long)dur_ms * 1000);
+        if (!strcmp(ph, "i"))
+            fputs(",\"s\":\"t\"", stdout);
+        fputs(",\"args\":", stdout);
+        if (fields && fields_len && fields[0] == '{')
+            fwrite(fields, 1, fields_len, stdout);
+        else
+            fputs("{}", stdout);
+        putchar('}');
         free(name);
         free(cat);
         free(phase);
+        free(fields);
         break;
     }
     }
+}
+
+/* Perfetto 不 tolerate 孤儿 B/E：文件环截断后只保留完整 span。 */
+static void drop_unbalanced_spans(Records *rs) {
+    size_t nspan = 0;
+    int *idx = malloc((rs->n ? rs->n : 1) * sizeof(int));
+    if (!idx)
+        exit(1);
+    for (size_t i = 0; i < rs->n; i++) {
+        if (rs->v[i].kind != TR_BIZ)
+            continue;
+        char *ph = json_string_field(rs->v[i].payload, rs->v[i].len, "phase");
+        if (ph && ph[1] == 0 && (ph[0] == 'B' || ph[0] == 'E')) {
+            rs->v[i].skip = 1;
+            idx[nspan++] = (int)i;
+        }
+        free(ph);
+    }
+    if (!nspan) {
+        free(idx);
+        return;
+    }
+    unsigned char *done = calloc(nspan, 1);
+    if (!done)
+        exit(1);
+    for (size_t a = 0; a < nspan; a++) {
+        if (done[a])
+            continue;
+        char *sid = json_string_field(rs->v[idx[a]].payload, rs->v[idx[a]].len, "spanId");
+        size_t *group = malloc(nspan * sizeof(size_t));
+        if (!group)
+            exit(1);
+        size_t g = 0;
+        for (size_t b = a; b < nspan; b++) {
+            if (done[b])
+                continue;
+            char *s = json_string_field(rs->v[idx[b]].payload, rs->v[idx[b]].len, "spanId");
+            int same = (!sid && !s) || (sid && s && !strcmp(sid, s));
+            free(s);
+            if (same) {
+                group[g++] = b;
+                done[b] = 1;
+            }
+        }
+        int want_begin = 1;
+        size_t last_begin = (size_t)-1;
+        for (size_t k = 0; k < g; k++) {
+            Record *r = &rs->v[idx[group[k]]];
+            char *ph = json_string_field(r->payload, r->len, "phase");
+            int is_b = ph && ph[1] == 0 && ph[0] == 'B';
+            int is_e = ph && ph[1] == 0 && ph[0] == 'E';
+            if (want_begin && is_b) {
+                r->skip = 0;
+                last_begin = group[k];
+                want_begin = 0;
+            } else if (!want_begin && is_e) {
+                r->skip = 0;
+                want_begin = 1;
+            } else {
+                r->skip = 1;
+            }
+            free(ph);
+        }
+        if (!want_begin && last_begin != (size_t)-1)
+            rs->v[idx[last_begin]].skip = 1;
+        free(group);
+        free(sid);
+    }
+    free(done);
+    free(idx);
 }
 
 int main(int argc, char **argv) {
@@ -292,8 +482,12 @@ int main(int argc, char **argv) {
         decode_file(&rs, argv[i]);
     qsort(rs.v, rs.n, sizeof(Record), cmp_record);
     if (perfetto)
+        drop_unbalanced_spans(&rs);
+    if (perfetto)
         fputs("{\"traceEvents\":[", stdout);
     for (size_t j = 0; j < rs.n; j++) {
+        if (perfetto && rs.v[j].skip)
+            continue;
         if (perfetto) {
             if (j)
                 putchar(',');
