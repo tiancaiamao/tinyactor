@@ -667,6 +667,10 @@ static void run_reset(void) {
     nconsts = 0;
     g_const_pos = 0;
     quiet = 0;
+    /* 重入窗口（g_vm 已空/正被还）里到达的信号：旧代码因 g_vm NULL 直接
+     * 丢弃；交接标志随窗口一并清零，保持同一语义（见 scheduler.c
+     * g_signal_stop 注释）。此处无任何并发（线程已 join / 未起），清零安全。 */
+    vm_signal_reset();
     if (g_vm) {
         /* 上一轮 main 收尾已 vm_poller_stop（wasm 降级模式线程根本没起），
          * 这里把整个 VM 还掉——不还则每重入漏一张 1M 槽进程表 + 符号表。
@@ -678,21 +682,26 @@ static void run_reset(void) {
 
 /* ---- 信号：优雅停机 ----
  *
- * SIGINT/SIGTERM → 置 VM 的 stop 标志 + 唤醒可能阻塞在 poll() 的 io poller，
- * 让长驻程序（如 lib/serve.ta，main 永不返回）干净退出并打印 exit_val。
- * 这是 493f678 删 src/tavm.c 时随旧宿主一起丢失的行为（#358）。
+ * SIGINT/SIGTERM → 优雅停止：worker 退出、io poller 收场、宿主打印
+ * exit_val（#358）。真正的停机决策在正常线程（scheduler.c：worker_loop /
+ * io_poller_thread 看到 vm_signal_pending 后调 vm_request_stop）。
  *
- * handler 只做 async-signal-safe 的两件事：atomic_store + 往 wake pipe
- * write。刻意不调 vm_request_stop 的 pthread_cond_broadcast——信号可能打断
- * 正持 rq_lock 的线程，在 handler 里抢同一把锁会自死锁；worker 侧是
- * timedwait（scheduler.c，100ms 兜底），漏一次广播最多多等一拍。
- * g_vm 在 wasm 重入（run_reset 置空）窗口里为 NULL，必须防空。 */
-static void on_signal(int sig) {
+ * handler 只做 async-signal-safe 的两件事：vm_signal_mark() 写一个 volatile
+ * sig_atomic_t + vm_wake_poller() 里的 write()。为什么不是直接
+ * atomic_store(&vm->stop, 1)：atomic 内建不保证 async-signal-safe——TSAN
+ * 等插桩会为每次原子操作进运行时抢全局锁，实测（#624）SIGINT 打进本
+ * handler 后 atomic_store 被 TSAN 插桩拦截去抢 SlotLock 且永不返回，进程
+ * 烧满 CPU 挂死 50+ 分钟。handler 及其直调链都不插桩（no_sanitize("thread")，
+ * 见 scheduler.c 的 g_signal_stop / vm_wake_poller 注释）。完整论证见
+ * scheduler.c 的 g_signal_stop 注释。g_vm 在 wasm 重入（run_reset 置空）
+ * 窗口里为 NULL，必须防空；窗口内到达的信号由 run_reset 清标志丢弃
+ * （同旧行为）。 */
+__attribute__((no_sanitize("thread"))) static void on_signal(int sig) {
+    (void)sig;
+    vm_signal_mark();
     VM *vm = g_vm;
-    if (vm) {
-        atomic_store(&vm->stop, 1);
+    if (vm)
         vm_wake_poller(vm);
-    }
 }
 
 int main(int argc, char **argv) {

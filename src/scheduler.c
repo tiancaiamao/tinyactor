@@ -23,6 +23,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <signal.h> /* sig_atomic_t: 信号→停机交接标志（g_signal_stop） */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -455,6 +456,43 @@ static void vm_request_stop(VM *vm) {
     vm_wake_poller(vm);
 }
 
+/* ---- 信号 → 停机的交接（issue #624）-------------------------------------
+ *
+ * g_signal_stop 是「不引入模块级可变全局」规则的唯一例外，且此例外不可避免：
+ * 信号处理器拿不到任何上下文——VM 指针（宿主的 g_vm）在 wasm 重入的
+ * run_reset 窗口里可能正被 vm_free，连读都不安全；要把「有信号」这个事实
+ * 带到正常线程，除了一个标志位别无载体。
+ *
+ * 为什么标志不用 atomic_int（比如直接 atomic_store(&vm->stop, 1)）：atomic
+ * 内建并不保证 async-signal-safe。TSAN/ASAN 等插桩会为每次原子操作进运行
+ * 时并抢全局锁——实测（#624 事故栈）：SIGINT 打进宿主 handler 后，
+ * atomic_store 被 TSAN 插桩拦截去抢 SlotLock，而那把锁正被被信号打断的
+ * worker 持有 → handler 递归抢锁永不返回，进程烧 479% CPU 挂死 50+ 分钟。
+ * volatile sig_atomic_t 是 C 标准钦定的 signal-safe 访问；但 TSAN 同样会
+ * 插桩普通的（volatile）内存访问——所以 handler 直调的 vm_signal_mark /
+ * vm_wake_poller 挂 no_sanitize("thread")，信号上下文里不留任何会进运行时
+ * 抢锁的访问。
+ *
+ * 生命周期是单调的 0→1：首个信号必然终结整轮 run（stop → worker 全退 →
+ * 宿主收尾），所以消费者只读（vm_signal_pending，多线程并发读无竞争），
+ * 不在热路径上读-清竞争谁先抢到；唯一清零点是无任何并发的 run_reset
+ * （vm_signal_reset，兼收 wasm 重入窗口里到达的信号——旧代码在 g_vm 为
+ * NULL 的窗口里同样丢弃）。
+ *
+ * 写决策（置 stop + 广播 + 叫醒 poller）仍只在 vm_request_stop 一处：
+ * worker_loop / io_poller_thread 看到 pending 后调它。
+ *
+ * 观测延迟：忙 worker 在每轮循环顶看到（一次执行片之内）；空闲 worker 靠
+ * 100ms timedwait 兜底；全员阻塞在 poll/recv 的长驻程序由宿主 handler 顺带
+ * 往 wake pipe write 一字节即时叫醒 poller，poller 循环顶看 pending → 即时。 */
+static volatile sig_atomic_t g_signal_stop;
+
+__attribute__((no_sanitize("thread"))) void vm_signal_mark(void) { g_signal_stop = 1; }
+
+void vm_signal_reset(void) { g_signal_stop = 0; }
+
+int vm_signal_pending(void) { return (int)g_signal_stop; }
+
 void proc_die(VM *vm, Proc *p, Val reason) {
     trace_die(p->pid, val_is_symbol(reason) ? (int)val_get_symbol(reason) : -1);
     /* main() died abnormally → the host must exit non-zero. Set the flag at
@@ -855,6 +893,14 @@ void vm_close_fd(VM *vm, int fd) {
 static void *io_poller_thread(void *arg) {
     VM *vm = (VM *)arg;
     while (!atomic_load(&vm->stop)) {
+        /* 信号停机请求（#624）：handler 的 wake pipe write 已把阻塞中的
+         * poll() 叫醒，这里在正常线程看到标志、走唯一决策点 —— serve 型
+         * 长驻程序（全员阻塞在 poll/recv）的停机因此即时，不必等 worker
+         * 的 timedwait 一拍。标志未置时行为与从前逐字节一致。 */
+        if (vm_signal_pending()) {
+            vm_request_stop(vm);
+            break;
+        }
         pthread_mutex_lock(&vm->wait_lock);
         int count = 1;
         for (Proc *p = vm->wait_head; p; p = p->wait_next)
@@ -970,7 +1016,10 @@ static void *io_poller_thread(void *arg) {
     return NULL;
 }
 
-void vm_wake_poller(VM *vm) {
+/* wake_poller 也被信号 handler 直调（#624）：插桩的内存访问会在信号上下文
+ * 进 TSAN 运行时抢锁。本函数不碰任何同步原语（读一个 int + write 一字节，
+ * write 是 POSIX 钦定的 async-signal-safe 调用），关掉插桩无观测损失。 */
+__attribute__((no_sanitize("thread"))) void vm_wake_poller(VM *vm) {
     if (vm->wake_pipe_w < 0)
         return;
     char b = 0;
@@ -1103,6 +1152,13 @@ static void worker_loop(VM *vm, int entry_pid, int ring_idx) {
          * 这里是读决策的唯一地方，写决策的唯一地方是 vm_request_stop。 */
         if (atomic_load(&vm->stop))
             return;
+        /* 信号停机请求（#624）：handler 只留标志（见 g_signal_stop 注释），
+         * 这里在正常线程看到并走唯一决策点。空闲 worker 由 timedwait 100ms
+         * 兜底，忙 worker 一次执行片内看到 —— 信号最迟一拍内被观测。 */
+        if (vm_signal_pending()) {
+            vm_request_stop(vm);
+            return;
+        }
         /* 忙窗口开：先标忙再出队。出队到跑完之间 rq_count 已经是 0，只有
          * busy_workers 能说明「还有 proc 在我手里」—— 封住采样者看到
          * busy==0 && rq_count==0 的假空窗（真死锁 vs 我正跑着）。 */
