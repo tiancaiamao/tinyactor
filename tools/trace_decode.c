@@ -152,8 +152,15 @@ static int same_span_copy(const Record *a, const Record *b) {
 static void dedup_business(Records *rs) {
     size_t w = 0;
     for (size_t i = 0; i < rs->n; i++) {
-        if (rs->v[i].kind == TR_SPAN) {
+                        if (rs->v[i].kind == TR_SPAN) {
             int duplicate = 0;
+            /* Ledger records carry seq=0, so they sort before ring copies. */
+            for (size_t k = i + 1; k < rs->n && rs->v[k].ts == rs->v[i].ts; k++) {
+                if (same_span_copy(&rs->v[i], &rs->v[k])) {
+                    duplicate = 1;
+                    break;
+                }
+            }
             for (size_t k = w; k > 0 && rs->v[k - 1].ts == rs->v[i].ts; k--) {
                 if (same_span_copy(&rs->v[i], &rs->v[k - 1])) {
                     duplicate = 1;

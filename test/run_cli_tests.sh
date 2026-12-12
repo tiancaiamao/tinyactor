@@ -344,8 +344,23 @@ fn main() {
   }
 }
 EOF
-mkdir -p "$WORK/tracedir" "$WORK/tracebiz" "$WORK/tracedrop" "$WORK/tracewrap" "$WORK/traceflush" "$WORK/tracespan"
-for phase in runtime biz drop queue flush span; do
+cat > "$WORK/trace_span_dup.ta" <<'EOF'
+import "tinyactor:lib/trace"
+import "tinyactor:lib/vm"
+
+fn main() {
+  if trace.set_sink(vm.get_arg(0), 4, 65536) != 0 {
+    print("sink open failed")
+  } else {
+    let b = trace.span("{\"name\":\"prompt\",\"phase\":\"B\",\"cat\":\"event\",\"spanId\":\"dup-1\",\"parentSpanId\":\"\",\"fields\":{}}")
+    let e = trace.span("{\"name\":\"prompt\",\"phase\":\"E\",\"cat\":\"event\",\"spanId\":\"dup-1\",\"parentSpanId\":\"\",\"fields\":{}}")
+    let _ = trace.flush()
+    print("done")
+  }
+}
+EOF
+mkdir -p "$WORK/tracedir" "$WORK/tracebiz" "$WORK/tracedrop" "$WORK/tracewrap" "$WORK/traceflush" "$WORK/tracespan" "$WORK/tracespandup"
+for phase in runtime biz drop queue flush span span_dup; do
     compile_lisp "$WORK/trace_$phase.ta" "$WORK/trace_$phase.tabc"
     case "$phase" in
         runtime) sink="$WORK/tracedir" ;;
@@ -354,6 +369,7 @@ for phase in runtime biz drop queue flush span; do
         queue)   sink="$WORK/tracewrap" ;;
         flush)   sink="$WORK/traceflush" ;;
         span)    sink="$WORK/tracespan" ;;
+        span_dup) sink="$WORK/tracespandup" ;;
     esac
     NWORKERS=4 "$TAVM" "$WORK/trace_$phase.tabc" "$sink" >"$WORK/trace_$phase.out" 2>&1
     grep -Fq "done" "$WORK/trace_$phase.out" || {
@@ -464,6 +480,27 @@ grep -Fq '"name":"prompt","cat":"event","ph":"E"' "$WORK/trace.span.perfetto.jso
     echo "CLI TEST FAIL: span ledger E missing from Perfetto" >&2
     exit 1
 }
+
+# A span still present in both ring and ledger must decode exactly once.
+"$PROJECT_DIR/tools/trace_decode" "$WORK/tracespandup"/trace-*.bin >"$WORK/trace.span.dup.jsonl"
+dup_b="$(grep -c '"phase":"B"' "$WORK/trace.span.dup.jsonl" || true)"
+dup_e="$(grep -c '"phase":"E"' "$WORK/trace.span.dup.jsonl" || true)"
+[ "$dup_b" -eq 1 ] || {
+    echo "CLI TEST FAIL: ring/ledger B duplicate ($dup_b)" >&2
+    exit 1
+}
+[ "$dup_e" -eq 1 ] || {
+    echo "CLI TEST FAIL: ring/ledger E duplicate ($dup_e)" >&2
+    exit 1
+}
+"$PROJECT_DIR/tools/trace_decode" --perfetto "$WORK/tracespandup"/trace-*.bin >"$WORK/trace.span.dup.perfetto.json"
+python3 - "$WORK/trace.span.dup.perfetto.json" <<'PY'
+import json, sys
+events = json.load(open(sys.argv[1]))["traceEvents"]
+phases = [e.get("ph") for e in events if e.get("name") == "prompt"]
+if phases != ["B", "E"]:
+    raise SystemExit("CLI TEST FAIL: ring/ledger Perfetto phases: %r" % phases)
+PY
 
 # Oversize emit is accounted and visible as a DROP record.
 "$PROJECT_DIR/tools/trace_decode" "$WORK/tracedrop"/trace-*.bin >"$WORK/trace.drop.jsonl"
