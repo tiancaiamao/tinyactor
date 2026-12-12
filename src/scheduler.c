@@ -20,6 +20,7 @@
 
 #include "ta.h"
 #include "ta_inline.h"
+#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
@@ -493,6 +494,60 @@ void vm_signal_reset(void) { g_signal_stop = 0; }
 
 int vm_signal_pending(void) { return (int)g_signal_stop; }
 
+/* ---- 崩溃报告：栈上拼缓冲，一次 write() 出站（issue #630）--------------
+ * 一条报告以前拆成 5+ 次 fprintf(stderr,...)：stdio 的 FILE 锁只保证
+ * 单次调用原子，两次调用之间别的 worker 的报告可以插进来，把行结构
+ * 打烂（TSAN CI 首跑 car-cdr-nil-crash 假红即此——不是 TSAN 竞态，是
+ * 真实输出并发 bug，多 worker 下复现率 ~10%）。现在在栈缓冲里拼出
+ * 完整报告再一次 write(2)：对管道，≤PIPE_BUF 的单次 write 由 POSIX
+ * 保证不穿插；对普通文件（测试重定向 stderr 的形态），共享偏移量的
+ * 单次 write 天然整块落盘。报告文本与旧实现逐字节一致；唯一的例外是
+ * 深栈超长时按整帧截断（叶子优先保留、根帧信息量最低）并补一行
+ * "   ..."，64 帧上限本身不变——截断只会发生在 64 帧 × 超长帧名
+ * 同时出现时，正常报告永远走不到。
+ * proc_die 与 proc_oom_finish 共用（两处原本各抄一份 fprintf 序列）。 */
+/* snprintf 返回「想写的长度」——超长内容会让 n 越过缓冲，必须每步夹回
+ * cap-1，否则后续 cap - n 会下溢成巨值。 */
+static inline int crash_buf_clamp(int n, size_t cap) {
+    return (n < 0 || (size_t)n >= cap) ? (int)cap - 1 : n;
+}
+
+static void crash_report_write(VM *vm, int pid, Val reason, const int *frames, int depth) {
+    char buf[4096];
+    size_t cap = sizeof buf;
+    int n = crash_buf_clamp(snprintf(buf, cap, "** CRASH pid %d: '", pid), cap);
+    if (val_is_symbol(reason)) {
+        const char *rname = vm_symbol_name(vm, val_get_symbol(reason));
+        n = crash_buf_clamp(n + snprintf(buf + n, cap - (size_t)n, "%s", rname ? rname : "?"), cap);
+    } else {
+        n = crash_buf_clamp(n + snprintf(buf + n, cap - (size_t)n, "?"), cap);
+    }
+    n = crash_buf_clamp(n + snprintf(buf + n, cap - (size_t)n, "\n"), cap);
+    int emitted = 0;
+    for (int i = 0; i < depth; i++) {
+        const char *name = vm_fn_name(vm, frames[i]);
+        int k =
+            snprintf(buf + n, cap - (size_t)n, "   at %s (fn %d)\n", name ? name : "?", frames[i]);
+        if (k < 0 || (size_t)n + (size_t)k >= cap)
+            break; /* 超长：整帧丢弃，往下补截断标记 */
+        n += k;
+        emitted++;
+    }
+    if (emitted < depth)
+        n = crash_buf_clamp(n + snprintf(buf + n, cap - (size_t)n, "   ...\n"), cap);
+
+    size_t off = 0;
+    while (off < (size_t)n) {
+        ssize_t w = write(2, buf + off, (size_t)n - off);
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            break; /* stderr 写失败无路可报，静默放弃（与旧 fflush 一致） */
+        }
+        off += (size_t)w;
+    }
+}
+
 void proc_die(VM *vm, Proc *p, Val reason) {
     trace_die(p->pid, val_is_symbol(reason) ? (int)val_get_symbol(reason) : -1);
     /* main() died abnormally → the host must exit non-zero. Set the flag at
@@ -521,19 +576,7 @@ void proc_die(VM *vm, Proc *p, Val reason) {
         if (p->mem != NULL) {
             int frames[64];
             int depth = vm_walk_stack(vm, p, frames, 64);
-            fprintf(stderr, "** CRASH pid %d: '", p->pid);
-            if (val_is_symbol(reason)) {
-                const char *rname = vm_symbol_name(vm, val_get_symbol(reason));
-                fprintf(stderr, "%s", rname ? rname : "?");
-            } else {
-                fprintf(stderr, "?");
-            }
-            fprintf(stderr, "\n");
-            for (int i = 0; i < depth; i++) {
-                const char *name = vm_fn_name(vm, frames[i]);
-                fprintf(stderr, "   at %s (fn %d)\n", name ? name : "?", frames[i]);
-            }
-            fflush(stderr);
+            crash_report_write(vm, p->pid, reason, frames, depth);
         }
         /* main_crashed flag itself is set at proc_die entry above */
     }
@@ -669,12 +712,7 @@ void proc_oom_finish(VM *vm, Proc *p) {
     Val reason = val_symbol((uint32_t)sym);
     int frames[64];
     int depth = vm_walk_stack(vm, p, frames, 64);
-    fprintf(stderr, "** CRASH pid %d: 'oom\n", p->pid);
-    for (int i = 0; i < depth; i++) {
-        const char *name = vm_fn_name(vm, frames[i]);
-        fprintf(stderr, "   at %s (fn %d)\n", name ? name : "?", frames[i]);
-    }
-    fflush(stderr);
+    crash_report_write(vm, p->pid, reason, frames, depth);
 
     /* 旧 arena 的遗产：归属资源逐个释放（proc_die 原本在 DOWN 广播后做
      * 这一步，顺序前提是 DOWN 构建会移动堆对象 —— 这里旧堆直接整个
