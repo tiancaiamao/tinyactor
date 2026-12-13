@@ -117,22 +117,21 @@ pub fn parse_module_content(content, path, with_cov) -> ParseOut {
 // tree, and report the EARLIEST offence (min tokpos): recovery keeps
 // parsing after a marker, so a later slot can carry another marker, and
 // tree-walk order (params vs body) does not match source order.
-// 结构性保证（issue #619 评审）：头是 'parse_error 但 msg 槽不是字符串的
-// 畸形形状也不得短路扫描 —— 它可能是某个解构函数漏掉的标记碎片，后面
-// 常常还藏着真正完好的标记。
+// 结构性保证（issue #619 评审）：标记身份用 parser.is_parse_error_marker
+// 的三段结构判据判定；不是标记的形状（含头是 'parse_error 的用户同名
+// 标识符与畸形碎片）一律继续往下扫，绝不提前返回 NoMark。
 fn find_parse_error(forms : List(form.Form)) -> ParseMark {
   if null?(forms) {
     NoMark
   } else {
     let f = car(forms)
     let items = form.items(f)
-    let here = if form.is_sym(form.nth(items, 0), 'parse_error) {
-      // (parse_error msg tokpos) —— 三段真列表，msg 是字符串原子、tokpos 是
+    let here = if parser.is_parse_error_marker(f) {
+      // (parse_error msg tokpos)：三段真列表，msg 是字符串原子、tokpos 是
       // 整数原子（位置就是第三个元素；M3 之前它是点对尾
       // (parse_error msg . tokpos)，退场后不用再猜 cdr 拿到什么）。
-            match form.nth(items, 1) {
+      match form.nth(items, 1) {
         form.FAtom(ast.CStr(msg)) -> Mark(msg, tokpos_at(form.nth(items, 2)))
-        // msg 不是字符串：不是完好的 marker，这里不算命中，但继续往下扫。
         _ -> NoMark
       }
     } else {

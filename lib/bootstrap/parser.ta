@@ -187,6 +187,28 @@ fn head_is(f : form.Form, name : Symbol) -> Bool {
   form.is_sym(form.nth(form.items(f), 0), name)
 }
 
+// is_parse_error_marker(f) — 错误标记的唯一身份判据（issue #619 复评）：
+// 恰三段 (parse_error msg tokpos)，msg 是字符串原子、tokpos 是整数原子。
+// 只看头符号会把用户自己的 parse_error 标识符误认成标记（复评 nit：
+// `fn f(parse_error) { parse_error }` 在 main 上合法，参数对 (parse_error
+// nil) 是二元，插不进三段结构，用户怎么写都伪造不出这个形状——能拼出
+// 同形调用的只剩 parse_error("x", 5) 这种拼写，那是 in-band 通道的固有
+// 极限（main 上同样存在），与本次回归无关，见复评报告。
+pub fn is_parse_error_marker(f : form.Form) -> Bool {
+  if head_is(f, 'parse_error) {
+    match form.nth(form.items(f), 1) {
+      form.FAtom(ast.CStr(_)) ->
+        match form.nth(form.items(f), 2) {
+          form.FAtom(ast.CInt(_)) -> form.is_nil_form(form.nth(form.items(f), 3))
+          _ -> false
+        }
+      _ -> false
+    }
+  } else {
+    false
+  }
+}
+
 // ok_bind_name(toks, pos) — 1 when the token can name a local binding
 // (let / fn params): an identifier, or a keyword — `let type = t_type(t)`
 // and `fn gap(type, …)` in fmt.ta predate the guards and stay legal.
@@ -197,7 +219,7 @@ fn ok_bind_name(toks, pos) -> Int {
 }
 
 fn items_are_parse_error(items : List(form.Form)) -> Int {
-  if head_is(form.nth(items, 0), 'parse_error) { 1 } else { 0 }
+  if is_parse_error_marker(form.nth(items, 0)) { 1 } else { 0 }
 }
 
 // 管道重写：`left` 成为右侧调用的**第一个实参**。拼出来的形状与旧版逐字节
@@ -551,23 +573,24 @@ fn parse_lambda(toks, pos) -> Step {
 // find_parse_error 接住（issue #619）。
 fn pairs_parse_error(pairs : List(form.Form)) -> form.Form {
   if null?(pairs) { form.FAtom(ast.CNil) }
-  else if head_is(car(pairs), 'parse_error) { car(pairs) }
+  else if is_parse_error_marker(car(pairs)) { car(pairs) }
   else { pairs_parse_error(cdr(pairs)) }
 }
 
-// extract_names / extract_types：只解构真正的 (name type) 二元对。头是
-// 'parse_error 的标记对整对跳过——标记是错误通道，永远不许解构成名字 /
-// 类型混进 AST（issue #619 评审：`fn (5) { }` 曾产出名叫 parse_error 的
-// 参数）。标记本身由 pairs_parse_error 上抛，深扫在编译前段拦下整棵树。
+// extract_names / extract_types：只解构真正的 (name type) 二元对。错误标记
+// 对整对跳过——标记是错误通道，永远不许解构成名字 / 类型混进 AST（issue
+// #619 评审：`fn (5) { }` 曾产出名叫 parse_error 的参数）。标记身份由
+// is_parse_error_marker 的三段结构判据确定，用户同名标识符不受影响。
+// 标记本身由 pairs_parse_error 上抛，深扫在编译前段拦下整棵树。
 fn extract_names(pairs : List(form.Form)) -> List(form.Form) {
   if null?(pairs) { nil }
-  else if head_is(car(pairs), 'parse_error) { extract_names(cdr(pairs)) }
+  else if is_parse_error_marker(car(pairs)) { extract_names(cdr(pairs)) }
   else { cons(form.nth(form.items(car(pairs)), 0), extract_names(cdr(pairs))) }
 }
 
 fn extract_types(pairs : List(form.Form)) -> List(form.Form) {
   if null?(pairs) { nil }
-  else if head_is(car(pairs), 'parse_error) { extract_types(cdr(pairs)) }
+  else if is_parse_error_marker(car(pairs)) { extract_types(cdr(pairs)) }
   else { cons(form.nth(form.items(car(pairs)), 1), extract_types(cdr(pairs))) }
 }
 
