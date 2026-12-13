@@ -146,10 +146,10 @@ fn earliest(a : ParseMark, b : ParseMark) -> ParseMark {
   match a {
     NoMark -> b
     Mark(_, at_a) ->
-      match b {
-        NoMark -> a
-        Mark(_, at_b) -> if at_a <= at_b { a } else { b }
-      }
+    match b {
+      NoMark -> a
+      Mark(_, at_b) -> if at_a <= at_b { a } else { b }
+    }
   }
 }
 
