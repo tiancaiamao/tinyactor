@@ -546,6 +546,9 @@ enum {
 
 #define MAX_CFUNCS 512
 
+/* worker 池上限（vm_run 钳制；句柄在 VM 结构里，须编译期定长） */
+#define TA_MAX_WORKERS 64
+
 /* Stringify a sanitizer tag macro (TA_MOD_TAG=tsan → "tsan") for use in
  * module paths: sanitizer builds load lib/http_tsan.dylib etc. */
 #ifdef TA_MOD_TAG
@@ -730,9 +733,20 @@ struct VM {
      * 保持 net.close 的同步语义（返回即 fd 已关 → 陈旧读必得 EBADF）。 */
     pthread_cond_t defer_close_cv;
 
-    /* io poller 线程句柄（vm_poller_start/stop 管理） */
+    /* io poller 线程句柄（vm_poller_start / vm_threads_stop 管理） */
     pthread_t io_thread;
     int io_thread_started;
+
+    /* worker 池句柄（不含调用方线程）：join 责任只在主线程一处 ——
+     * vm_run 收尾（vm_threads_stop）。worker 线程发起的 exit（os.exit /
+     * fatal，#638）把自己的句柄记进 exiting_thread：收尾 join 到它时跳过
+     * （那个线程还活在退出漏斗里，join 会死锁；进程退出检查只报
+     * finished-unjoined，活着的它不报）。 */
+    pthread_t workers[TA_MAX_WORKERS];
+    int workers_created;
+    pthread_t exiting_thread; /* 发起 exit 的 worker；无效值 = 无 */
+    atomic_int exiting_mark;  /* exiting_thread 可见的发布栏（seq_cst） */
+    atomic_int threads_join_done;
 
     /* Sampling profiler (src/prof.c) — prof_on set once before the run loop
      * starts and never changed during it, so the run loop reads a plain int.
@@ -773,7 +787,7 @@ int vm_find_cfunc(VM *vm, const char *name);
 
 /* execution */
 void vm_poller_start(VM *vm);
-void vm_poller_stop(VM *vm);
+void vm_threads_stop(VM *vm);
 
 /* 解释器本体（src/vm.c）：每次跑一片后返回下面三个码之一，entry RET 置
  * vm->entry_done + exit_val。唯一调用者 = 运行循环（scheduler.c 的
@@ -814,6 +828,10 @@ void vm_wait_register(VM *vm, Proc *p);
 int vm_wait_count(VM *vm);
 void vm_wait_unregister(VM *vm, Proc *p);
 void vm_wake_poller(VM *vm);
+/* 收场唯一决策点：置 stop + broadcast + wake poller（scheduler.c 注释）。
+ * 导出给宿主退出漏斗（main.c poller_join_at_exit，#638）：worker 线程
+ * 发起的 exit 要先发布停机，主线程的 vm_run 收尾才走得起来。 */
+void vm_request_stop(VM *vm);
 /* 信号 → 停机的交接（issue #624）：信号处理器只调 vm_signal_mark()（写一个
  * volatile sig_atomic_t，C 标准钦定的 async-signal-safe 访问——atomic 内建
  * 会被 TSAN 等插桩进运行时抢锁，见 scheduler.c g_signal_stop 的注释）；置

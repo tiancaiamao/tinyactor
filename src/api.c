@@ -246,6 +246,11 @@ VM *vm_new(void) {
     atomic_init(&vm->main_dead, 0);
     atomic_init(&vm->main_crashed, 0);
     atomic_init(&vm->entry_done, 0);
+    atomic_init(&vm->threads_join_done, 0);
+    vm->io_thread_started = 0;
+    vm->workers_created = 0;
+    memset(&vm->exiting_thread, 0, sizeof(vm->exiting_thread));
+    atomic_init(&vm->exiting_mark, 0);
     vm->main_pid = -1;
     trace_init(vm);
 

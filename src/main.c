@@ -47,6 +47,40 @@ static _Noreturn void oom(void) {
     exit(1);
 }
 
+/* 退出漏斗（#638）：fatal / os.exit 类 exit() 可能从 worker 线程发起，
+ * 此时 vm_run 的收尾（join 全部线程，见 vm_threads_stop）还在主线程脚下
+ * 没跑，进程退出检查会把 finished-unjoined 线程报成 thread leak。这里不
+ * join —— join 只在主线程一处（vm_threads_stop）：发布停机后，worker 线程
+ * 登记自己的句柄等主线程收尾放行；主线程分支（nworkers=1 时 driver 的
+ * os.exit 就在这条线程上）自己调 vm_threads_stop。重复/并发 exit 原地等
+ * 第一个收尾线程 _exit 带走进程。guard 返回后由发起 exit() 的运行时继续
+ * _exit(code)，退出码语义不变。g_vm 在 wasm 重入的 run_reset 窗口为
+ * NULL，与 on_signal 同款防空。 */
+static atomic_int g_exiting;
+static pthread_t g_main_tid;
+
+static void poller_join_at_exit(void) {
+    VM *vm = g_vm;
+    if (!vm)
+        return;
+    if (atomic_exchange(&g_exiting, 1))
+        for (;;)
+            sched_yield();
+    if (!pthread_equal(g_main_tid, pthread_self())) {
+        /* 先登记自己再发布停机：主线程收尾看到 stop=1 时，exiting_thread
+         * 经 exiting_mark（release）已然可见，join 循环才会跳过它。 */
+        vm->exiting_thread = pthread_self();
+        atomic_store(&vm->exiting_mark, 1);
+    }
+    vm_request_stop(vm);
+    if (pthread_equal(g_main_tid, pthread_self())) {
+        vm_threads_stop(vm);
+    } else {
+        while (!atomic_load(&vm->threads_join_done))
+            sched_yield();
+    }
+}
+
 /* ---- 加载：单个 .tabc 编译单元 ----
  *
  * 图像态（词流 / fn 表 / 常量表）归 VM 所有（vm->words 等，vm_free 释放），
@@ -563,8 +597,8 @@ static const struct {
 /* worker 池大小 = NWORKERS 环境变量，默认 1（不设 = 单线程内联，与历史行为
  * 逐字节同路径）。默认关是刻意的：多核是显式开的能力，不是默认行为 ——
  * 所有既有测试/基准的语义基准是单线程，池只加并行度、不改语义。垃圾值/
- * 1/0/负数一律回落默认，不报错；上限由池自己钳（scheduler.c 的
- * MAX_WORKERS），宿主不认识池的界。 */
+ * 1/0/负数一律回落默认，不报错；上限由池自己钳（ta.h 的
+ * TA_MAX_WORKERS），宿主不认识池的界。 */
 static void host_nworkers(VM *vm) {
     const char *env = getenv("NWORKERS");
     if (!env || !*env)
@@ -672,7 +706,7 @@ static void run_reset(void) {
      * g_signal_stop 注释）。此处无任何并发（线程已 join / 未起），清零安全。 */
     vm_signal_reset();
     if (g_vm) {
-        /* 上一轮 main 收尾已 vm_poller_stop（wasm 降级模式线程根本没起），
+        /* 上一轮 main 收尾已 vm_threads_stop（wasm 降级模式线程根本没起），
          * 这里把整个 VM 还掉——不还则每重入漏一张 1M 槽进程表 + 符号表。
          * vm_free 不触碰任何「当前 proc」——proc 只活在 run_proc 的栈上。 */
         vm_free(g_vm);
@@ -705,6 +739,8 @@ __attribute__((no_sanitize("thread"))) static void on_signal(int sig) {
 }
 
 int main(int argc, char **argv) {
+    g_main_tid = pthread_self();
+    atexit(poller_join_at_exit); /* #638: 退出漏斗兜底 join */
     run_reset(); /* 重入场景静态态归零（详见函数注释）；首跑是空操作 */
     const char *path = NULL;
     const char *prof_out = NULL;
@@ -780,6 +816,11 @@ int main(int argc, char **argv) {
         g_vm->prof_live_armed = (live && *live && strcmp(live, "0") != 0);
     }
     vm_run(g_vm, entry);
+    /* worker 线程发起的 exit（os.exit / fatal，#638）在退出漏斗里发布了
+     * 停机、正等主线程收尾后 _exit(code)。主线程不得再碰 VM / 产生输出 /
+     * 覆盖退出码 —— 原地等它带走进程。 */
+    while (atomic_load(&g_exiting))
+        sched_yield();
     /* PR #104 诊断：TA_DUMP_INTERNS=<path> 时 dump 全局 intern 表（每行
      * "idx name"，按 intern 序，非可打印字符转 ?）；未设置 → 零影响。 */
     const char *dump_path = getenv("TA_DUMP_INTERNS");
