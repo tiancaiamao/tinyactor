@@ -377,7 +377,7 @@ static void print_perfetto(const Record *r) {
     int64_t us = r->ts / 1000;
     switch (r->kind) {
     case TR_RUN: {
-                int64_t dur_us = (int64_t)field(r, 2) / 1000;
+        int64_t dur_us = (int64_t)field(r, 2) / 1000;
         int64_t start_us = us - dur_us;
         if (start_us < 0)
             start_us = 0;
