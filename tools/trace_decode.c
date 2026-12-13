@@ -13,6 +13,10 @@
  * (only the {name, phase, cat} shape is read for the Perfetto wrapper).
  * Records from all files are merged by timestamp.
  */
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -20,12 +24,6 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
-
-#ifdef __APPLE__
-#define TA_STAT_MTIME(st) ((st).st_mtimespec)
-#else
-#define TA_STAT_MTIME(st) ((st).st_mtim)
-#endif
 
 #define TRACE_MAGIC "TATRACE1"
 #define TRACE_VERSION 1u
@@ -148,15 +146,23 @@ static void decode_file(Records *rs, const char *path) {
  * order after a wrap. mtime is refreshed on each rewrite and restores it. */
 typedef struct {
     const char *path;
-    struct timespec mtime;
+    int64_t mtime_ns;
 } InputFile;
+
+static int64_t stat_mtime_ns(const struct stat *st) {
+#ifdef __APPLE__
+    return (int64_t)st->st_mtimespec.tv_sec * 1000000000 + st->st_mtimespec.tv_nsec;
+#elif defined(__linux__)
+    return (int64_t)st->st_mtim.tv_sec * 1000000000 + st->st_mtim.tv_nsec;
+#else
+    return (int64_t)st->st_mtime * 1000000000;
+#endif
+}
 
 static int cmp_input_file(const void *x, const void *y) {
     const InputFile *a = x, *b = y;
-    if (a->mtime.tv_sec != b->mtime.tv_sec)
-        return a->mtime.tv_sec < b->mtime.tv_sec ? -1 : 1;
-    if (a->mtime.tv_nsec != b->mtime.tv_nsec)
-        return a->mtime.tv_nsec < b->mtime.tv_nsec ? -1 : 1;
+    if (a->mtime_ns != b->mtime_ns)
+        return a->mtime_ns < b->mtime_ns ? -1 : 1;
     return strcmp(a->path, b->path);
 }
 
@@ -632,7 +638,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "trace_decode: cannot stat %s\n", files[k].path);
             return 1;
         }
-        files[k].mtime = TA_STAT_MTIME(st);
+        files[k].mtime_ns = stat_mtime_ns(&st);
     }
     qsort(files, (size_t)nfiles, sizeof(*files), cmp_input_file);
     for (int k = 0; k < nfiles; k++)
