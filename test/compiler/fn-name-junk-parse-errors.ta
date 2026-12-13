@@ -1,0 +1,13 @@
+// fn-name-junk-parse-errors.ta — issue #619: a non-identifier at the `fn`
+// name position must stop at the name with a positioned parse error. It
+// used to fall through to expression recovery, and the trailing `()` then
+// crashed the parser inside parse_paren_list (`error: cdr: expected pair,
+// got Nil` + `** CRASH pid 0: 'cdrtype`). All three junk spellings sit in
+// this one file; the expect line pins the first rejection's message AND
+// column, so a regression back to CRASH cannot pass (a crash prints
+// `error: cdr: ...` on line 1 and never matches this pattern).
+// expect: anonymous fn not allowed at top level; expected function name (for a lambda write: let f = fn(x) { ... }) at line 10, col 4 (token '5')
+fn 5() { print(1) }
+fn +() { print(1) }
+fn "s"() { print(1) }
+fn main() { print(2) }

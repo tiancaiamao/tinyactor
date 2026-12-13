@@ -1,0 +1,8 @@
+// fn-body-junk-parse-errors.ta — issue #619 评审：参数/返回类型之后必须
+// 紧跟 '{'。skip_to_lbrace 曾静默吞掉杂 token：`fn f(x) 5 { }` 定义出
+// 单参 f；`fn id(t)(x : t)` 的第二参数组整段被吞。现在定位报错。
+// expect: expected '{' to open the function body (fn name(params) { ... }) at line 5, col 9 (token '5')
+fn f(x) 5 { print(1) }
+fn id(t)(x : t) { print(1) }
+fn g(x) -> Int 7 { print(1) }
+fn main() { print(2) }

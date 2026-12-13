@@ -1,0 +1,6 @@
+// import-name-junk-parse-errors.ta — issue #619 同族：import 的模块名位只
+// 接受字符串字面量（`import "tinyactor:lib/os"`）或裸 ident（`import str`）。
+// `import 5` 曾把数字直接造进 import 表。
+// expect: import requires a module name (import "module.path") at line 5, col 8 (token '5')
+import 5
+fn main() { print(1) }

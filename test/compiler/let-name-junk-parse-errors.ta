@@ -1,0 +1,5 @@
+// let-name-junk-parse-errors.ta — issue #619 同族：let 名位只接受绑定名
+// （ident / 既有关键字用法，fmt.ta 的 `let type = …` 保持合法）。
+// `let + = 1` 曾凭空造出符号 `+`。
+// expect: let requires a variable name (let name = expr) at line 5, col 17 (token '+')
+fn main() { let + = 1 print(1) }

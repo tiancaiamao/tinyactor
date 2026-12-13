@@ -187,8 +187,42 @@ fn head_is(f : form.Form, name : Symbol) -> Bool {
   form.is_sym(form.nth(form.items(f), 0), name)
 }
 
+// is_parse_error_marker(f) — 错误标记的唯一身份判据（issue #619 复评）：
+// 恰三段 (parse_error msg tokpos)，msg 是字符串原子、tokpos 是整数原子。
+// 只看头符号会把用户自己的 parse_error 标识符误认成标记（复评 nit：
+// `fn f(parse_error) { parse_error }` 在 main 上合法）。这个结构判据能挡
+// 住「用户数据混进名表 / 类型表」的一切形状：参数对是二元、带注解参数
+// 对的第二槽是类型 repr（符号 / 列表，字符串原子进不了类型槽）、单独变
+// 量引用只有一段。唯一剩余的伪造面是**调用拼写** parse_error(<字符串字
+// 面量>, <整数字面量>)——它解析成与标记逐字节同形的 call form，是
+// in-band 通道的固有限制（main 上同样存在），已在 issue 留痕，待把错误
+// 通道移出 form 后整体消失。
+pub fn is_parse_error_marker(f : form.Form) -> Bool {
+  if head_is(f, 'parse_error) {
+    match form.nth(form.items(f), 1) {
+      form.FAtom(ast.CStr(_)) ->
+      match form.nth(form.items(f), 2) {
+        form.FAtom(ast.CInt(_)) -> form.is_nil_form(form.nth(form.items(f), 3))
+        _ -> false
+      }
+      _ -> false
+    }
+  } else {
+    false
+  }
+}
+
+// ok_bind_name(toks, pos) — 1 when the token can name a local binding
+// (let / fn params): an identifier, or a keyword — `let type = t_type(t)`
+// and `fn gap(type, …)` in fmt.ta predate the guards and stay legal.
+// Numbers / punctuation must not be cooked into symbols (issue #619 family).
+fn ok_bind_name(toks, pos) -> Int {
+  if is_type(toks, pos, 'ident) == 1 { 1 }
+  else { is_type(toks, pos, 'kw) }
+}
+
 fn items_are_parse_error(items : List(form.Form)) -> Int {
-  if head_is(form.nth(items, 0), 'parse_error) { 1 } else { 0 }
+  if is_parse_error_marker(form.nth(items, 0)) { 1 } else { 0 }
 }
 
 // 管道重写：`left` 成为右侧调用的**第一个实参**。拼出来的形状与旧版逐字节
@@ -496,36 +530,70 @@ fn parse_lambda(toks, pos) -> Step {
   if is_type(toks, p, 'lparen) == 1 {
     let pr = parse_param_list(toks, p)
     let pairs = steps_items(pr)
+    // 参数位的 (parse_error ...) 标记必须整个上抛（见 pairs_parse_error）。
+    // 有标记时照常建 lambda（深扫会先命中树里更早的嵌套标记），再把标记
+    // 挂在表尾让 find_parse_error 接住；带标记的树不会走到编译后段。
+    let em = pairs_parse_error(pairs)
     let params = form.lst(extract_names(pairs))
     let p2 = steps_p(pr)
     // optional -> Type return-type annotation (nil when absent)
     let ar = parse_return_type(toks, p2)
     let ret_type = step_v(ar)
     let p3 = step_p(ar)
-    let br = parse_braced(toks, p3)
+    // 同 parse_fn：函数体必须由 '{' 开启；缺 '{' 不早退，照常建树补标记，
+    // 深扫报最靠前的错误。
+    let has_brace = is_type(toks, p3, 'lbrace) == 1
+    let br = if has_brace { parse_braced(toks, p3) } else { Step(form.FAtom(ast.CNil), p3) }
     let body = step_v(br)
     let p4 = step_p(br)
-    Step(form.lst([form.sym('lambda), params, body, ret_type]), p4)
-  } else {
-    // no params
+    let lambda = form.lst([form.sym('lambda), params, body, ret_type])
+    let lambda2 = if has_brace { lambda }
+    else { form.lst(list.append(form.items(lambda), cons(parse_error_form("expected '{' to open the function body (fn(x) { ... })", p3), nil))) }
+    Step(if form.is_nil_form(em) == true { lambda2 } else { form.lst(list.append(form.items(lambda2), cons(em, nil))) }, p4)
+  } else if ok_after_fn_name(toks, p) == 1 {
+    // no params ('->' return type or '{' body)
     let ar = parse_return_type(toks, p)
     let ret_type = step_v(ar)
     let p3 = step_p(ar)
-    let br = parse_braced(toks, p3)
+    let has_brace = is_type(toks, p3, 'lbrace) == 1
+    let br = if has_brace { parse_braced(toks, p3) } else { Step(form.FAtom(ast.CNil), p3) }
     let body = step_v(br)
     let p4 = step_p(br)
-    Step(form.lst([form.sym('lambda), form.FAtom(ast.CNil), body, ret_type]), p4)
+    let lambda = form.lst([form.sym('lambda), form.FAtom(ast.CNil), body, ret_type])
+    let lambda2 = if has_brace { lambda }
+    else { form.lst(list.append(form.items(lambda), cons(parse_error_form("expected '{' to open the function body (fn(x) { ... })", p3), nil))) }
+    Step(lambda2, p4)
+  } else {
+    // 同族（issue #619）：fn 头部之后只接受 '(' / '->' / '{'，其它 token
+    // 不许静默吞掉（`let f = fn 5 { }` 曾把 5 当函数体）。
+    mk_parse_error_at("expected '(' after fn (write: fn(x) { ... })", p)
   }
 }
 
 // 参数表元素恒为 (name type) 二元 form；缺类型注解时 type 位是 nil 原子。
+// pairs_parse_error(pairs)：参数对表里第一个 (parse_error ...) 标记，没有则
+// nil 原子。参数位出错时调用方把标记整个追加到 forms 尾部，让 driver 的
+// find_parse_error 接住（issue #619）。
+fn pairs_parse_error(pairs : List(form.Form)) -> form.Form {
+  if null?(pairs) { form.FAtom(ast.CNil) }
+  else if is_parse_error_marker(car(pairs)) { car(pairs) }
+  else { pairs_parse_error(cdr(pairs)) }
+}
+
+// extract_names / extract_types：只解构真正的 (name type) 二元对。错误标记
+// 对整对跳过——标记是错误通道，永远不许解构成名字 / 类型混进 AST（issue
+// #619 评审：`fn (5) { }` 曾产出名叫 parse_error 的参数）。标记身份由
+// is_parse_error_marker 的三段结构判据确定，用户同名标识符不受影响。
+// 标记本身由 pairs_parse_error 上抛，深扫在编译前段拦下整棵树。
 fn extract_names(pairs : List(form.Form)) -> List(form.Form) {
   if null?(pairs) { nil }
+  else if is_parse_error_marker(car(pairs)) { extract_names(cdr(pairs)) }
   else { cons(form.nth(form.items(car(pairs)), 0), extract_names(cdr(pairs))) }
 }
 
 fn extract_types(pairs : List(form.Form)) -> List(form.Form) {
   if null?(pairs) { nil }
+  else if is_parse_error_marker(car(pairs)) { extract_types(cdr(pairs)) }
   else { cons(form.nth(form.items(car(pairs)), 1), extract_types(cdr(pairs))) }
 }
 
@@ -580,13 +648,19 @@ fn parse_params_loop(toks, pos, acc : List(form.Form)) -> Steps {
 fn parse_single_param(toks, pos) -> Step {
   // ident, optional : Type
   // 值是一张 (name type) 二元 form，缺注解时 type 位为 nil 原子。
-  let name = tval(toks, pos)
-  let p = pos + 1
-  if is_type(toks, p, 'colon) == 1 {
-    let tr = parse_type_after_colon(toks, p + 1)
-    Step(form.lst([form.sym(str.to_sym(name)), step_v(tr)]), step_p(tr))
+  // 参数名是绑定名位：ident / 既有关键字用法（fmt.ta 的 `fn gap(type, …)`），
+  // 数字/标点不许凭空造符号（issue #619 同族）。
+  if ok_bind_name(toks, pos) != 1 {
+    mk_parse_error_at("expected a parameter name (identifier)", pos)
   } else {
-    Step(form.lst([form.sym(str.to_sym(name)), form.FAtom(ast.CNil)]), p)
+    let name = tval(toks, pos)
+    let p = pos + 1
+    if is_type(toks, p, 'colon) == 1 {
+      let tr = parse_type_after_colon(toks, p + 1)
+      Step(form.lst([form.sym(str.to_sym(name)), step_v(tr)]), step_p(tr))
+    } else {
+      Step(form.lst([form.sym(str.to_sym(name)), form.FAtom(ast.CNil)]), p)
+    }
   }
 }
 
@@ -926,9 +1000,16 @@ fn parse_paren_list(toks, pos, acc : List(form.Form)) -> Step {
       // form directly and never pass through parse_paren_list, so they
       // are unaffected by this check.
       mk_parse_error("use && or || instead of (and ...)/(or ...)", pos + 1)
+    } else if null?(items) {
+      // `()` in expression position is not a legal value — write nil for
+      // the empty value. This branch used to read null?(cdr(items)) first,
+      // which took cdr of the empty list and crashed the parser with
+      // 'cdrtype before the null?(items) guard below was ever reached
+      // (issue #619); the nil it silently produced also leaked a bogus
+      // value into let bindings and call arguments.
+      mk_parse_error("'()' is not a valid expression; write nil for an empty value", pos - 1)
     } else if null?(cdr(items)) {
-      if null?(items) { Step(form.FAtom(ast.CNil), pos + 1) }
-      else { Step(car(items), pos + 1) }
+      Step(car(items), pos + 1)
     } else {
       // Multi-element paren lists are the Lisp s-expr call form (f x).
       // TA has no s-exprs — calls are written f(x), lists are [a b c].
@@ -940,6 +1021,10 @@ fn parse_paren_list(toks, pos, acc : List(form.Form)) -> Step {
     // Unclosed paren — stop without advancing (fuzz inputs hit this).
     // The elements read so far stand in for the expression.
     Step(form.lst(reverse_list(acc)), pos)
+  } else if is_type(toks, pos, 'comma) == 1 {
+    // `(,)` / `(a,,b)` / `(a,)` 曾把逗号位静默当 nil（parse_expr 的兜底臂
+    // 吃掉逗号，issue #619 同族）——逗号不是表达式，定位报错。
+    mk_parse_error_at("expected an expression, found ','", pos)
   } else {
     let r = parse_expr(toks, pos)
     parse_paren_list(toks, step_p(r), cons(step_v(r), acc))
@@ -1094,14 +1179,20 @@ fn parse_if_expr(toks, pos) -> Step {
 fn parse_form(toks, pos) -> Step {
   // let x = expr
   if p_is_kw(toks, pos, "let") == 1 {
-    let var_name = tval(toks, pos + 1)
-    let p = pos + 2
-    // skip = sign
-    let p2 = if is_op(toks, p, "=") == 1 { p + 1 } else { p }
-    let er = parse_expr(toks, p2)
-    let expr = step_v(er)
-    let p3 = step_p(er)
-    Step(form.lst([form.sym('let), form.sym(str.to_sym(var_name)), expr]), p3)
+    // 名字位只接受 ident / 既有关键字用法（fmt.ta 的 `let type = …`）；
+    // 数字/标点不许凭空造符号（issue #619 同族）。
+    if ok_bind_name(toks, pos + 1) != 1 {
+      mk_parse_error_at("let requires a variable name (let name = expr)", pos + 1)
+    } else {
+      let var_name = tval(toks, pos + 1)
+      let p = pos + 2
+      // skip = sign
+      let p2 = if is_op(toks, p, "=") == 1 { p + 1 } else { p }
+      let er = parse_expr(toks, p2)
+      let expr = step_v(er)
+      let p3 = step_p(er)
+      Step(form.lst([form.sym('let), form.sym(str.to_sym(var_name)), expr]), p3)
+    }
   } else if p_is_kw(toks, pos, "if") == 1 {
     // if cond { then } else { else }
     parse_if_expr(toks, pos)
@@ -1177,7 +1268,9 @@ fn parse_use_form(toks, pos) -> Step {
       Step(form.lst([form.sym('use.binding), form.sym(str.to_sym("_")), step_v(er)]), step_p(er))
     }
   } else {
-    // use var <- expr: p is the variable, '<' at p+1.
+    // use var <- expr: p is the variable, '<' at p+1. is_use_keyword only
+    // routes ident-variable forms here, so no extra name check is needed;
+    // `use 5 <- e` (non-ident var) never enters this form at all.
     let var_name = tval(toks, p)
     let expr_pos = if is_op(toks, p + 2, "-") == 1 { p + 3 } else { p + 2 }
     if use_expr_missing(toks, expr_pos) == 1 {
@@ -1563,16 +1656,23 @@ fn parse_toplevel(toks, pos) -> Steps {
     // Both produce (import name alias); without `as`, alias equals name.
     // The alias lets the importer write alias.member instead of name.member
     // (issue #96 Phase B); the driver rewrites alias-qualified references.
-    let mod_name = tval(toks, pos + 1)
-    if is_type(toks, pos + 2, 'ident) == 1 {
-      if tval(toks, pos + 2) == "as" {
-        let alias = tval(toks, pos + 3)
-        wrap_single(import_form(mod_name, alias), pos + 4)
+    // 模块名只接受字符串字面量（`import "tinyactor:lib/os"`）或裸 ident
+    // （`import str`，test/module 在用）；数字/标点等其它 token 不许
+    // 造进 import 表（issue #619 同族）。
+    if ok_import_name(toks, pos + 1) != 1 {
+      error_steps("import requires a module name (import \"module.path\")", pos + 1)
+    } else {
+      let mod_name = tval(toks, pos + 1)
+      if is_type(toks, pos + 2, 'ident) == 1 {
+        if tval(toks, pos + 2) == "as" {
+          let alias = tval(toks, pos + 3)
+          wrap_single(import_form(mod_name, alias), pos + 4)
+        } else {
+          wrap_single(import_form(mod_name, mod_name), pos + 2)
+        }
       } else {
         wrap_single(import_form(mod_name, mod_name), pos + 2)
       }
-    } else {
-      wrap_single(import_form(mod_name, mod_name), pos + 2)
     }
   } else if p_is_kw(toks, pos, "type") == 1 {
     // type
@@ -1623,32 +1723,47 @@ fn import_form(mod_name, alias) -> form.Form {
   form.lst([form.sym('import), form.from_untyped(mod_name), form.from_untyped(alias)])
 }
 
+// ok_import_name(toks, pos) — 1 when the token can name an imported module:
+// a string literal (`import "tinyactor:lib/os"`) or a bare ident
+// (`import str`). Anything else must not be cooked into the import table
+// (issue #619 family).
+fn ok_import_name(toks, pos) -> Int {
+  if is_type(toks, pos, 'string) == 1 { 1 }
+  else { is_type(toks, pos, 'ident) }
+}
+
 // parse_external_fn(toks, pos) -> ((form) . next_pos)
 // Parse `external fn demo.double(int) -> int`.
 // pos points at the dotted module.function name. Params are TYPES only
 // (no param names), comma-separated, parsed like type annotations.
 // Produces: ('external_fn 'demo.double (int) int)
 fn parse_external_fn(toks, pos) -> Steps {
-  let name = tval(toks, pos)
-  let name_sym = str.to_sym(name)
-  let p = pos + 1
-
-  // params ( ... ) — types only
-  let params_r = if is_type(toks, p, 'lparen) == 1 {
-    parse_external_params(toks, p + 1, nil)
+  // 名字位置只接受 ident（点号是 ident 的续字，demo.double 是单个 token）：
+  // `external fn 5(int)` 不该凭空造符号 `5`（issue #619 同族）。
+  if is_type(toks, pos, 'ident) != 1 {
+    error_steps("external fn requires a module.function name", pos)
   } else {
-    Steps(nil, p)
+    let name = tval(toks, pos)
+    let name_sym = str.to_sym(name)
+    let p = pos + 1
+
+    // params ( ... ) — types only
+    let params_r = if is_type(toks, p, 'lparen) == 1 {
+      parse_external_params(toks, p + 1, nil)
+    } else {
+      Steps(nil, p)
+    }
+    let param_types = steps_items(params_r)
+    let p2 = steps_p(params_r)
+
+    // optional -> Type
+    let ar = parse_return_type(toks, p2)
+    let ret_type = step_v(ar)
+    let p3 = step_p(ar)
+
+    let decl = form.lst([form.sym('external_fn), form.sym(name_sym), form.lst(param_types), ret_type])
+    wrap_single(decl, p3)
   }
-  let param_types = steps_items(params_r)
-  let p2 = steps_p(params_r)
-
-  // optional -> Type
-  let ar = parse_return_type(toks, p2)
-  let ret_type = step_v(ar)
-  let p3 = step_p(ar)
-
-  let decl = form.lst([form.sym('external_fn), form.sym(name_sym), form.lst(param_types), ret_type])
-  wrap_single(decl, p3)
 }
 
 // parse_external_params(toks, pos, acc) -> (param_types . next_pos)
@@ -1697,44 +1812,69 @@ fn parse_fn(toks, pos, is_pub : Int) -> Steps {
     let name_sym = str.to_sym(name)
     let p = pos + 2
 
-    // params ( ... )
-    let params_r = if is_type(toks, p, 'lparen) == 1 {
-      parse_param_list(toks, p)
+    // Only '(' (params), '->' (return type) or '{' (body) may follow the
+    // name. This used to be unchecked: `fn x 5 { }` silently skipped the 5
+    // while hunting for '{' and defined a zero-arg fn x (issue #619).
+    if ok_after_fn_name(toks, p) != 1 {
+      error_steps("expected '(' after the function name (fn name(params) { ... })", p)
     } else {
-      Steps(nil, p)
+      // params ( ... )
+      let params_r = if is_type(toks, p, 'lparen) == 1 {
+        parse_param_list(toks, p)
+      } else {
+        Steps(nil, p)
+      }
+      let pairs = steps_items(params_r)
+      let p2 = steps_p(params_r)
+      // 参数位的 (parse_error ...) 标记必须整个上抛（见 pairs_parse_error）。
+      // 有标记时照常建 define（深扫会先命中树里更早的嵌套标记），再把标记
+      // 追加在 forms 尾部让 find_parse_error 接住；带标记的树不会走到编译后段。
+      let em = pairs_parse_error(pairs)
+
+      let params = extract_names(pairs)
+      let param_types = extract_types(pairs)
+
+      // optional -> Type
+      let ar = parse_return_type(toks, p2)
+      let ret_type = step_v(ar)
+      let p3 = step_p(ar)
+      // 函数体必须由 '{' 开启。skip_to_lbrace 原本静默吞掉杂 token：
+      // `fn f(x) 5 { }` 定义出单参 f，`fn id(t)(x : t)` 的第二参数组
+      // 整段被吞（issue #619 评审）。缺 '{' 时不早退——照常建树再补一个
+      // '{' 定位标记随 forms 上抛，深扫报最靠前的错误（pairs/type_sig 里
+      // 可能藏着更早的标记，如 #607 的 fn-type 错误）。
+      let has_brace = is_type(toks, p3, 'lbrace) == 1
+
+      // body block
+      let br = if has_brace { parse_braced(toks, p3) } else { Step(form.FAtom(ast.CNil), p3) }
+      let body = step_v(br)
+      let p4 = step_p(br)
+
+      let head = if is_pub == 1 { 'define_pub } else { 'define }
+      let define_form = form.lst([form.sym(head), call_form(form.sym(name_sym), params), body])
+
+      let forms = if has_any_type(param_types, ret_type) == 1 {
+        let type_sig = form.lst([form.sym('type-sig), form.sym(name_sym), form.lst(param_types), ret_type])
+        cons(type_sig, cons(define_form, nil))
+      } else {
+        cons(define_form, nil)
+      }
+      let forms2 = if has_brace { forms }
+      else { list.append(forms, cons(parse_error_form("expected '{' to open the function body (fn name(params) { ... })", p3), nil)) }
+      Steps(if form.is_nil_form(em) == true { forms2 } else { list.append(forms2, cons(em, nil)) }, p4)
     }
-    let pairs = steps_items(params_r)
-    let p2 = steps_p(params_r)
-
-    let params = extract_names(pairs)
-    let param_types = extract_types(pairs)
-
-    // optional -> Type
-    let ar = parse_return_type(toks, p2)
-    let ret_type = step_v(ar)
-    let p3 = skip_to_lbrace(toks, step_p(ar))
-
-    // body block
-    let br = parse_braced(toks, p3)
-    let body = step_v(br)
-    let p4 = step_p(br)
-
-    let head = if is_pub == 1 { 'define_pub } else { 'define }
-    let define_form = form.lst([form.sym(head), call_form(form.sym(name_sym), params), body])
-
-    let forms = if has_any_type(param_types, ret_type) == 1 {
-      let type_sig = form.lst([form.sym('type-sig), form.sym(name_sym), form.lst(param_types), ret_type])
-      cons(type_sig, cons(define_form, nil))
-    } else {
-      cons(define_form, nil)
-    }
-    Steps(forms, p4)
   }
 }
 
-fn skip_to_lbrace(toks, pos) -> Int {
-  if is_type(toks, pos, 'lbrace) == 1 { pos }
-  else { if is_type(toks, pos, 'eof) == 1 { pos } else { skip_to_lbrace(toks, pos + 1) } }
+// ok_after_fn_name(toks, pos) — 1 when the token after a function name can
+// legally open the rest of the declaration: '(' params, '->' return type,
+// '{' body. Anything else is a stray token that must be reported, not skipped.
+fn ok_after_fn_name(toks, pos) -> Int {
+  if is_type(toks, pos, 'lparen) == 1 { 1 }
+  else {
+    if is_type(toks, pos, 'arrow) == 1 { 1 }
+    else { is_type(toks, pos, 'lbrace) }
+  }
 }
 
 fn parse_type_params(toks, pos, acc : List(form.Form)) -> Step {
