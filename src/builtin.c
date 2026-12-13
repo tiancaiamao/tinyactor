@@ -160,6 +160,19 @@ Val cfunc_recv_commit(VM *vm, Proc *p, Val *a, int n) {
 /* ================================================================
  * monitor — 目标死亡时投递 DOWN，返回 ref
  * ================================================================ */
+/* 挂 watcher：cfunc_monitor 与 cfunc_spawn_monitor 共用，调用方必须持
+ * procs_lock —— proc_die 的 watcher 遍历同锁（issue #123 的约定）。 */
+static void watcher_add(Proc *t, int watcher_pid, Val ref) {
+    if (t->watcher_count >= t->watcher_cap) {
+        t->watcher_cap = t->watcher_cap ? t->watcher_cap * 2 : 4;
+        t->watchers = realloc(t->watchers, t->watcher_cap * sizeof(int));
+        t->watcher_refs = realloc(t->watcher_refs, t->watcher_cap * sizeof(Val));
+    }
+    t->watchers[t->watcher_count] = watcher_pid;
+    t->watcher_refs[t->watcher_count] = ref;
+    t->watcher_count++;
+}
+
 Val cfunc_monitor(VM *vm, Proc *p, Val *a, int n) {
     (void)n;
     uint32_t tpid = val_get_pid(a[0]);
@@ -169,14 +182,7 @@ Val cfunc_monitor(VM *vm, Proc *p, Val *a, int n) {
     pthread_mutex_lock(&vm->procs_lock);
     Proc *t = (tpid < (uint32_t)vm->procs_cap) ? vm->procs[tpid] : NULL;
     if (t && atomic_load(&t->state) != PROC_DEAD) {
-        if (t->watcher_count >= t->watcher_cap) {
-            t->watcher_cap = t->watcher_cap ? t->watcher_cap * 2 : 4;
-            t->watchers = realloc(t->watchers, t->watcher_cap * sizeof(int));
-            t->watcher_refs = realloc(t->watcher_refs, t->watcher_cap * sizeof(Val));
-        }
-        t->watchers[t->watcher_count] = p->pid;
-        t->watcher_refs[t->watcher_count] = val_int(ref);
-        t->watcher_count++;
+        watcher_add(t, p->pid, val_int(ref));
         alive = 1;
     }
     pthread_mutex_unlock(&vm->procs_lock);
@@ -188,6 +194,35 @@ Val cfunc_monitor(VM *vm, Proc *p, Val *a, int n) {
         mbox_deliver(vm, p, p, msg);
     }
     return val_int(ref);
+}
+
+/* spawn + monitor 原子原语（issue #620）：裸 spawn 返回后、monitor 执行
+ * 前，子进程可能已在别的 worker 上跑完并崩掉（多 worker 下实测 ~15%），
+ * monitor 查表只能按 Erlang 语义回 down.Noproc——这与 Erlang 完全一致，
+ * Erlang 也是靠 spawn_monitor/spawn_link 这对原子原语关掉同一个竞态。
+ * 这里把 watcher 挂在子进程入队之前：runq_enqueue 之前子进程不可能运行，
+ * DOWN 必然携带真实死因，竞态窗口从构造上不存在。 */
+Val cfunc_spawn_monitor(VM *vm, Proc *p, Val *a, int n) {
+    (void)n;
+    Proc *np;
+    Val owned;
+    int fid;
+    if (proc_spawn_begin(vm, p, a[0], &np, &owned, &fid) != 0)
+        return resource_die(p);
+    int ref = atomic_fetch_add(&vm->next_ref, 1) + 1;
+    /* procs_lock：与 cfunc_monitor / proc_die 的 watcher 约定同锁。子进程
+     * 此刻未入队、pid 未发布，锁只是维持约定，不是在挡真实并发。 */
+    pthread_mutex_lock(&vm->procs_lock);
+    watcher_add(np, p->pid, val_int(ref));
+    pthread_mutex_unlock(&vm->procs_lock);
+    proc_frame_init(vm, np, fid, owned); /* 建帧即压闭包入 fn 槽成根 */
+    runq_enqueue(vm, np->pid);
+    trace_spawn(p->pid, np->pid);
+    Val t = val_tuple_new(p, 2);
+    HeapTuple *ht = val_as_tuple(t);
+    ht->slot[0] = val_pid((uint32_t)np->pid);
+    ht->slot[1] = val_int(ref);
+    return t;
 }
 
 /* 裸名注册：compile.ta 的 bare_cfunc 白名单必须与这张表逐项对应。 */
@@ -205,6 +240,7 @@ void vm_register_actor_primitives(VM *vm) {
         {"recv_peek", cfunc_recv_peek, 0},
         {"recv_commit", cfunc_recv_commit, 0},
         {"monitor", cfunc_monitor, 1},
+        {"spawn_monitor", cfunc_spawn_monitor, 1},
     };
     for (size_t i = 0; i < sizeof fns / sizeof fns[0]; i++)
         vm_register(vm, fns[i].name, fns[i].fn, fns[i].nargs);

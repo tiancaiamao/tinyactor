@@ -766,7 +766,8 @@ Int 和 Float 是完全不同的类型，任何运算符都不做隐式转换：
 | `recv_after(ms)` | `Int -> 'a` | 至多等 ms 毫秒，超时返回 nil，邮箱不动 |
 | `receive { … }` | 见 §8.2 | 选择性接收 |
 | `self()` | `Pid` | 自身 Pid |
-| `monitor(pid)` | `Pid -> Int` | 返回 Int ref；pid 死亡时收 `down.Down(ref, pid, reason)`（`lib/down.ta`） |
+| `monitor(pid)` | `Pid -> Int` | 返回 Int ref；pid 死亡时收 `down.Down(ref, pid, reason)`（`lib/down.ta`）。monitor 执行时 pid **已死**则立即回 `down.Noproc`——与 Erlang 一致的语义，不是 bug |
+| `spawn_monitor(f)` | 返回 `(Pid, Int)` 元组 | spawn 与 monitor 的**原子**原语：watcher 在子进程入队前挂好，DOWN 必然携带真实死因。「spawn 后立刻监视」必须用它——裸 `spawn` 返回到 `monitor` 执行之间子进程可能已在别的 worker 上跑完并崩掉（多 worker 下实测可达 ~15%），此时裸 `monitor` 回 `down.Noproc` 是正确语义。同 `spawn`，`f` 必须是零参闭包 |
 
 ```ta
 fn worker() { print("worker running") }
@@ -843,8 +844,10 @@ fn handler() {
 ### 8.3 进程生命周期与 monitor
 
 - 进程死亡原因：运行期错误（`'divzero`、`cartype`…）或正常返回
-- **正常返回也发 DOWN**：`reason` 为 `down.Normal`；监控已死亡进程时是 `down.Noproc`；
-  崩溃时是 `down.Other("divzero")` 等——运行期错误符号跨消息边界转成 String
+- **正常返回也发 DOWN**：`reason` 为 `down.Normal`；monitor 执行时目标已死是
+  `down.Noproc`（Erlang 一致语义；「spawn 后立刻监视」要用原子原语
+  `spawn_monitor` 才能拿到真实死因，见 §8.1）；崩溃时是 `down.Other("divzero")`
+  等——运行期错误符号跨消息边界转成 String
 - 崩溃时 stderr 打印 `** CRASH pid N: 'reason` 及函数位置
 - main 死亡 → 程序结束（exit 1）；非 main 死亡 → 其余进程继续运行
 
