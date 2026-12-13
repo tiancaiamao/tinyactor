@@ -276,6 +276,7 @@ pub fn bare_cfunc(name : Symbol) -> Bool {
     'recv_peek -> true
     'recv_commit -> true
     'monitor -> true
+    'spawn_monitor -> true
     _ -> false
   }
 }

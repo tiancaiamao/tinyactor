@@ -1,0 +1,26 @@
+; 裸 monitor 一个确定已死的 pid 返回 down.Noproc（issue #620 钉住语义）。
+; 确定死亡的同步点不靠 sleep：第一个 monitor 收到 DOWN 即意味着被监视者
+; 已经死透（DOWN 是 proc_die 在 procs_lock 下广播的），此刻再裸 monitor
+; 必然走「目标已死」分支，返回 reason 为 down.Noproc 的 DOWN——与 Erlang
+; 对已死 pid 的 monitor 一致。第一个 DOWN 的 reason 可能是真实死因（多数）
+; 也可能是 Noproc（竞态命中已死分支，同为合法语义），所以这里只断言 m1
+; 的形状，不碰它的 reason。
+(define boom (lambda nil (/ 1 0)))
+(define main (lambda nil
+  (let (p (spawn boom))
+    (let (r1 (monitor p))
+      (let (m1 (recv))
+        (if (= (tuple-ref m1 0) 'down.Down)
+            (if (= (tuple-ref m1 1) r1)
+                (let (r2 (monitor p))
+                  (let (m2 (recv))
+                    (if (= (tuple-ref m2 0) 'down.Down)
+                        (if (= (tuple-ref m2 1) r2)
+                            (if (= (tuple-ref m2 3) 'down.Noproc)
+                                "noproc ok"
+                                "expected noproc")
+                            "bad ref2")
+                        "m2 not down")))
+                "bad ref1")
+            "m1 not down"))))))
+(main)

@@ -1,21 +1,24 @@
-; monitor + DOWN 的完整形状：spawn 除零崩溃的子 actor，monitor 拿 ref，
+; monitor + DOWN 的完整形状：spawn_monitor 原子原语监控除零崩溃的子 actor，
 ; recv 在阻塞站挂起，被唤醒后收到 (down.Down ref pid reason) 元组；reason
 ; 是 (down.Other "divzero")，符号崩溃原因在跨语言边界处转成了字符串。
+; 必须用 spawn_monitor 而不是裸 spawn + monitor：两步之间子进程可能已在
+; 别的 worker 上跑完并崩掉，裸 monitor 只能按语义回 down.Noproc（issue #620）。
 (define boom (lambda nil (/ 1 0)))
 (define main (lambda nil
-  (let (p (spawn boom))
-    (let (r (monitor p))
-      (let (m (recv))
-        (if (= (tuple-ref m 0) 'down.Down)
-            (if (= (tuple-ref m 1) r)
-                (if (= (tuple-ref m 2) p)
-                    (let (reason (tuple-ref m 3))
-                      (if (tuple? reason)
-                          (if (= (tuple-ref reason 0) 'down.Other)
-                              (if (= (tuple-ref reason 1) "divzero") "down ok" "bad reason")
-                              "bad reason tag")
-                          "reason not a tuple"))
-                    "bad pid")
-                "bad ref")
-            "not down"))))))
+  (let (pr (spawn_monitor boom))
+    (let (p (tuple-ref pr 0))
+      (let (r (tuple-ref pr 1))
+        (let (m (recv))
+          (if (= (tuple-ref m 0) 'down.Down)
+              (if (= (tuple-ref m 1) r)
+                  (if (= (tuple-ref m 2) p)
+                      (let (reason (tuple-ref m 3))
+                        (if (tuple? reason)
+                            (if (= (tuple-ref reason 0) 'down.Other)
+                                (if (= (tuple-ref reason 1) "divzero") "down ok" "bad reason")
+                                "bad reason tag")
+                            "reason not a tuple"))
+                      "bad pid")
+                  "bad ref")
+              "not down")))))))
 (main)
