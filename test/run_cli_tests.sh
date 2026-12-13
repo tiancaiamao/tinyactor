@@ -242,7 +242,7 @@ import "tinyactor:lib/vm"
 
 fn emit_many(n) {
   if n <= 0 { nil } else {
-    let _ = trace.emit("{\"name\":\"turn\",\"phase\":\"X\",\"cat\":\"biz\",\"fields\":{}}")
+    let _ = trace.emit("{\"name\":\"turn\",\"phase\":\"X\",\"cat\":\"biz\",\"fields\":{\"dur_ms\":12,\"step\":1}}")
     emit_many(n - 1)
   }
 }
@@ -251,6 +251,8 @@ fn main() {
     print("sink open failed")
   } else {
     let _ = emit_many(200)
+    let _ = trace.emit("{\"name\":\"orphan-b\",\"phase\":\"B\",\"cat\":\"biz\",\"spanId\":\"orphan-b\",\"fields\":{}}")
+    let _ = trace.emit("{\"name\":\"orphan-e\",\"phase\":\"E\",\"cat\":\"biz\",\"spanId\":\"orphan-e\",\"fields\":{}}")
     print(trace.flush())
     print("done")
   }
@@ -320,8 +322,45 @@ fn main() {
   }
 }
 EOF
-mkdir -p "$WORK/tracedir" "$WORK/tracebiz" "$WORK/tracedrop" "$WORK/tracewrap" "$WORK/traceflush"
-for phase in runtime biz drop queue flush; do
+cat > "$WORK/trace_span.ta" <<'EOF'
+import "tinyactor:lib/trace"
+import "tinyactor:lib/vm"
+
+fn fill(n) {
+  if n <= 0 { nil } else {
+    let _ = trace.emit("{\"name\":\"wrap\",\"phase\":\"i\",\"cat\":\"biz\",\"fields\":{}}")
+    fill(n - 1)
+  }
+}
+fn main() {
+  if trace.set_sink(vm.get_arg(0), 2, 4096) != 0 {
+    print("sink open failed")
+  } else {
+    let b = trace.span("{\"name\":\"prompt\",\"phase\":\"B\",\"cat\":\"event\",\"spanId\":\"ledger-1\",\"parentSpanId\":\"\",\"fields\":{}}")
+    let e = trace.span("{\"name\":\"prompt\",\"phase\":\"E\",\"cat\":\"event\",\"spanId\":\"ledger-1\",\"parentSpanId\":\"\",\"fields\":{}}")
+    let _ = fill(400)
+    print(trace.flush())
+    print("done")
+  }
+}
+EOF
+cat > "$WORK/trace_span_dup.ta" <<'EOF'
+import "tinyactor:lib/trace"
+import "tinyactor:lib/vm"
+
+fn main() {
+  if trace.set_sink(vm.get_arg(0), 4, 65536) != 0 {
+    print("sink open failed")
+  } else {
+    let b = trace.span("{\"name\":\"prompt\",\"phase\":\"B\",\"cat\":\"event\",\"spanId\":\"dup-1\",\"parentSpanId\":\"\",\"fields\":{}}")
+    let e = trace.span("{\"name\":\"prompt\",\"phase\":\"E\",\"cat\":\"event\",\"spanId\":\"dup-1\",\"parentSpanId\":\"\",\"fields\":{}}")
+    let _ = trace.flush()
+    print("done")
+  }
+}
+EOF
+mkdir -p "$WORK/tracedir" "$WORK/tracebiz" "$WORK/tracedrop" "$WORK/tracewrap" "$WORK/traceflush" "$WORK/tracespan" "$WORK/tracespandup"
+for phase in runtime biz drop queue flush span span_dup; do
     compile_lisp "$WORK/trace_$phase.ta" "$WORK/trace_$phase.tabc"
     case "$phase" in
         runtime) sink="$WORK/tracedir" ;;
@@ -329,6 +368,8 @@ for phase in runtime biz drop queue flush; do
         drop)    sink="$WORK/tracedrop" ;;
         queue)   sink="$WORK/tracewrap" ;;
         flush)   sink="$WORK/traceflush" ;;
+        span)    sink="$WORK/tracespan" ;;
+        span_dup) sink="$WORK/tracespandup" ;;
     esac
     NWORKERS=4 "$TAVM" "$WORK/trace_$phase.tabc" "$sink" >"$WORK/trace_$phase.out" 2>&1
     grep -Fq "done" "$WORK/trace_$phase.out" || {
@@ -370,7 +411,7 @@ for marker in "groups ok" "set replaces" "all ok"; do
     }
 done
 # Business events wrap a 2 × 4096 file ring; decode both jsonl and Perfetto.
-[ "$(find "$WORK/tracebiz" -name 'trace-*.bin' | wc -l | tr -d ' ')" = "2" ] || {
+[ "$(find "$WORK/tracebiz" -name 'trace-*.bin' ! -name 'trace-spans.bin' | wc -l | tr -d ' ')" = "2" ] || {
     echo "CLI TEST FAIL: file ring did not wrap" >&2
     exit 1
 }
@@ -380,6 +421,7 @@ grep -q '"kind":"business"' "$WORK/trace.jsonl" || {
     exit 1
 }
 "$PROJECT_DIR/tools/trace_decode" --perfetto "$WORK/tracebiz"/trace-*.bin >"$WORK/trace.perfetto.json"
+"$PROJECT_DIR/tools/trace_decode" --perfetto "$WORK/tracedir"/trace-*.bin >"$WORK/trace.runtime.perfetto.json"
 grep -q '^{"traceEvents":\[' "$WORK/trace.perfetto.json" || {
     echo "CLI TEST FAIL: perfetto wrapper missing" >&2
     exit 1
@@ -388,6 +430,94 @@ grep -q '"name":"turn"' "$WORK/trace.perfetto.json" || {
     echo "CLI TEST FAIL: perfetto lost business name" >&2
     exit 1
 }
+python3 - "$WORK/trace.runtime.perfetto.json" "$WORK/trace.perfetto.json" \
+  "$WORK/trace.runtime.jsonl" <<'PY'
+import json
+import sys
+
+runtime, biz = (json.load(open(p))["traceEvents"] for p in sys.argv[1:3])
+raw = [json.loads(line) for line in open(sys.argv[3]) if line.strip()]
+if not any(e["cat"] == "sched" and e["name"] == "park" for e in runtime):
+    raise SystemExit("CLI TEST FAIL: perfetto lost park name")
+runs = [e for e in runtime if e["name"] == "run" and e["ph"] == "X" and e.get("dur", 0) > 0]
+if not runs:
+    raise SystemExit("CLI TEST FAIL: perfetto lost runtime run span")
+# RUN is recorded at slice end; the X block must start end - dur, not at the end.
+raw_runs = [r for r in raw if r["kind"] == "run"]
+want_windows = {(r["a"], r["ts_ns"] // 1000 - r["c"] // 1000, r["c"] // 1000)
+                for r in raw_runs}
+got_windows = {(e["tid"], e["ts"], e["dur"]) for e in runs}
+if not want_windows <= got_windows:
+    raise SystemExit("CLI TEST FAIL: runtime run X window mismatch: want=%r got=%r"
+                     % (sorted(want_windows)[:2], sorted(got_windows)[:2]))
+# Causal links: spawn/send instants and the actor's next run share a flow id.
+flows = {}
+for e in runtime:
+    for fid in e.get("flow_ids", []):
+        flows.setdefault(fid, set()).add(e["name"])
+for cause in ("spawn", "send"):
+    if not any({cause, "run"} <= names for names in flows.values()):
+        raise SystemExit("CLI TEST FAIL: perfetto lost %s -> run flow" % cause)
+if not any(e["name"] == "park" and e["ph"] == "i" and e.get("s") == "t"
+           for e in runtime):
+    raise SystemExit("CLI TEST FAIL: perfetto lost runtime park instant")
+if not any(e["name"] == "turn" and e["cat"] == "biz" and e["ph"] == "X"
+           for e in biz):
+    raise SystemExit("CLI TEST FAIL: perfetto lost business name/cat/phase")
+span = next(e for e in biz if e["name"] == "turn")
+if span.get("tid") != 1 or span.get("dur") != 12000:
+    raise SystemExit("CLI TEST FAIL: perfetto lost business span shape: %r" % span)
+if span.get("args") != {"dur_ms": 12, "step": 1}:
+    raise SystemExit("CLI TEST FAIL: perfetto wrapped fields in payload: %r" % span)
+if any(e["name"] in ("orphan-b", "orphan-e") for e in biz):
+    raise SystemExit("CLI TEST FAIL: perfetto kept unbalanced B/E span")
+PY
+# Wrapped ring: rotate_file rewrites trace-000000.bin, so glob order is not
+# emission order. The decoder must sort by file mtime before linking flows.
+mkdir -p "$WORK/tracewrapflow"
+python3 - "$WORK/tracewrapflow" <<'PY'
+import os
+import struct
+import sys
+
+d = sys.argv[1]
+
+def header(seq):
+    h = bytearray(64)
+    h[0:8] = b"TATRACE1"
+    struct.pack_into("<IIqqQ", h, 8, 1, 64, 0, 1000, seq)
+    return h
+
+def rec(ts, kind, payload):
+    return struct.pack("<qIHH", ts, len(payload), kind, 0) + payload
+
+pid = 42
+send = header(1) + rec(1000, 2, struct.pack("<iii", 7, pid, 0))
+run = header(0) + rec(3000, 4, struct.pack("<iii", pid, 0, 2000000))
+old = os.path.join(d, "trace-000001.bin")
+new = os.path.join(d, "trace-000000.bin")
+open(old, "wb").write(send)
+open(new, "wb").write(run)
+os.utime(old, (1000000000, 1000000000))
+os.utime(new, (2000000000, 2000000000))
+PY
+"$PROJECT_DIR/tools/trace_decode" --perfetto "$WORK/tracewrapflow"/trace-*.bin >"$WORK/trace.wrapflow.perfetto.json"
+python3 - "$WORK/trace.wrapflow.perfetto.json" <<'PY'
+import json
+import sys
+
+events = json.load(open(sys.argv[1]))["traceEvents"]
+send = [e for e in events if e["name"] == "send"]
+runs = [e for e in events if e["name"] == "run"]
+if len(send) != 1 or len(runs) != 1:
+    raise SystemExit("CLI TEST FAIL: wrapped flow lost records: %r" % events)
+sf = set(send[0].get("flow_ids", []))
+rf = set(runs[0].get("flow_ids", []))
+if not sf or not (sf & rf):
+    raise SystemExit(
+        "CLI TEST FAIL: wrapped flow lost send -> run: send=%r run=%r" % (send[0], runs[0])
+    )
+PY
 # Queue ring wraps at 64 KiB. A tight emit loop can outrun the writer, so
 # bounded-queue drops are expected; what matters is that records crossing the
 # boundary stay intact (decoder parses them all) and drops are visible.
@@ -406,6 +536,49 @@ flush_count="$(grep -c '"name":"flush"' "$WORK/trace.flush.jsonl" || true)"
     echo "CLI TEST FAIL: flush lost records ($flush_count/200)" >&2
     exit 1
 }
+
+# Span ledger keeps B/E after the 8 KiB ring has wrapped many times.
+"$PROJECT_DIR/tools/trace_decode" "$WORK/tracespan"/trace-*.bin >"$WORK/trace.span.jsonl"
+span_b="$(grep -c '"phase":"B"' "$WORK/trace.span.jsonl" || true)"
+span_e="$(grep -c '"phase":"E"' "$WORK/trace.span.jsonl" || true)"
+[ "$span_b" -eq 1 ] || {
+    echo "CLI TEST FAIL: span ledger lost B ($span_b)" >&2
+    exit 1
+}
+[ "$span_e" -eq 1 ] || {
+    echo "CLI TEST FAIL: span ledger lost E ($span_e)" >&2
+    exit 1
+}
+"$PROJECT_DIR/tools/trace_decode" --perfetto "$WORK/tracespan"/trace-*.bin >"$WORK/trace.span.perfetto.json"
+grep -Fq '"name":"prompt","cat":"event","ph":"B"' "$WORK/trace.span.perfetto.json" || {
+    echo "CLI TEST FAIL: span ledger B missing from Perfetto" >&2
+    exit 1
+}
+grep -Fq '"name":"prompt","cat":"event","ph":"E"' "$WORK/trace.span.perfetto.json" || {
+    echo "CLI TEST FAIL: span ledger E missing from Perfetto" >&2
+    exit 1
+}
+
+# A span still present in both ring and ledger must decode exactly once.
+"$PROJECT_DIR/tools/trace_decode" "$WORK/tracespandup"/trace-*.bin >"$WORK/trace.span.dup.jsonl"
+dup_b="$(grep -c '"phase":"B"' "$WORK/trace.span.dup.jsonl" || true)"
+dup_e="$(grep -c '"phase":"E"' "$WORK/trace.span.dup.jsonl" || true)"
+[ "$dup_b" -eq 1 ] || {
+    echo "CLI TEST FAIL: ring/ledger B duplicate ($dup_b)" >&2
+    exit 1
+}
+[ "$dup_e" -eq 1 ] || {
+    echo "CLI TEST FAIL: ring/ledger E duplicate ($dup_e)" >&2
+    exit 1
+}
+"$PROJECT_DIR/tools/trace_decode" --perfetto "$WORK/tracespandup"/trace-*.bin >"$WORK/trace.span.dup.perfetto.json"
+python3 - "$WORK/trace.span.dup.perfetto.json" <<'PY'
+import json, sys
+events = json.load(open(sys.argv[1]))["traceEvents"]
+phases = [e.get("ph") for e in events if e.get("name") == "prompt"]
+if phases != ["B", "E"]:
+    raise SystemExit("CLI TEST FAIL: ring/ledger Perfetto phases: %r" % phases)
+PY
 
 # Oversize emit is accounted and visible as a DROP record.
 "$PROJECT_DIR/tools/trace_decode" "$WORK/tracedrop"/trace-*.bin >"$WORK/trace.drop.jsonl"
