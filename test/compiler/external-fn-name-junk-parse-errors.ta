@@ -1,0 +1,5 @@
+// external-fn-name-junk-parse-errors.ta — issue #619 同族：external fn 的
+// 名位只接受 ident（点号是 ident 续字，demo.double 是单个 token）。
+// `external fn 5(int)` 曾凭空造出符号 `5`。
+// expect: external fn requires a module.function name at line 5, col 13 (token '5')
+external fn 5(int) -> int

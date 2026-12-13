@@ -1,0 +1,8 @@
+// empty-parens-parse-errors.ta — issue #619: `()` in expression position is
+// not a legal value. parse_paren_list used to take cdr of the empty element
+// list before any emptiness check (`null?(cdr(items))`), so a bare `()`
+// crashed the parser with 'cdrtype — the `if null?(items)` fallback below
+// it was dead code. Now it is a positioned parse error pointing at the `(`.
+// expect: '()' is not a valid expression; write nil for an empty value at line 7, col 21 (token '(')
+fn main() { let x = () print(1) }
+fn other() { print(()) }
