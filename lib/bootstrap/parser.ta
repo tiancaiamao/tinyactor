@@ -508,27 +508,36 @@ fn parse_lambda(toks, pos) -> Step {
     // 参数位的 (parse_error ...) 标记必须整个上抛（见 pairs_parse_error）。
     // 有标记时照常建 lambda（深扫会先命中树里更早的嵌套标记），再把标记
     // 挂在表尾让 find_parse_error 接住；带标记的树不会走到编译后段。
-    let em = pairs_parse_error(pairs)
+            let em = pairs_parse_error(pairs)
     let params = form.lst(extract_names(pairs))
     let p2 = steps_p(pr)
     // optional -> Type return-type annotation (nil when absent)
     let ar = parse_return_type(toks, p2)
     let ret_type = step_v(ar)
     let p3 = step_p(ar)
-    let br = parse_braced(toks, p3)
+    // 同 parse_fn：函数体必须由 '{' 开启；缺 '{' 不早退，照常建树补标记，
+    // 深扫报最靠前的错误。
+    let has_brace = is_type(toks, p3, 'lbrace) == 1
+    let br = if has_brace { parse_braced(toks, p3) } else { Step(form.FAtom(ast.CNil), p3) }
     let body = step_v(br)
     let p4 = step_p(br)
     let lambda = form.lst([form.sym('lambda), params, body, ret_type])
-    Step(if form.is_nil_form(em) == true { lambda } else { form.lst(list.append(form.items(lambda), cons(em, nil))) }, p4)
+    let lambda2 = if has_brace { lambda }
+      else { form.lst(list.append(form.items(lambda), cons(parse_error_form("expected '{' to open the function body (fn(x) { ... })", p3), nil))) }
+    Step(if form.is_nil_form(em) == true { lambda2 } else { form.lst(list.append(form.items(lambda2), cons(em, nil))) }, p4)
   } else if ok_after_fn_name(toks, p) == 1 {
     // no params ('->' return type or '{' body)
     let ar = parse_return_type(toks, p)
     let ret_type = step_v(ar)
     let p3 = step_p(ar)
-    let br = parse_braced(toks, p3)
+    let has_brace = is_type(toks, p3, 'lbrace) == 1
+    let br = if has_brace { parse_braced(toks, p3) } else { Step(form.FAtom(ast.CNil), p3) }
     let body = step_v(br)
     let p4 = step_p(br)
-    Step(form.lst([form.sym('lambda), form.FAtom(ast.CNil), body, ret_type]), p4)
+    let lambda = form.lst([form.sym('lambda), form.FAtom(ast.CNil), body, ret_type])
+    let lambda2 = if has_brace { lambda }
+      else { form.lst(list.append(form.items(lambda), cons(parse_error_form("expected '{' to open the function body (fn(x) { ... })", p3), nil))) }
+    Step(lambda2, p4)
   } else {
     // 同族（issue #619）：fn 头部之后只接受 '(' / '->' / '{'，其它 token
     // 不许静默吞掉（`let f = fn 5 { }` 曾把 5 当函数体）。
@@ -538,23 +547,27 @@ fn parse_lambda(toks, pos) -> Step {
 
 // 参数表元素恒为 (name type) 二元 form；缺类型注解时 type 位是 nil 原子。
 // pairs_parse_error(pairs)：参数对表里第一个 (parse_error ...) 标记，没有则
-// nil 原子。参数位出错时标记对儿会被 extract_names / extract_types 拆开读，
-// 三段标记只剩第 0/1 槽的碎片，driver 的深扫（find_parse_error）就再也
-// 看不见它，畸形树一路流到 typecheck 二次 CRASH（issue #619）；所以必须
-// 在拆读之前把标记整个上抛。
+// nil 原子。参数位出错时调用方把标记整个追加到 forms 尾部，让 driver 的
+// find_parse_error 接住（issue #619）。
 fn pairs_parse_error(pairs : List(form.Form)) -> form.Form {
   if null?(pairs) { form.FAtom(ast.CNil) }
   else if head_is(car(pairs), 'parse_error) { car(pairs) }
   else { pairs_parse_error(cdr(pairs)) }
 }
 
+// extract_names / extract_types：只解构真正的 (name type) 二元对。头是
+// 'parse_error 的标记对整对跳过——标记是错误通道，永远不许解构成名字 /
+// 类型混进 AST（issue #619 评审：`fn (5) { }` 曾产出名叫 parse_error 的
+// 参数）。标记本身由 pairs_parse_error 上抛，深扫在编译前段拦下整棵树。
 fn extract_names(pairs : List(form.Form)) -> List(form.Form) {
   if null?(pairs) { nil }
+  else if head_is(car(pairs), 'parse_error) { extract_names(cdr(pairs)) }
   else { cons(form.nth(form.items(car(pairs)), 0), extract_names(cdr(pairs))) }
 }
 
 fn extract_types(pairs : List(form.Form)) -> List(form.Form) {
   if null?(pairs) { nil }
+  else if head_is(car(pairs), 'parse_error) { extract_types(cdr(pairs)) }
   else { cons(form.nth(form.items(car(pairs)), 1), extract_types(cdr(pairs))) }
 }
 
@@ -982,6 +995,10 @@ fn parse_paren_list(toks, pos, acc : List(form.Form)) -> Step {
     // Unclosed paren — stop without advancing (fuzz inputs hit this).
     // The elements read so far stand in for the expression.
     Step(form.lst(reverse_list(acc)), pos)
+    } else if is_type(toks, pos, 'comma) == 1 {
+    // `(,)` / `(a,,b)` / `(a,)` 曾把逗号位静默当 nil（parse_expr 的兜底臂
+    // 吃掉逗号，issue #619 同族）——逗号不是表达式，定位报错。
+        mk_parse_error_at("expected an expression, found ','", pos)
   } else {
     let r = parse_expr(toks, pos)
     parse_paren_list(toks, step_p(r), cons(step_v(r), acc))
@@ -1794,10 +1811,16 @@ fn parse_fn(toks, pos, is_pub : Int) -> Steps {
       // optional -> Type
       let ar = parse_return_type(toks, p2)
       let ret_type = step_v(ar)
-      let p3 = skip_to_lbrace(toks, step_p(ar))
+      let p3 = step_p(ar)
+      // 函数体必须由 '{' 开启。skip_to_lbrace 原本静默吞掉杂 token：
+      // `fn f(x) 5 { }` 定义出单参 f，`fn id(t)(x : t)` 的第二参数组
+      // 整段被吞（issue #619 评审）。缺 '{' 时不早退——照常建树再补一个
+      // '{' 定位标记随 forms 上抛，深扫报最靠前的错误（pairs/type_sig 里
+      // 可能藏着更早的标记，如 #607 的 fn-type 错误）。
+      let has_brace = is_type(toks, p3, 'lbrace) == 1
 
       // body block
-      let br = parse_braced(toks, p3)
+      let br = if has_brace { parse_braced(toks, p3) } else { Step(form.FAtom(ast.CNil), p3) }
       let body = step_v(br)
       let p4 = step_p(br)
 
@@ -1810,7 +1833,9 @@ fn parse_fn(toks, pos, is_pub : Int) -> Steps {
       } else {
         cons(define_form, nil)
       }
-      Steps(if form.is_nil_form(em) == true { forms } else { list.append(forms, cons(em, nil)) }, p4)
+      let forms2 = if has_brace { forms }
+        else { list.append(forms, cons(parse_error_form("expected '{' to open the function body (fn name(params) { ... })", p3), nil)) }
+      Steps(if form.is_nil_form(em) == true { forms2 } else { list.append(forms2, cons(em, nil)) }, p4)
     }
   }
 }
@@ -1826,10 +1851,6 @@ fn ok_after_fn_name(toks, pos) -> Int {
   }
 }
 
-fn skip_to_lbrace(toks, pos) -> Int {
-  if is_type(toks, pos, 'lbrace) == 1 { pos }
-  else { if is_type(toks, pos, 'eof) == 1 { pos } else { skip_to_lbrace(toks, pos + 1) } }
-}
 
 fn parse_type_params(toks, pos, acc : List(form.Form)) -> Step {
   if is_type(toks, pos, 'rparen) == 1 {

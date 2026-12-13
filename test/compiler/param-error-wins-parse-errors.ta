@@ -1,0 +1,7 @@
+// param-error-wins-parse-errors.ta — 报错优先级锚点：同一 fn 里有多处
+// 违规时，报**最靠前**的（find_parse_error 全树扫描取 min tokpos）。
+// `fn f(5) { let x = () }` 曾报 col 19 的 `()` 而漏掉 col 6 的参数位；
+// 现在参数位错误必须胜出。
+// expect: expected a parameter name (identifier) at line 6, col 6 (token '5')
+fn f(5) { let x = () }
+fn main() { print(1) }
