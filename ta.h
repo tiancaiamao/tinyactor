@@ -738,15 +738,29 @@ struct VM {
     int io_thread_started;
 
     /* worker 池句柄（不含调用方线程）：join 责任只在主线程一处 ——
-     * vm_run 收尾（vm_threads_stop）。worker 线程发起的 exit（os.exit /
-     * fatal，#638）把自己的句柄记进 exiting_thread：收尾 join 到它时跳过
-     * （那个线程还活在退出漏斗里，join 会死锁；进程退出检查只报
-     * finished-unjoined，活着的它不报）。 */
+     * vm_run 收尾（vm_threads_stop）。 */
     pthread_t workers[TA_MAX_WORKERS];
     int workers_created;
-    pthread_t exiting_thread; /* 发起 exit 的 worker；无效值 = 无 */
-    atomic_int exiting_mark;  /* exiting_thread 可见的发布栏（seq_cst） */
+    /* 退出漏斗（#638，src/main.c poller_join_at_exit）的收尾状态。两个
+     * 位图按 workers[] 下标编位（TA_MAX_WORKERS ≤ 64，用 ULL）：
+     *  - workers_done_mask：该 worker 不再跑 proc（worker_thread_entry 正常
+     *    返回时置位；进漏斗的 worker 由漏斗登记）。vm_threads_stop 等全量
+     *    done 之后才决定 join 谁 —— 此后不可能再有新的漏斗进入者，skip
+     *    判据才是确定性的；否则快照读到 0 可能只是登记未发生，join 到一
+     *    个在漏斗里等 threads_join_done 的线程会永等（评审 A5）。
+     *  - exiting_mask：该 worker 在退出漏斗里（活着但永不返回 loop），
+     *    join 跳过；进程退出检查只报 finished-unjoined，活着的它不报。
+     *  - exiting：漏斗赢家已产生。赢家是唯一被放行继续自己 exit() 链的
+     *    线程（最终 _exit 它自己的 code）；输家留在漏斗里等进程消失，
+     *    不抢退出码。
+     *  - main_tid：宿主主线程身份（vm_new 烙定）。join 只在主线程做
+     *    （vm_threads_stop 的不变量），漏斗用它分辨主线程分支（无论输赢
+     *    都自己收尾）与 worker 分支（登记 + 等 threads_join_done 放行）。 */
+    atomic_ullong workers_done_mask;
+    atomic_ullong exiting_mask;
+    atomic_int exiting;
     atomic_int threads_join_done;
+    pthread_t main_tid;
 
     /* Sampling profiler (src/prof.c) — prof_on set once before the run loop
      * starts and never changed during it, so the run loop reads a plain int.
@@ -832,6 +846,10 @@ void vm_wake_poller(VM *vm);
  * 导出给宿主退出漏斗（main.c poller_join_at_exit，#638）：worker 线程
  * 发起的 exit 要先发布停机，主线程的 vm_run 收尾才走得起来。 */
 void vm_request_stop(VM *vm);
+/* 本线程的池槽号（workers[] 下标；主线程 / 非池线程 = -1）：退出漏斗
+ * 用它把「我在漏斗里」登记进 exiting_mask / workers_done_mask。槽号是
+ * 线程出生即定的身份（TLS），与 workers_created 的发布时序无关。 */
+int vm_current_worker_slot(void);
 /* 信号 → 停机的交接（issue #624）：信号处理器只调 vm_signal_mark()（写一个
  * volatile sig_atomic_t，C 标准钦定的 async-signal-safe 访问——atomic 内建
  * 会被 TSAN 等插桩进运行时抢锁，见 scheduler.c g_signal_stop 的注释）；置

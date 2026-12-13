@@ -1107,22 +1107,36 @@ void vm_poller_start(VM *vm) {
     vm->io_thread_started = 1;
 }
 
-/* 线程收尾的唯一出口（#638）：request stop → join worker 池 → join io
- * poller → join 后排空残留 close 队列 → 点亮 threads_join_done。只在主
- * 线程调用：vm_run 收尾一处；宿主退出漏斗（main.c poller_join_at_exit）
- * 的主线程分支是另一处（主线程 exit 时不会再回到 vm_run 收尾）。
- * worker 线程发起的 exit（os.exit / fatal）不 join、也跳过它的句柄：
- * 那个线程还活在退出漏斗里，join 它会死锁；进程退出检查只报
- * finished-unjoined，活着的它不报。 */
+/* 线程收尾的唯一出口（#638）：request stop → 等全部 worker 报「不再跑
+ * proc」→ join worker 池 → join io poller → join 后排空残留 close 队列 →
+ * 点亮 threads_join_done。只在主线程调用：vm_run 收尾一处；宿主退出漏斗
+ * （main.c poller_join_at_exit）的主线程分支是另一处（主线程 exit 时不再
+ * 回到 vm_run 收尾）。
+ *
+ * 等全量 done 再 join 是确定性的关键（评审 A5）：done 位只有两个来源 ——
+ * worker 正常返回 loop（worker_thread_entry），或进退出漏斗时由漏斗登记
+ * （两者互斥、且都发生在该 worker 停跑 proc 之后）。全量 done 之后不可
+ * 能再有新的漏斗进入者，exiting_mask 快照才能作为 skip 判据；在快照之前
+ * join 到一个正在漏斗里等 threads_join_done 的线程会永等。stop 在此之前
+ * 已发布，等待有界：各 worker 跑完当前片即返回。漏斗里的 worker 跳过
+ * join：它活着但永不返回（进程退出检查只报 finished-unjoined，活着的它
+ * 不报），等它的是放行后的 _exit，不是 join。 */
 void vm_threads_stop(VM *vm) {
     vm_request_stop(vm);
-    int skip_exiting = atomic_load(&vm->exiting_mark);
+    unsigned long long full = vm->workers_created ? (1ULL << vm->workers_created) - 1 : 0;
+    while ((unsigned long long)atomic_load(&vm->workers_done_mask) != full)
+        sched_yield();
+    unsigned long long skip = (unsigned long long)atomic_load(&vm->exiting_mask);
     for (int i = 0; i < vm->workers_created; i++) {
-        if (skip_exiting && pthread_equal(vm->workers[i], vm->exiting_thread))
-            continue;
+        if (skip & (1ULL << i))
+            continue; /* 退出漏斗里的 worker：join 会死锁（见函数注释） */
         pthread_join(vm->workers[i], NULL);
     }
     vm->workers_created = 0;
+    /* 位图随本轮收尾归零（与 vm_run 尾的 stop 归零同一纪律）：漏斗里等
+     * threads_join_done 的 worker 只读 threads_join_done，不再触碰位图。 */
+    atomic_store(&vm->workers_done_mask, 0);
+    atomic_store(&vm->exiting_mask, 0);
     if (vm->io_thread_started) {
         vm->io_thread_started = 0;
         pthread_join(vm->io_thread, NULL);
@@ -1157,18 +1171,34 @@ void vm_threads_stop(VM *vm) {
 
 /* 池 worker 的启动参数：VM + entry pid。没有 per-worker 可变态（老版的
  * WorkerCtx.current_proc 只在 force-stop 路径写、无人读，已丢）—— proc
- * 的恢复态在 Proc 里（D2），当前 proc 由调用方显式传入。 */
+ * 的恢复态在 Proc 里（D2），当前 proc 由调用方显式传入。slot 是本线程在
+ * workers[] 里的下标，出生即定（喂给 tls_worker_slot）。 */
 typedef struct {
     VM *vm;
     int entry_pid;
     int ring_idx; /* flight recorder 的 per-worker ring 下标 */
+    int slot;     /* workers[] 下标 */
 } WorkerCtx;
+
+/* 本线程的池槽号：worker_thread_entry 出生即写，主线程 / 非池线程保持
+ * -1。退出漏斗用它把「我在漏斗里」登记进 VM 的位图 —— 槽号是线程身份，
+ * 不依赖 workers_created 的发布时序（worker 可能在主线程循环赋值
+ * workers_created 之前就跑完 proc 并发起 exit，靠扫描 workers[] 会漏）。
+ * 读它的是本线程自己，无并发。 */
+static _Thread_local int tls_worker_slot = -1;
+
+int vm_current_worker_slot(void) { return tls_worker_slot; }
 
 static void worker_loop(VM *vm, int entry_pid, int ring_idx);
 
 static void *worker_thread_entry(void *arg) {
     WorkerCtx *wc = arg;
+    tls_worker_slot = wc->slot;
     worker_loop(wc->vm, wc->entry_pid, wc->ring_idx);
+    /* 报「本 worker 不再跑 proc」：vm_threads_stop 等全量 done 之后才决定
+     * join 谁 —— 此后不可能再有新的漏斗进入者，skip 判据（exiting_mask）
+     * 才是确定性的（评审 A5）。置位后线程随即退出，join 立等可取。 */
+    atomic_fetch_or(&wc->vm->workers_done_mask, 1ULL << wc->slot);
     return NULL;
 }
 
@@ -1341,6 +1371,7 @@ void vm_run(VM *vm, Proc *entry) {
         ctxs[i].vm = vm;
         ctxs[i].entry_pid = entry->pid;
         ctxs[i].ring_idx = i + 1;
+        ctxs[i].slot = i;
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         /* 32 MiB：解释器用宿主栈做 RStack 底（见 proc_stack），默认 8 MiB

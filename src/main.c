@@ -47,37 +47,53 @@ static _Noreturn void oom(void) {
     exit(1);
 }
 
-/* 退出漏斗（#638）：fatal / os.exit 类 exit() 可能从 worker 线程发起，
- * 此时 vm_run 的收尾（join 全部线程，见 vm_threads_stop）还在主线程脚下
- * 没跑，进程退出检查会把 finished-unjoined 线程报成 thread leak。这里不
- * join —— join 只在主线程一处（vm_threads_stop）：发布停机后，worker 线程
- * 登记自己的句柄等主线程收尾放行；主线程分支（nworkers=1 时 driver 的
- * os.exit 就在这条线程上）自己调 vm_threads_stop。重复/并发 exit 原地等
- * 第一个收尾线程 _exit 带走进程。guard 返回后由发起 exit() 的运行时继续
- * _exit(code)，退出码语义不变。g_vm 在 wasm 重入的 run_reset 窗口为
- * NULL，与 on_signal 同款防空。 */
-static atomic_int g_exiting;
-static pthread_t g_main_tid;
-
+/* 退出漏斗（#638，评审 A3/A5 修正）：fatal / os.exit 类 exit() 可能从
+ * worker 线程发起，此时 vm_run 的收尾（join 全部线程，见 vm_threads_stop）
+ * 还在主线程脚下没跑，进程退出检查会把 finished-unjoined 线程报成
+ * thread leak。join 只在主线程一处（vm_threads_stop 不变量），漏斗里没人
+ * join；分工如下：
+ *  - 登记：凡进漏斗的池 worker（无论输赢）先把「我在漏斗里」（exiting_mask）
+ *    和「我不再跑 proc」（workers_done_mask）报给 VM —— 主线程收尾靠前者
+ *    跳过 join、靠后者知道「此后不会再有新的漏斗进入者」（见
+ *    vm_threads_stop 注释）。
+ *  - 赢家（atomic_exchange 赢得 vm->exiting）：唯一被放行继续
+ *    自己 exit() 链的线程，最终 _exit 它自己的 code，退出码语义不变。
+ *  - 输家：不继续自己的链（会跟赢家抢退出码），原地等赢家 _exit 带走
+ *    进程 —— 这一步的 sched_yield 忙等是合法的：等的是别人结束进程。
+ *  - 主线程例外：无论输赢都自己 vm_threads_stop —— 只有它能 join。输了
+ *    还自己继续 exit() 链会吞掉 worker 赢家的退出码，而且它不等收尾的话
+ *    threads_join_done 永不置位、worker 赢家在漏斗里等放行 → 双向互等
+ *    （评审 A3；修复前这种场景是立即退出，属回归）。放行赢家后主线程
+ *    原地等进程消失。
+ * g_vm 在 wasm 重入的 run_reset 窗口为 NULL，与 on_signal 同款防空。 */
 static void poller_join_at_exit(void) {
     VM *vm = g_vm;
     if (!vm)
         return;
-    if (atomic_exchange(&g_exiting, 1))
-        for (;;)
-            sched_yield();
-    if (!pthread_equal(g_main_tid, pthread_self())) {
-        /* 先登记自己再发布停机：主线程收尾看到 stop=1 时，exiting_thread
-         * 经 exiting_mark（release）已然可见，join 循环才会跳过它。 */
-        vm->exiting_thread = pthread_self();
-        atomic_store(&vm->exiting_mark, 1);
+    int on_main = pthread_equal(vm->main_tid, pthread_self());
+    int slot = vm_current_worker_slot();
+    if (!on_main && slot >= 0) {
+        /* 先登记（exiting 位在前、done 位在后：收尾方看到 done 全量时，
+         * 每个 done 之前的 exiting 位必然可见 —— 各线程内 seq_cst 按程序
+         * 序进全序），再去争收尾权。非池线程（现实中只有池 worker 和主
+         * 线程会跑 proc，这分支是防御）无位可登记，只能按输家等死。 */
+        atomic_fetch_or(&vm->exiting_mask, 1ULL << slot);
+        atomic_fetch_or(&vm->workers_done_mask, 1ULL << slot);
     }
+    int winner = !atomic_exchange(&vm->exiting, 1);
     vm_request_stop(vm);
-    if (pthread_equal(g_main_tid, pthread_self())) {
+    if (on_main) {
         vm_threads_stop(vm);
-    } else {
+        if (!winner)
+            for (;;)
+                sched_yield(); /* 等赢家 worker _exit 带走进程 */
+    } else if (winner) {
+        /* 主线程收尾放行后回到调用方的 exit() 链 → _exit(本线程 code)。 */
         while (!atomic_load(&vm->threads_join_done))
             sched_yield();
+    } else {
+        for (;;)
+            sched_yield(); /* 输家不抢退出码；赢家 _exit 时进程消失 */
     }
 }
 
@@ -739,8 +755,7 @@ __attribute__((no_sanitize("thread"))) static void on_signal(int sig) {
 }
 
 int main(int argc, char **argv) {
-    g_main_tid = pthread_self();
-    atexit(poller_join_at_exit); /* #638: 退出漏斗兜底 join */
+    atexit(poller_join_at_exit); /* #638: 退出漏斗兜底 join（主线程身份在 vm_new 烙定） */
     run_reset(); /* 重入场景静态态归零（详见函数注释）；首跑是空操作 */
     const char *path = NULL;
     const char *prof_out = NULL;
@@ -818,8 +833,10 @@ int main(int argc, char **argv) {
     vm_run(g_vm, entry);
     /* worker 线程发起的 exit（os.exit / fatal，#638）在退出漏斗里发布了
      * 停机、正等主线程收尾后 _exit(code)。主线程不得再碰 VM / 产生输出 /
-     * 覆盖退出码 —— 原地等它带走进程。 */
-    while (atomic_load(&g_exiting))
+     * 覆盖退出码 —— 原地等它带走进程（正常路径 vm_run 尾的 vm_threads_stop
+     * 已点亮 threads_join_done，赢家 worker 随即 _exit；进程消亡前这一步
+     * 是纯等待）。 */
+    while (atomic_load(&g_vm->exiting))
         sched_yield();
     /* PR #104 诊断：TA_DUMP_INTERNS=<path> 时 dump 全局 intern 表（每行
      * "idx name"，按 intern 序，非可打印字符转 ?）；未设置 → 零影响。 */

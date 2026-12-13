@@ -247,10 +247,14 @@ VM *vm_new(void) {
     atomic_init(&vm->main_crashed, 0);
     atomic_init(&vm->entry_done, 0);
     atomic_init(&vm->threads_join_done, 0);
+    atomic_init(&vm->workers_done_mask, 0);
+    atomic_init(&vm->exiting_mask, 0);
+    atomic_init(&vm->exiting, 0);
+    /* 退出漏斗的主线程身份：vm_new 只在宿主主线程调用（native 一轮、wasm
+     * 重入都是同一条线程），出生时烙定，之后只读。 */
+    vm->main_tid = pthread_self();
     vm->io_thread_started = 0;
     vm->workers_created = 0;
-    memset(&vm->exiting_thread, 0, sizeof(vm->exiting_thread));
-    atomic_init(&vm->exiting_mark, 0);
     vm->main_pid = -1;
     trace_init(vm);
 

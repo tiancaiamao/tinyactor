@@ -1,0 +1,22 @@
+// 退出漏斗回归（#638 / PR #641 评审 A3/A5）：worker 线程发起的 os.exit
+// 必须走退出漏斗收尾 —— 赢家登记后发布停机，主线程 vm_threads_stop（等
+// 全量 done 位再 join，跳过漏斗里的赢家）放行，赢家 _exit 自己的 code。
+// 断言：进程以 3 退出、不挂死（run_with_timeout 兜底）、stderr 无
+// "tavm:" 诊断（不误报 deadlock、无 CRASH 报告）。
+// 主 proc 全程 park 在 recv_after，让 exit 起源于池 worker 而非主线程的
+// 执行片；NWORKERS>1 时池 worker 与主线程都可能抢到 bomber（调度不 pin），
+// 两条漏斗分支的退出码契约相同，本用例两条都过。多赢家近同时 exit 的
+// 压力验证在 PR #641 描述里（评审样例 N4 ×≥200，0 挂死）。
+// Expected stdout: (none)
+// Expected stderr: (empty)
+
+import "tinyactor:lib/os"
+
+fn bomber() {
+  os.exit(3)
+}
+
+fn main() {
+  spawn(bomber)
+  recv_after(60000) // park：永远等不到消息，进程应先被 os.exit 带走
+}
