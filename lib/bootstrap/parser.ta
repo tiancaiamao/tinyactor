@@ -190,10 +190,13 @@ fn head_is(f : form.Form, name : Symbol) -> Bool {
 // is_parse_error_marker(f) — 错误标记的唯一身份判据（issue #619 复评）：
 // 恰三段 (parse_error msg tokpos)，msg 是字符串原子、tokpos 是整数原子。
 // 只看头符号会把用户自己的 parse_error 标识符误认成标记（复评 nit：
-// `fn f(parse_error) { parse_error }` 在 main 上合法，参数对 (parse_error
-// nil) 是二元，插不进三段结构，用户怎么写都伪造不出这个形状——能拼出
-// 同形调用的只剩 parse_error("x", 5) 这种拼写，那是 in-band 通道的固有
-// 极限（main 上同样存在），与本次回归无关，见复评报告。
+// `fn f(parse_error) { parse_error }` 在 main 上合法）。这个结构判据能挡
+// 住「用户数据混进名表 / 类型表」的一切形状：参数对是二元、带注解参数
+// 对的第二槽是类型 repr（符号 / 列表，字符串原子进不了类型槽）、单独变
+// 量引用只有一段。唯一剩余的伪造面是**调用拼写** parse_error(<字符串字
+// 面量>, <整数字面量>)——它解析成与标记逐字节同形的 call form，是
+// in-band 通道的固有限制（main 上同样存在），已在 issue 留痕，待把错误
+// 通道移出 form 后整体消失。
 pub fn is_parse_error_marker(f : form.Form) -> Bool {
   if head_is(f, 'parse_error) {
     match form.nth(form.items(f), 1) {
