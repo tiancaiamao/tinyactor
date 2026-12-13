@@ -71,6 +71,12 @@ dump 生成代码。API 是唯一入口，没有过渡层。
 Chrome trace。解码器同时读环文件和 `trace-spans.bin`；JSONL 保留全部
 不重复原始记录，Perfetto 只保留成对 span。
 
+runtime 在 Perfetto 里不是一串点事件：`run` 输出为 `ph:"X"` 的持续块，
+起点由记录的结束时刻回推 `ts - dur`（C 侧 RUN 记在调度片结束时）；
+`spawn/send` instant 按 emission 顺序配对同一 actor 的下一次 `run`，
+两者共享 `flow_ids`，在 UI 上形成 spawn/send → run 的调用箭头。
+`park/die/gc` 保持 instant，按 actor tid 分道。runtime 组默认关，需应用显式开启。
+
 ## 应用侧（ai6）
 
 - 业务事件（llm/tool/log/delta/actor_spawn 登记）经 TA→C external fn
@@ -109,5 +115,6 @@ Chrome trace。解码器同时读环文件和 `trace-spans.bin`；JSONL 保留�
   （旧 RAM ring 全丢的问题消失），但队列中未落盘的事件**静默丢失、
   无 drop-marker**（marker 只覆盖队列满丢弃；这两种退出后写者线程
   也不存在了，atexit 兜底已删）——常态关闭靠显式 `flush()`。
-- 单点序列化不解决事件乱序：到达序 ≠ 因果序（RUN 的 ts 记在 run 结束
-  时刻），读侧按 ts 归并，诊断允许局部乱序。
+- 单点序列化不解决事件乱序：RUN 的 ts 记在 run 结束时刻；decoder 输出 X
+  时回推起点，并按 emission 顺序把 `spawn/send` 与后续 RUN 连成 flow，
+  读侧最终按 ts 归并，诊断允许局部乱序。

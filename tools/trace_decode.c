@@ -33,6 +33,7 @@ typedef struct {
     uint32_t seq;
     unsigned char *payload;
     int skip;
+    uint64_t flow_id; /* Chrome trace flow arrow: spawn/send -> run */
 } Record;
 
 typedef struct {
@@ -114,7 +115,7 @@ static void decode_file(Records *rs, const char *path) {
             break;
         }
         if (kind >= TR_SPAWN && kind <= TR_SPAN) {
-            Record r = {ts, len, kind, seq, NULL, 0};
+            Record r = {ts, len, kind, seq, NULL, 0, 0};
             if (kind == TR_SPAN && !ledger)
                 r.kind = TR_BIZ;
             if (len) {
@@ -359,6 +360,8 @@ static char *json_string_field(const unsigned char *p, uint32_t len, const char 
 
 static void print_jsonl(const Record *r) {
     printf("{\"ts_ns\":%" PRId64 ",\"file\":%u,\"kind\":\"%s\"", r->ts, r->seq, kind_name(r->kind));
+    if (r->flow_id)
+        printf(",\"flow_id\":%" PRIu64, r->flow_id);
     if (r->kind >= TR_SPAWN && r->kind <= TR_GC) {
         printf(",\"a\":%d,\"b\":%d,\"c\":%d", field(r, 0), field(r, 1), field(r, 2));
     } else if (r->kind == TR_DROP) {
@@ -373,11 +376,19 @@ static void print_jsonl(const Record *r) {
 static void print_perfetto(const Record *r) {
     int64_t us = r->ts / 1000;
     switch (r->kind) {
-    case TR_RUN:
+    case TR_RUN: {
+                int64_t dur_us = (int64_t)field(r, 2) / 1000;
+        int64_t start_us = us - dur_us;
+        if (start_us < 0)
+            start_us = 0;
         printf("{\"name\":\"run\",\"cat\":\"sched\",\"ph\":\"X\",\"ts\":%" PRId64 ","
-               "\"pid\":1,\"tid\":%d,\"dur\":%" PRId64 "}",
-               us, field(r, 0), field(r, 0) ? (int64_t)field(r, 2) / 1000 : 0);
+               "\"pid\":1,\"tid\":%d,\"dur\":%" PRId64 "",
+               start_us, field(r, 0), dur_us);
+        if (r->flow_id)
+            printf(",\"flow_ids\":[%" PRIu64 "]", r->flow_id);
+        putchar('}');
         break;
+    }
     case TR_GC:
         printf("{\"name\":\"gc\",\"cat\":\"sched\",\"ph\":\"i\",\"ts\":%" PRId64 ","
                "\"pid\":1,\"tid\":%d,\"s\":\"t\","
@@ -396,7 +407,9 @@ static void print_perfetto(const Record *r) {
                names[i], us, field(r, 0));
         if (args[i])
             printf(",\"args\":{\"%s\":%d}", args[i], field(r, 1));
-        printf("}");
+        if (r->flow_id)
+            printf(",\"flow_ids\":[%" PRIu64 "]", r->flow_id);
+        putchar('}');
         break;
     }
     case TR_DROP:
@@ -513,6 +526,59 @@ static void drop_unbalanced_spans(Records *rs) {
     free(idx);
 }
 
+/* link_runtime_flows — Chrome trace flow arrows from the causal runtime pair.
+ *
+ * SEND(from, to) and SPAWN(parent, child) are instant records at the cause;
+ * RUN(pid, dur_ns) is written when the actor's scheduling slice ends, so its
+ * record follows the cause in emission order even though its timestamp is the
+ * end of the slice. Pair every pending cause for a target actor with that
+ * actor's next RUN record; the decoder then puts the same flow id on all
+ * records of the chain (spawn/send -> run).
+ */
+typedef struct {
+    int target;
+    size_t cause;
+} PendingFlow;
+
+static void link_runtime_flows(Records *rs) {
+    PendingFlow *pending = NULL;
+    size_t n = 0, cap = 0;
+    uint64_t next_id = 1;
+    for (size_t i = 0; i < rs->n; i++) {
+        Record *r = &rs->v[i];
+        if (r->kind == TR_SEND || r->kind == TR_SPAWN) {
+            int target = field(r, 1);
+            if (target <= 0)
+                continue;
+            if (n == cap) {
+                size_t new_cap = cap ? cap * 2 : 64;
+                PendingFlow *v = realloc(pending, new_cap * sizeof(*v));
+                if (!v)
+                    exit(1);
+                pending = v;
+                cap = new_cap;
+            }
+            pending[n].target = target;
+            pending[n].cause = i;
+            n++;
+        } else if (r->kind == TR_RUN) {
+            int pid = field(r, 0);
+            size_t matched = 0;
+            for (size_t k = n; k > 0; k--) {
+                if (pending[k - 1].target != pid)
+                    continue;
+                rs->v[pending[k - 1].cause].flow_id = next_id;
+                pending[k - 1] = pending[n - 1];
+                n--;
+                matched++;
+            }
+            if (matched)
+                r->flow_id = next_id++;
+        }
+    }
+    free(pending);
+}
+
 int main(int argc, char **argv) {
     int perfetto = 0, i = 1;
     if (i < argc && !strcmp(argv[i], "--perfetto")) {
@@ -526,6 +592,7 @@ int main(int argc, char **argv) {
     Records rs = {0};
     for (; i < argc; i++)
         decode_file(&rs, argv[i]);
+    link_runtime_flows(&rs);
     qsort(rs.v, rs.n, sizeof(Record), cmp_record);
     dedup_business(&rs);
     if (perfetto)

@@ -416,16 +416,34 @@ grep -q '"name":"turn"' "$WORK/trace.perfetto.json" || {
     echo "CLI TEST FAIL: perfetto lost business name" >&2
     exit 1
 }
-python3 - "$WORK/trace.runtime.perfetto.json" "$WORK/trace.perfetto.json" <<'PY'
+python3 - "$WORK/trace.runtime.perfetto.json" "$WORK/trace.perfetto.json" \
+  "$WORK/trace.runtime.jsonl" <<'PY'
 import json
 import sys
 
-runtime, biz = (json.load(open(p))["traceEvents"] for p in sys.argv[1:])
+runtime, biz = (json.load(open(p))["traceEvents"] for p in sys.argv[1:3])
+raw = [json.loads(line) for line in open(sys.argv[3]) if line.strip()]
 if not any(e["cat"] == "sched" and e["name"] == "park" for e in runtime):
     raise SystemExit("CLI TEST FAIL: perfetto lost park name")
-if not any(e["name"] == "run" and e["ph"] == "X" and e.get("dur", 0) > 0
-           for e in runtime):
+runs = [e for e in runtime if e["name"] == "run" and e["ph"] == "X" and e.get("dur", 0) > 0]
+if not runs:
     raise SystemExit("CLI TEST FAIL: perfetto lost runtime run span")
+# RUN is recorded at slice end; the X block must start end - dur, not at the end.
+raw_runs = [r for r in raw if r["kind"] == "run"]
+want_windows = {(r["a"], r["ts_ns"] // 1000 - r["c"] // 1000, r["c"] // 1000)
+                for r in raw_runs}
+got_windows = {(e["tid"], e["ts"], e["dur"]) for e in runs}
+if not want_windows <= got_windows:
+    raise SystemExit("CLI TEST FAIL: runtime run X window mismatch: want=%r got=%r"
+                     % (sorted(want_windows)[:2], sorted(got_windows)[:2]))
+# Causal links: spawn/send instants and the actor's next run share a flow id.
+flows = {}
+for e in runtime:
+    for fid in e.get("flow_ids", []):
+        flows.setdefault(fid, set()).add(e["name"])
+for cause in ("spawn", "send"):
+    if not any({cause, "run"} <= names for names in flows.values()):
+        raise SystemExit("CLI TEST FAIL: perfetto lost %s -> run flow" % cause)
 if not any(e["name"] == "park" and e["ph"] == "i" and e.get("s") == "t"
            for e in runtime):
     raise SystemExit("CLI TEST FAIL: perfetto lost runtime park instant")
