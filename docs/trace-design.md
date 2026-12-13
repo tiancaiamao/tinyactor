@@ -75,6 +75,7 @@ runtime 在 Perfetto 里不是一串点事件：`run` 输出为 `ph:"X"` 的持�
 起点由记录的结束时刻回推 `ts - dur`（C 侧 RUN 记在调度片结束时）；
 `spawn/send` instant 按 emission 顺序配对同一 actor 的下一次 `run`，
 两者共享 `flow_ids`，在 UI 上形成 spawn/send → run 的调用箭头。
+The decoder orders input files by modification time before this pairing; glob/argv order is not emission order after a ring wrap.
 `park/die/gc` 保持 instant，按 actor tid 分道。runtime 组默认关，需应用显式开启。
 
 ## 应用侧（ai6）

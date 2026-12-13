@@ -458,6 +458,52 @@ if span.get("args") != {"dur_ms": 12, "step": 1}:
 if any(e["name"] in ("orphan-b", "orphan-e") for e in biz):
     raise SystemExit("CLI TEST FAIL: perfetto kept unbalanced B/E span")
 PY
+# Wrapped ring: rotate_file rewrites trace-000000.bin, so glob order is not
+# emission order. The decoder must sort by file mtime before linking flows.
+mkdir -p "$WORK/tracewrapflow"
+python3 - "$WORK/tracewrapflow" <<'PY'
+import os
+import struct
+import sys
+
+d = sys.argv[1]
+
+def header(seq):
+    h = bytearray(64)
+    h[0:8] = b"TATRACE1"
+    struct.pack_into("<IIqqQ", h, 8, 1, 64, 0, 1000, seq)
+    return h
+
+def rec(ts, kind, payload):
+    return struct.pack("<qIHH", ts, len(payload), kind, 0) + payload
+
+pid = 42
+send = header(1) + rec(1000, 2, struct.pack("<iii", 7, pid, 0))
+run = header(0) + rec(3000, 4, struct.pack("<iii", pid, 0, 2000000))
+old = os.path.join(d, "trace-000001.bin")
+new = os.path.join(d, "trace-000000.bin")
+open(old, "wb").write(send)
+open(new, "wb").write(run)
+os.utime(old, (1000000000, 1000000000))
+os.utime(new, (2000000000, 2000000000))
+PY
+"$PROJECT_DIR/tools/trace_decode" --perfetto "$WORK/tracewrapflow"/trace-*.bin >"$WORK/trace.wrapflow.perfetto.json"
+python3 - "$WORK/trace.wrapflow.perfetto.json" <<'PY'
+import json
+import sys
+
+events = json.load(open(sys.argv[1]))["traceEvents"]
+send = [e for e in events if e["name"] == "send"]
+runs = [e for e in events if e["name"] == "run"]
+if len(send) != 1 or len(runs) != 1:
+    raise SystemExit("CLI TEST FAIL: wrapped flow lost records: %r" % events)
+sf = set(send[0].get("flow_ids", []))
+rf = set(runs[0].get("flow_ids", []))
+if not sf or not (sf & rf):
+    raise SystemExit(
+        "CLI TEST FAIL: wrapped flow lost send -> run: send=%r run=%r" % (send[0], runs[0])
+    )
+PY
 # Queue ring wraps at 64 KiB. A tight emit loop can outrun the writer, so
 # bounded-queue drops are expected; what matters is that records crossing the
 # boundary stay intact (decoder parses them all) and drops are visible.

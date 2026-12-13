@@ -560,6 +560,8 @@ static Val trace_set_sink_fn(VM *vm, Proc *p, Val *args, int nargs) {
         sink_free(s);
         return val_int(-1);
     }
+    s->epoch_ns = real_ns();
+    s->mono_ns = mono_ns();
     write_header(s->ledger, s->epoch_ns, s->mono_ns, 0);
     s->count = count;
     s->file_size = (uint64_t)size;
@@ -567,8 +569,6 @@ static Val trace_set_sink_fn(VM *vm, Proc *p, Val *args, int nargs) {
     int64_t room = (int64_t)s->file_size - TRACE_HEADER - TRACE_REC_HDR;
     s->max_payload =
         room < TRACE_QUEUE_CAP - TRACE_REC_HDR ? (uint32_t)room : TRACE_QUEUE_CAP - TRACE_REC_HDR;
-    s->epoch_ns = real_ns();
-    s->mono_ns = mono_ns();
     s->queues = vm->trace_queues;
     s->nqueues = vm->trace_queues_count;
     pthread_mutex_init(&s->mu, NULL);

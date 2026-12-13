@@ -18,6 +18,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+
+#ifdef __APPLE__
+#define TA_STAT_MTIME(st) ((st).st_mtimespec)
+#else
+#define TA_STAT_MTIME(st) ((st).st_mtim)
+#endif
 
 #define TRACE_MAGIC "TATRACE1"
 #define TRACE_VERSION 1u
@@ -34,11 +42,13 @@ typedef struct {
     unsigned char *payload;
     int skip;
     uint64_t flow_id; /* Chrome trace flow arrow: spawn/send -> run */
+    uint64_t order;   /* stable tie-breaker for equal ts/seq/kind */
 } Record;
 
 typedef struct {
     Record *v;
     size_t n, cap;
+    uint64_t next_order;
 } Records;
 
 static void push(Records *rs, Record r) {
@@ -52,6 +62,7 @@ static void push(Records *rs, Record r) {
         rs->v = v;
         rs->cap = cap;
     }
+    r.order = rs->next_order++;
     rs->v[rs->n++] = r;
 }
 
@@ -115,7 +126,7 @@ static void decode_file(Records *rs, const char *path) {
             break;
         }
         if (kind >= TR_SPAWN && kind <= TR_SPAN) {
-            Record r = {ts, len, kind, seq, NULL, 0, 0};
+            Record r = {.ts = ts, .len = len, .kind = kind, .seq = seq};
             if (kind == TR_SPAN && !ledger)
                 r.kind = TR_BIZ;
             if (len) {
@@ -133,13 +144,31 @@ static void decode_file(Records *rs, const char *path) {
     free(buf);
 }
 
+/* rotate_file rewrites index-named files, so glob/argv order is not emission
+ * order after a wrap. mtime is refreshed on each rewrite and restores it. */
+typedef struct {
+    const char *path;
+    struct timespec mtime;
+} InputFile;
+
+static int cmp_input_file(const void *x, const void *y) {
+    const InputFile *a = x, *b = y;
+    if (a->mtime.tv_sec != b->mtime.tv_sec)
+        return a->mtime.tv_sec < b->mtime.tv_sec ? -1 : 1;
+    if (a->mtime.tv_nsec != b->mtime.tv_nsec)
+        return a->mtime.tv_nsec < b->mtime.tv_nsec ? -1 : 1;
+    return strcmp(a->path, b->path);
+}
+
 static int cmp_record(const void *x, const void *y) {
     const Record *a = x, *b = y;
     if (a->ts != b->ts)
         return a->ts < b->ts ? -1 : 1;
     if (a->seq != b->seq)
         return a->seq < b->seq ? -1 : 1;
-    return a->kind < b->kind ? -1 : a->kind > b->kind ? 1 : 0;
+    if (a->kind != b->kind)
+        return a->kind < b->kind ? -1 : 1;
+    return a->order < b->order ? -1 : a->order > b->order ? 1 : 0;
 }
 
 /* trace-spans.bin duplicates ring B/E records; normal emits are never deduped. */
@@ -590,8 +619,25 @@ int main(int argc, char **argv) {
         return 1;
     }
     Records rs = {0};
-    for (; i < argc; i++)
-        decode_file(&rs, argv[i]);
+    int nfiles = argc - i;
+    InputFile *files = calloc((size_t)nfiles, sizeof(*files));
+    if (!files) {
+        fprintf(stderr, "trace_decode: OOM\n");
+        return 1;
+    }
+    for (int k = 0; k < nfiles; k++) {
+        struct stat st;
+        files[k].path = argv[i + k];
+        if (stat(files[k].path, &st) != 0) {
+            fprintf(stderr, "trace_decode: cannot stat %s\n", files[k].path);
+            return 1;
+        }
+        files[k].mtime = TA_STAT_MTIME(st);
+    }
+    qsort(files, (size_t)nfiles, sizeof(*files), cmp_input_file);
+    for (int k = 0; k < nfiles; k++)
+        decode_file(&rs, files[k].path);
+    free(files);
     link_runtime_flows(&rs);
     qsort(rs.v, rs.n, sizeof(Record), cmp_record);
     dedup_business(&rs);
