@@ -59,8 +59,9 @@ fn await_death() {
 }
 
 fn spawn_offender(offender) {
-  let p = spawn(offender)
-  let ref = monitor(p)
+  // spawn_monitor installs the watcher before the child is enqueued: a bare
+  // spawn + monitor can miss an early death (multi-worker) and report Noproc.
+  let _ = spawn_monitor(offender)
   await_death()
 }
 

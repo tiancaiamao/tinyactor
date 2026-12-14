@@ -37,8 +37,7 @@ fn worker() {
 }
 
 fn main() {
-  let w = spawn(fn { worker() })
-  let ref = monitor(w)
+  let _ = spawn_monitor(fn { worker() })
   receive {
     down.Down(dref, dead, reason) ->
       match reason {
