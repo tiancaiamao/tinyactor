@@ -20,11 +20,10 @@
 #   i) the compiler's own dylib: lib/sexp.dylib is missing while compiling
 #      -> the same load-time diagnostic, not the silent arena exhaustion
 #      issue #281 originally reported (regression for the compiler path).
-#      The lookup has TWO stages (CWD-relative, then next to the host
-#      executable, see src/main.c find_cfunc_autoload/host_module_path), so
-#      the scratch dir gets its own copy of tavm: with the repo tavm the
-#      second stage would find the repo's lib/sexp and the case could never
-#      go red.
+#      The loader resolves lib/<mod>.<ext> next to the host executable only
+#      (src/main.c find_cfunc_autoload -> host_module_path), so the scratch
+#      dir gets its own copy of tavm: with the repo tavm the lookup would
+#      find the repo's lib/sexp and the case could never go red.
 #
 # Normal category runners (run_test in lib.sh) assert exit 0 and only
 # check stdout, so these cases need bespoke assertions (stderr content +
@@ -323,10 +322,11 @@ run_crash_tests() {
   #       (h4) loads but does not provide the function (stale build /
   #            misspelled name),
   #       (h5) ABI probe reports a different version than the VM.
-  #     dlopen's lib/<mod>.<ext> is cwd-relative, so each case runs
-  #     the prebuilt .tabc from a scratch dir with a controlled lib/
-  #     — the repo's own dylibs are never touched, and the cases run
-  #     on CI whether or not any lib/*.dylib was built there.
+  #     The loader resolves lib/<mod>.<ext> next to the host executable
+  #     only (src/main.c host_module_path), so each case builds a scratch
+  #     install root: a copy of tavm plus a controlled lib/ — the repo's
+  #     own dylibs are never touched, and the cases run on CI whether or
+  #     not any lib/*.dylib was built there.
   # ---------------------------------------------------------------
       local dylib_ta="$crash_dir/dylib-missing-errors.ta"
   local dylib_bc dylib_out dylib_err dylib_ext dylib_ok=1 dylib_bad=""
@@ -346,6 +346,11 @@ run_crash_tests() {
     local dylib_mode scratch needle dylib_rc
     for dylib_mode in missing noload preabi stale abi; do
       scratch=$(mktemp -d "${TMPDIR:-/tmp}/dylib_scratch_$$XXXXXX")
+      # scratch install root: the module lookup happens next to THIS tavm
+      # copy (host_module_path), so the controlled lib/ below is what the
+      # loader sees — never the repo tree.
+      cp "$PROJECT_DIR/tavm" "$scratch/tavm" || dylib_ok=0
+      chmod +x "$scratch/tavm"
       case "$dylib_mode" in
                 missing)
           needle="cannot load C module 'nodyslib'"
@@ -390,7 +395,7 @@ run_crash_tests() {
           needle="ABI mismatch"
           ;;
       esac
-      run_with_timeout 60 bash -c "cd '$scratch' && '$PROJECT_DIR/tavm' -q '$dylib_bc'" >"$dylib_out" 2>"$dylib_err"
+      run_with_timeout 60 bash -c "cd '$scratch' && '$scratch/tavm' -q '$dylib_bc'" >"$dylib_out" 2>"$dylib_err"
       dylib_rc=$?
       if [ "$dylib_rc" -ne 1 ] || ! grep -qF "module 'nodyslib'" "$dylib_err" \
          || ! grep -qF "$needle" "$dylib_err" || [ -s "$dylib_out" ]; then
@@ -428,11 +433,11 @@ run_crash_tests() {
   #            diagnostic still names the module and the attempted file, and
   #            is NOT an arena abort. Missing dylibs must never be tolerated
   #            silently (that was #281's failure mode).
-  #     The loader looks up lib/<mod>.<ext> CWD-relative first, then next to
-  #     the host executable (src/main.c find_cfunc_autoload ->
-  #     host_module_path), so the scratch dir gets BOTH: a lib/ of symlinks
-  #     with sexp left out, and its own copy of tavm as the host — otherwise
-  #     stage 2 finds the repo's sexp and the case is vacuous. Nothing in the
+  #     The loader resolves lib/<mod>.<ext> next to the host executable
+  #     only (src/main.c find_cfunc_autoload -> host_module_path), so the
+  #     scratch dir gets both: its own copy of tavm as the host, and a lib/
+  #     of symlinks with sexp left out as that host's module dir — otherwise
+  #     the repo's sexp gets loaded and the case is vacuous. Nothing in the
   #     repo is moved or renamed.
   # ---------------------------------------------------------------
   local c_dir c_ext c_out c_err c_rc c_ok=1 c_bad="" c_base
@@ -446,13 +451,14 @@ run_crash_tests() {
     [ "$(basename "$f")" = "$c_base" ] && continue
     ln -s "$f" "$c_dir/lib/$(basename "$f")"
     done
-  # 宿主可执行文件也要落在 scratch 里（见上面注释：查找的第二级是"宿主旁"）
+  # 宿主可执行文件也要落在 scratch 里（查找只在宿主旁：tavm 拷贝 + 旁边受控
+  # 的 lib/ 共同构成 scratch 安装根，见上面注释）
   cp "$PROJECT_DIR/tavm" "$c_dir/tavm" || c_ok=0
   chmod +x "$c_dir/tavm"
   # E2 契约：编译期 stdlib .ta 从发行版 vendor 树解析（docs/modules.md）——
   # scratch 作为一个"用户项目"，预装发行版 vendor 符号链接（仓库即发行版）。
-  # loader 的 dylib 查找仍是 lib/ CWD 相对 + 宿主旁两级，不受此影响：sexp
-  # 的 dylib 在这两级都不存在（上面 $c_base 的排除 + tavm 拷贝），所以
+  # loader 的 dylib 查找只在宿主旁，不受此影响：sexp 的 dylib 在宿主
+  # （$c_dir/tavm）旁边的 $c_dir/lib 里不存在（上面 $c_base 的排除），所以
   # (i2) 的运行期响亮诊断断言保持有效。
   mkdir -p "$c_dir/vendor"
   ln -s "$PROJECT_DIR" "$c_dir/vendor/tinyactor" || c_ok=0

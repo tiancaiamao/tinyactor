@@ -314,10 +314,10 @@ static const signed char g_optlen[LOP_COUNT] = {
     [LOP_TUPLE_LEN] = 1};
 
 /* 把 rel（形如 lib/<mod>.<ext>）解析成宿主可执行文件旁的同名路径写入 out。
- * 懒加载 dylib 与 tavm 同树发布，而 tinyactor run 的运行半程跑在调用方 CWD
- * （用户程序的相对路径语义必须留在那里），CWD 相对查找就会落空——兜底到宿主
- * 位置，程序才能在任意目录运行（CWD 仍优先，dylib-missing 测试的 stub 覆盖
- * 语义不变）。失败返回 0。 */
+ * 懒加载 dylib 与 tavm 同树发布、同 ABI 钉死（TA_ABI_VERSION），宿主旁就是
+ * 模块的唯一来源——不做 CWD 相对查找，否则任意目录下的 lib/<mod>.<ext> 都能
+ * 劫持装载（典型：在另一个同种仓库里运行，拿到它旧 ABI 的产物），vendor 钉死
+ * 版本的意义就被架空了。失败返回 0。 */
 static int host_module_path(char *out, size_t cap, const char *rel) {
     char exe[512];
 #ifdef __APPLE__
@@ -338,7 +338,8 @@ static int host_module_path(char *out, size_t cap, const char *rel) {
     return m > 0 && m < (int)cap;
 }
 
-/* ---- 装载期 cfunc 解析（link_unit 专用）：名字带点 → dlopen lib/<mod>.<ext>
+/* ---- 装载期 cfunc 解析（link_unit 专用）：名字带点 → dlopen 宿主可执行
+ * 文件旁的 lib/<mod>.<ext>（host_module_path，唯一查找位置）
  * → vm_load_self → 重试。名字属于**静态注册的宿主模块**（冻结前缀：num/vm/…）
  * 而成员名找不到时返回 -1，由 link_unit 调 fatal_unknown_cfunc 报「名字写错」;
  * 其余情况（懒加载模块）进不去文件 / 缺 vm_load_self / 加载了但没这个函数
@@ -365,26 +366,22 @@ static int find_cfunc_autoload(VM *vm, const char *name) {
 #else
     const char *ext = "so";
 #endif
-    char mod_path[256];
+    char rel[256];
 #ifdef TA_MOD_TAG
-    int n = snprintf(mod_path, sizeof(mod_path), "lib/%.*s_%s.%s", mod_len, name,
-                     TA_MOD_TAG_STR(TA_MOD_TAG), ext);
+    int n = snprintf(rel, sizeof(rel), "lib/%.*s_%s.%s", mod_len, name, TA_MOD_TAG_STR(TA_MOD_TAG),
+                     ext);
 #else
-    int n = snprintf(mod_path, sizeof(mod_path), "lib/%.*s.%s", mod_len, name, ext);
+    int n = snprintf(rel, sizeof(rel), "lib/%.*s.%s", mod_len, name, ext);
 #endif
-    if (n <= 0 || n >= (int)sizeof(mod_path))
+    if (n <= 0 || n >= (int)sizeof(rel))
         return -1;
+    /* 模块只在宿主旁找（见 host_module_path）；连宿主路径都解析不出来时，
+     * 报错退回 rel，至少把模块名和缺的库说清楚。 */
+    char mod_path[512];
+    if (!host_module_path(mod_path, sizeof(mod_path), rel))
+        snprintf(mod_path, sizeof(mod_path), "%s", rel);
     (void)dlerror(); /* 清残留错误，让下面拿到的 dlerror() 只属于本次 dlopen */
     void *handle = dlopen(mod_path, RTLD_NOW | RTLD_GLOBAL);
-    if (!handle) {
-        /* CWD 相对查找落空 → 宿主旁兜底（见 host_module_path）；错误信息仍
-         * 报 CWD 相对路径——那是用户能直接对照/重建的路径。 */
-        char host_path[512];
-        if (host_module_path(host_path, sizeof(host_path), mod_path)) {
-            (void)dlerror();
-            handle = dlopen(host_path, RTLD_NOW | RTLD_GLOBAL);
-        }
-    }
     if (!handle) {
         const char *err = dlerror();
         fprintf(stderr, "tavm: cannot load C module '%.*s' from %s: %s\n", mod_len, name, mod_path,

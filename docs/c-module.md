@@ -72,10 +72,10 @@ builtin env 里 opcode 形态名字的承诺，如 `net.listen`；`str.*` 的硬
 - **编译期（`import`）**：按 `<root>/vendor/<树名>/<路径>.ta` 拼路径读源码，与 cwd 无关；
   声明文件不存在即 `error: module not found: <写出名>` + 摊开的 tried/root 两行
   （[modules.md](modules.md) §8）。
-- **运行期（`dlopen`）**：装载 `.tabc` 时 link_unit 自动 `dlopen lib/mymod.dylib` 并注册，
-  一次性解析成 cfunc 下标供调用期直接使用；这条路径是 **cwd 相对的**，与 import 解析结果
-  无关（细节与排错见 §6.2）。TA 模块没有 dylib，只走上面那条编译期
-  路径，两者互不干扰。
+- **运行期（`dlopen`）**：装载 `.tabc` 时 link_unit 自动 `dlopen` 宿主可执行文件旁边的
+  `lib/mymod.dylib` 并注册，一次性解析成 cfunc 下标供调用期直接使用；这条路径相对
+  **宿主可执行文件**解析，与 cwd、import 解析结果都无关（细节与排错见 §6.2）。
+  TA 模块没有 dylib，只走上面那条编译期路径，两者互不干扰。
 
 ## 2. Val 类型映射
 
@@ -326,10 +326,11 @@ bump 了 `TA_ABI_VERSION`（`Val` 布局 / opcode 集 / `ta.h` 结构体变动�
 | `tavm: unknown C function 'thing.op' (module 'thing')` | 模块已注册但没有该成员：函数名拼错，或 dylib 是旧的 |
 | `... does not export vm_load_self` / ABI 版本不符（§6.1） | 不是 TinyActor 模块，或对着旧 `ta.h` 编的 |
 
-查找路径是 **cwd 相对**的 `lib/<mod>.<ext>`；`dlopen` 失败后还会在宿主可执行文件
-旁边按同一相对路径再试一次（`host_module_path`），但报错里固定写 cwd 相对路径——那是
-用户能直接对照、重建的路径。`TA_MOD_TAG` 编译时选一个文件名（`lib/<mod>_<tag>.<ext>`），
-不会回落到无 tag 的名字；没有 `TA_*_PATH` 之类的搜索路径。
+查找路径固定为宿主可执行文件旁边的 `lib/<mod>.<ext>`（`host_module_path`，唯一查找位置）：
+dylib 与 tavm 同树发布、同 ABI 钉死（`TA_ABI_VERSION`），不做 cwd 相对查找——否则任意
+目录下的 `lib/<mod>.<ext>` 都能劫持装载（典型：在另一个同种仓库目录里运行，拿到它旧
+ABI 的产物），vendor 钉死版本的意义就被架空了。`TA_MOD_TAG` 编译时选一个文件名
+（`lib/<mod>_<tag>.<ext>`），不会回落到无 tag 的名字；没有 `TA_*_PATH` 之类的搜索路径。
 
 **cfunc 解析不到就是错误，永远不是一个值**（#203，`src/main.c`）：早年的行为是压一个
 `nil` 继续跑、退出码 0——而 `nil` 在 TA 里已被「挂起重试」占用，两种意思分不开。所以缺
@@ -394,8 +395,8 @@ external 声明**双源并存**；新模块一律走声明文件，不要模仿�
 
 核心库到 `lib/` 为止；再往外的包在 `github.com/tiancaiamao/tinyactor-pkgs`，一个目录
 一个包，自带 C 源、TA 胶水、Makefile 和测试。**C 模块机制就是包机制**：包里的 C 源 +
-包自己树里的 `external fn` 声明，按那个树名 import（§1），dylib 交给运行期的 cwd 相对
-查找（§6.2）。
+包自己树里的 `external fn` 声明，按那个树名 import（§1），dylib 走运行期的宿主旁查找
+（§6.2）。
 
 最小可跑样例是 `_template/`（`template.c` + `template.ta` + `smoke.ta` + `Makefile`）。
 **整个 pkgs 仓是一棵树**，树名就是 `tinyactor-pkgs`：包内引用核心用
@@ -406,7 +407,9 @@ external 声明**双源并存**；新模块一律走声明文件，不要模仿�
 包自己也是一份消费工程：`make test` 先写 `tinyactor.deps`（`tinyactor` → 核心仓，
 `tinyactor-pkgs` → `..`），再 `tinyactor vendor`，然后在**包目录里**跑测试
 （`tinyactor run test-<pkg>.ta`）——不往核心树里拷任何文件，也不建 `/tmp` 核心副本。
-C 包的库因此产出在包的 `lib/<mod>.<ext>`，正好是运行期 cwd 相对的查找位置（§6.2）。
+C 包的库产出在包的 `lib/<mod>.<ext>`，而运行期只认宿主可执行文件旁边的 `lib/`（§6.2）：
+跑包测试时库要装到测试用宿主可执行文件旁边（如符号链接进 `$TINYACTOR/lib/`）；
+pkgs 各包的 Makefile 待按此迁移。
 
 包 Makefile 的惯例（pkgs 各包一致，非核心强制）：
 
