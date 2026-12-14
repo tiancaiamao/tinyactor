@@ -10,6 +10,10 @@
  *   monotonic_ms() CLOCK_MONOTONIC milliseconds — same clock source as
  *                  vm.time_ms (src/api.c); reimplemented here because a
  *                  lazy dylib cannot reach api.c's static function.
+ *                  注意：macOS 的 CLOCK_MONOTONIC 在休眠时继续走。
+ *   uptime_ms()    休眠时停走的单调毫秒：macOS 用 CLOCK_UPTIME_RAW
+ *                  (= mach_absolute_time)，Linux 用 CLOCK_MONOTONIC
+ *                  (suspend 期间停走)。用于请求总时限等不应被休眠吞掉的预算。
  *   sleep(ms)      see SLEEP MECHANISM below. Returns 0, or -1 on a
  *                  non-int argument (hard error, docs/c-module.md §4).
  *
@@ -34,6 +38,9 @@
  */
 
 #define _POSIX_C_SOURCE 199309L /* clock_gettime() under -std=c99 */
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE 1 /* CLOCK_UPTIME_RAW is not POSIX */
+#endif
 
 #include "ta.h"
 #include <time.h>
@@ -47,6 +54,16 @@ static Val time_now_ms(VM *vm, Proc *p, Val *args, int nargs) {
 static Val time_monotonic_ms(VM *vm, Proc *p, Val *args, int nargs) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
+    return val_int((int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
+}
+
+static Val time_uptime_ms(VM *vm, Proc *p, Val *args, int nargs) {
+    struct timespec ts;
+#ifdef __APPLE__
+    clock_gettime(CLOCK_UPTIME_RAW, &ts);
+#else
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+#endif
     return val_int((int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
 }
 
@@ -87,8 +104,9 @@ static Val time_sleep(VM *vm, Proc *p, Val *args, int nargs) {
 
 static TaFunc time_funcs[] = {{"now_ms", time_now_ms, 0},
                               {"monotonic_ms", time_monotonic_ms, 0},
+                              {"uptime_ms", time_uptime_ms, 0},
                               {"sleep", time_sleep, 1},
                               {NULL, NULL, 0}};
 
 /* Dynamic module entry: dlsym("vm_load_self") after dlopen (main.c link_unit). */
-void vm_load_self(VM *vm) { vm_register_module(vm, "time", time_funcs, 3); }
+void vm_load_self(VM *vm) { vm_register_module(vm, "time", time_funcs, 4); }
