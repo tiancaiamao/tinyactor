@@ -16,8 +16,7 @@ fn eat(n, acc) {
 }
 
 fn main() {
-  let oom_pid = spawn(fn { eat(100000000, nil) })
-  let ref = monitor(oom_pid)
+  let _ = spawn_monitor(fn { eat(100000000, nil) })
   let _ = spawn(fn {
     let _ = eat(1000, nil)
     print("survivor alive")
