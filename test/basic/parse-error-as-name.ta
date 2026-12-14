@@ -1,16 +1,20 @@
 // parse_error 是普通标识符：作参数名 / 函数名 / let 绑定名都照常可用。
-// 错误标记的身份只认 (parse_error msg tokpos) 三段结构，不认头符号名字
-// （issue #619 复评 nit：曾因头符号同名把 fn f(parse_error) 误拒成
-// "top-level expressions not allowed"）。
+// 解析错误不再做成树里的节点：错误标记的身份只认 (parse_error msg tokpos)
+// 三段结构，不认头符号名字（issue #619 复评 nit：曾因头符号同名把
+// fn f(parse_error) 误拒成 "top-level expressions not allowed"）。
 fn f(parse_error) { parse_error }
-fn parse_error(a) { a + 1 }
+// 用户自己的两参 parse_error(msg, n)：in-band 错误节点靠「三段列表 + 头是
+// parse_error」猜形状，于是这句合法调用逐字节同形、被误报成 parse error
+// （issue #637）。错误现在走带外通道（parser.PErr），树里没有需要猜的东西。
+fn parse_error(msg : String, n : Int) -> Int { n }
 fn use_shadowed() {
   let parse_error = 3
   parse_error + 1
 }
 fn main() {
   print(f(42))
-  print(parse_error(7))
+  print(parse_error("x", 5))
   print(use_shadowed())
   print("PASS")
 }
+// expect: PASS
