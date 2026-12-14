@@ -244,6 +244,7 @@ VM *vm_new(void) {
     vm->wake_pipe_r = -1;
     vm->wake_pipe_w = -1;
     vm->prof_live_armed = 0;
+    atomic_init(&vm->prof_dump_req, 0);
     atomic_init(&vm->main_dead, 0);
     atomic_init(&vm->main_crashed, 0);
     atomic_init(&vm->entry_done, 0);
@@ -799,7 +800,7 @@ static Val vm_time_us_fn(VM *vm, Proc *p, Val *args, int nargs) {
 }
 
 /* (prof.dump path) -> Int */
-void prof_dump_snapshot(VM *vm, const char *path);
+int prof_dump_snapshot(VM *vm, const char *path);
 
 static Val vm_prof_dump_fn(VM *vm, Proc *p, Val *args, int nargs) {
     (void)p;
@@ -808,8 +809,7 @@ static Val vm_prof_dump_fn(VM *vm, Proc *p, Val *args, int nargs) {
         return val_int(-1); /* 未武装（--profile / TA_PROF 都没设）：拒绝 */
     if (!val_is_string(args[0]))
         return val_int(-1);
-    prof_dump_snapshot(vm, val_get_string(args[0])->data);
-    return val_int(0);
+    return val_int(prof_dump_snapshot(vm, val_get_string(args[0])->data) ? 0 : -1);
 }
 
 static TaFunc vm_module_funcs[] = {{"time_ms", vm_time_ms_fn, 0},

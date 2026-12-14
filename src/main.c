@@ -755,14 +755,21 @@ static void run_reset(void) {
  * 等插桩会为每次原子操作进运行时抢全局锁，实测（#624）SIGINT 打进本
  * handler 后 atomic_store 被 TSAN 插桩拦截去抢 SlotLock 且永不返回，进程
  * 烧满 CPU 挂死 50+ 分钟。handler 及其直调链都不插桩（no_sanitize("thread")，
- * 见 scheduler.c 的 g_signal_stop / vm_wake_poller 注释）。完整论证见
- * scheduler.c 的 g_signal_stop 注释。g_vm 在 wasm 重入（run_reset 置空）
- * 窗口里为 NULL，必须防空；窗口内到达的信号由 run_reset 清标志丢弃
- * （同旧行为）。 */
+ * 见 scheduler.c 的 g_signal_stop / vm_wake_poller 注释）；本 handler 内
+ * 唯一的 atomic_store（下方 SIGUSR2 门铃）正因处在未插桩链上才成立——
+ * 换个 handler 记住这条，别只抄形状。完整论证见 scheduler.c 的
+ * g_signal_stop 注释。g_vm 在 wasm 重入（run_reset 置空）窗口里为 NULL，
+ * 必须防空；窗口内到达的信号由 run_reset 清标志丢弃（同旧行为）。 */
 __attribute__((no_sanitize("thread"))) static void on_signal(int sig) {
-    (void)sig;
-    vm_signal_mark();
     VM *vm = g_vm;
+    if (sig == SIGUSR2) {
+        /* attach 门铃（#625 的 TA_PROF 门只管启动时武装；这个补「没设就
+         * 启动了」的进程）：handler 只置原子标志，消费在 worker 正常上下文。 */
+        if (vm)
+            atomic_store(&vm->prof_dump_req, 1);
+        return;
+    }
+    vm_signal_mark();
     if (vm)
         vm_wake_poller(vm);
 }
@@ -815,14 +822,22 @@ int main(int argc, char **argv) {
                 "  --profile[=base]  sampling profiler; writes <base>.json (speedscope) +\n"
                 "                    <base>.folded (flamegraph.pl) at run end\n"
                 "  TA_PROF=1         arms vm.prof_dump: a running image can dump live\n"
-                "                    snapshots mid-run (same --profile requirement)\n",
+                "                    snapshots mid-run (same --profile requirement)\n"
+                "  TA_PROF_REQ=dir   SIGUSR2 attach: first `kill -USR2 <pid>` arms the\n"
+                "                    sampler (no --profile needed); each further USR2\n"
+                "                    writes <dir>/prof-<n>.{json,folded} and reports\n"
+                "                    the path on stderr. Off by default: USR2 is\n"
+                "                    consumed as a no-op bell, never kills.\n",
                 argv[0]);
         return 1;
     }
     Proc *entry = host_init();
     /* 优雅停机（#358）：进程级信号处置，在 VM 就绪后装配；wasm 重入会
      * 反复经过这里，signal() 幂等。SIGPIPE 的忽略在 lib/net.c 的 vm_load_self
-     * （懒加载单次入口），不在这里——它不是宿主启动路径的职责（#323/#357）。 */
+     * （懒加载单次入口），不在这里——它不是宿主启动路径的职责（#323/#357）。
+     * SIGUSR2 门铃无条件注册（#612 的教训：默认处置是杀进程，装了 handler
+     * 没设 TA_PROF_REQ 时消费点是 no-op，进程不再被 USR2 意外杀死）。 */
+    signal(SIGUSR2, on_signal);
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
     extern void vm_set_argv(int argc, char **argv);

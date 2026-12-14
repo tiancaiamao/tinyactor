@@ -2188,3 +2188,99 @@ fi
 echo "ok external fn exports get hints (no duplicates)"
 
 echo "CLI TEST PASS"
+# ---- SIGUSR2 attach: attach to a process started WITHOUT --profile ----
+# The original ask (adme/ai6 live flame graphs) is precisely this: the flag
+# wasn't set at startup, the process is burning CPU right now. TA_PROF_REQ
+# + USR2 bell: 1st USR2 arms (prof_init from env dir), 2nd dumps a snapshot
+# and keeps running. Handler is registered unconditionally (#612 lesson):
+# without TA_PROF_REQ the bell is a no-op, never kills.
+echo "-- SIGUSR2 attach --"
+mkdir -p "$WORK/attachdir"
+cat > "$WORK/attach.ta" <<INNER
+fn work(n, acc) {
+  if n <= 0 { acc } else { work(n - 1, acc + 1) }
+}
+fn main() {
+  let me = self()
+  let w = spawn(fn { send(me, work(2000000000, 0)) })
+  let r = recv()
+  print(r)
+}
+INNER
+compile_lisp "$WORK/attach.ta" "$WORK/attach.tabc"
+TA_PROF_REQ="$WORK/attachdir" "$TAVM" -q "$WORK/attach.tabc" >"$WORK/attach.out" 2>&1 &
+ATTACH_PID=$!
+sleep 1
+kill -USR2 "$ATTACH_PID"   # arm (TA_PROF_REQ was set on the launch line above)
+sleep 0.5
+kill -USR2 "$ATTACH_PID"   # dump snapshot #1, keep running
+sleep 1
+kill -USR2 "$ATTACH_PID"   # dump snapshot #2 (worker still churning)
+sleep 0.5
+kill -TERM "$ATTACH_PID" 2>/dev/null || true   # graceful stop (on_signal)
+( sleep 15; kill -9 "$ATTACH_PID" 2>/dev/null ) & ATTACH_WD=$!
+wait "$ATTACH_PID" || ATTACH_RC=$?
+kill "$ATTACH_WD" 2>/dev/null || true
+grep -q "profiler attached" "$WORK/attach.out" || {
+    echo "CLI TEST FAIL: USR2 attach did not arm" >&2
+    cat "$WORK/attach.out" >&2
+    exit 1
+}
+grep -q "prof-1" "$WORK/attach.out" || {
+    echo "CLI TEST FAIL: first USR2 dump missing" >&2
+    cat "$WORK/attach.out" >&2
+    exit 1
+}
+[ -s "$WORK/attachdir/prof-1.folded" ] || {
+    echo "CLI TEST FAIL: attach dump produced no folded stacks" >&2
+    cat "$WORK/attach.out" >&2
+    exit 1
+}
+grep -qF "work" "$WORK/attachdir/prof-1.folded" || {
+    echo "CLI TEST FAIL: attach dump missing the hot function" >&2
+    cat "$WORK/attachdir/prof-1.folded" >&2
+    exit 1
+}
+[ -s "$WORK/attachdir/prof-2.folded" ] || {
+    echo "CLI TEST FAIL: second USR2 dump missing" >&2
+    exit 1
+}
+echo "ok SIGUSR2 attach (no --profile at startup)"
+# Unconsumed bell: without TA_PROF_REQ the bell must be a no-op. The #612
+# regression this guards against is USR2 keeping its default disposition
+# (process death), so the assertion is "still alive after the bell", not
+# "printed the expected result" — that would make the case depend on how fast
+# the workload finishes (a 30ms run makes the kill silently miss a dead pid).
+# main blocks in recv() forever, so the VM is alive whenever the bell lands.
+cat > "$WORK/nobell.ta" <<'EOF'
+fn work(n, acc) {
+  if n <= 0 { acc } else { work(n - 1, acc + 1) }
+}
+fn main() {
+  let me = self()
+  let w = spawn(fn { send(me, work(2000000000, 0)) })
+  let r = recv()
+  print(r)
+}
+EOF
+compile_lisp "$WORK/nobell.ta" "$WORK/nobell.tabc"
+env -u TA_PROF_REQ "$TAVM" -q "$WORK/nobell.tabc" >"$WORK/nobell.out" 2>&1 &
+NOBELL_PID=$!
+sleep 1
+kill -USR2 "$NOBELL_PID"
+sleep 0.5
+kill -0 "$NOBELL_PID" 2>/dev/null || {
+    echo "CLI TEST FAIL: USR2 killed a VM without TA_PROF_REQ" >&2
+    cat "$WORK/nobell.out" >&2
+    exit 1
+}
+if grep -q "profiler" "$WORK/nobell.out"; then
+    echo "CLI TEST FAIL: USR2 armed a VM without TA_PROF_REQ" >&2
+    cat "$WORK/nobell.out" >&2
+    exit 1
+fi
+kill -TERM "$NOBELL_PID" 2>/dev/null || true
+( sleep 15; kill -9 "$NOBELL_PID" 2>/dev/null ) & NOBELL_WD=$!
+wait "$NOBELL_PID" || true
+kill "$NOBELL_WD" 2>/dev/null || true
+echo "ok USR2 to unarmed process is a safe no-op"
