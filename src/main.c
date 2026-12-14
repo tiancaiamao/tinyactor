@@ -610,18 +610,31 @@ static const struct {
     {"pid?", cfunc_pidp}, {"float?", cfunc_floatp},   {"bool?", cfunc_boolp},
 };
 
-/* worker 池大小 = NWORKERS 环境变量，默认 1（不设 = 单线程内联，与历史行为
- * 逐字节同路径）。默认关是刻意的：多核是显式开的能力，不是默认行为 ——
- * 所有既有测试/基准的语义基准是单线程，池只加并行度、不改语义。垃圾值/
- * 1/0/负数一律回落默认，不报错；上限由池自己钳（ta.h 的
- * TA_MAX_WORKERS），宿主不认识池的界。 */
+/* worker 池大小默认 = 机器在线核数（与 BEAM +S / Go / GHC / JVM 同口径）：
+ * actor 语义不依赖 worker 数，消息顺序只由 actor 内串行保证，单 worker 只是
+ * 调度器的一种采样；要确定性才显式 NWORKERS=1。NWORKERS 覆盖默认值（含
+ * =1），空串/非数字/<=0 静默回落默认——沿用旧行为，env 是调优旋钮，不为它
+ * 新开报错出口。wasm 没有线程也不调 sysconf，维持 1；两侧都在此 clamp 到
+ * TA_MAX_WORKERS（VM 的 worker 句柄数组定长）。 */
+static int clamp_nworkers(long n) {
+    if (n < 1)
+        return 1;
+    return n > TA_MAX_WORKERS ? TA_MAX_WORKERS : (int)n;
+}
+
 static void host_nworkers(VM *vm) {
+#ifdef __EMSCRIPTEN__
+    vm->nworkers = 1;
+#else
+    vm->nworkers = clamp_nworkers(sysconf(_SC_NPROCESSORS_ONLN));
+#endif
     const char *env = getenv("NWORKERS");
     if (!env || !*env)
         return;
-    int n = atoi(env);
-    if (n > 1)
-        vm->nworkers = n;
+    char *end;
+    long n = strtol(env, &end, 10);
+    if (!*end && n > 0)
+        vm->nworkers = clamp_nworkers(n);
 }
 
 /* wasm 没有 dlopen：Playground 的编译器自己读源码、拼字符串、出错退出全靠
