@@ -4,6 +4,10 @@
 //
 //   now_ms()       wall-clock (CLOCK_REALTIME) milliseconds
 //   monotonic_ms() CLOCK_MONOTONIC milliseconds, same source as vm.time_ms
+//                  (注意 macOS 上它在休眠期间继续走)
+//   uptime_ms()    休眠期间停走的单调毫秒；macOS=CLOCK_UPTIME_RAW，
+//                  Linux=CLOCK_MONOTONIC；用于不应被休眠吞掉的请求预算
+
 //   sleep(ms)      suspend the calling actor for ~ms milliseconds,
 //                  returns 0; non-int arg -> -1 (the C side guards the
 //                  arg: the param below is deliberately untyped — a
@@ -25,4 +29,5 @@
 
 external fn time.now_ms() -> Int
 external fn time.monotonic_ms() -> Int
+external fn time.uptime_ms() -> Int
 external fn time.sleep(ms) -> Int
