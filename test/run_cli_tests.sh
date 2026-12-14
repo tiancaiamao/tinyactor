@@ -1565,6 +1565,44 @@ grep -qx 'one' "$gout" || {
   cat "$gout" >&2
   exit 1
 }
+# 短 sha（7-39 位 hex，issue #592）：既不是 40 位全 sha（钉死路径），也不是分支
+# 名 —— 报错得说清是「写短的 commit sha」，而不是拿 git 那句「远程分支 … 未发现」
+# 把人指去查上游分支。短 sha 本身仍不支持（不做解析）。LC_ALL=C 钉住 git 的语言，
+# 「分支未发现」在与不在才断言得住。
+SHORTSHA=$(git -C "$GUP" rev-parse --short=7 v1)
+printf 'pkg\tgit+%s\t%s\n' "$GUP" "$SHORTSHA" > "$GPROJ/tinyactor.deps"
+if (cd "$GPROJ" && LC_ALL=C "$TINYACTOR" vendor) > "$gout" 2>&1; then
+  echo "CLI TEST FAIL: tinyactor vendor accepted an incomplete commit sha" >&2
+  exit 1
+fi
+grep -Fq '不完整的 commit sha' "$gout" || {
+  echo "CLI TEST FAIL: an incomplete commit sha is not diagnosed as such" >&2
+  cat "$gout" >&2
+  exit 1
+}
+if grep -Fq 'not found in upstream' "$gout"; then
+  echo "CLI TEST FAIL: an incomplete commit sha is reported as a missing branch" >&2
+  cat "$gout" >&2
+  exit 1
+fi
+(cd "$GPROJ" && "$TINYACTOR" run main.ta) > "$gout" 2>&1
+grep -qx 'one' "$gout" || {
+  echo "CLI TEST FAIL: a failed short-sha vendor damaged the existing clone" >&2
+  cat "$gout" >&2
+  exit 1
+}
+# 反向：非 hex 的 ref 依旧按分支名报（git 自己那句还在）——两种诊断必须分得开。
+printf 'pkg\tgit+%s\tno-such-ref\n' "$GUP" > "$GPROJ/tinyactor.deps"
+if (cd "$GPROJ" && LC_ALL=C "$TINYACTOR" vendor) > "$gout" 2>&1; then
+  echo "CLI TEST FAIL: tinyactor vendor accepted a non-existent ref" >&2
+  exit 1
+fi
+grep -Fq 'not found in upstream' "$gout" || {
+  echo "CLI TEST FAIL: a missing branch lost its own diagnostic" >&2
+  cat "$gout" >&2
+  exit 1
+}
+echo "ok an incomplete commit sha is diagnosed as such, not as a missing branch"
 # clone 树内部是**别人的盘**：上游仓库自带的软链不许被当成「过期的 vendor 链接」
 # 清掉。清掉也不会被发现 —— clone 的幂等只看标记里的 url/ref，下一趟不会把它拉
 # 回来，于是 vendor 与 pin 住的 commit 悄悄不一致。
