@@ -1,25 +1,43 @@
-// supervisor: one_for_one child supervision with a restart intensity cap.
+// supervisor: one_for_one child supervision with reason-aware (transient)
+// restarts and a restart intensity cap.
 //
-// Each child is described by a start thunk (a closure that spawns the
-// child and returns its pid). The supervisor spawns every thunk, monitors
-// each child, and on DOWN restarts that child alone — one_for_one: a
-// crash never touches the sibling entries.
+// Each child is described by its body closure — a zero-arg fn the
+// supervisor spawns. The supervisor owns the spawn: spawn_monitor
+// installs the watcher before the child is enqueued, so the DOWN carries
+// the child's real exit reason. (The previous shape — a thunk the caller
+// used to spawn and return a pid, then `monitor` it — could see the child
+// die in between and report down.Noproc instead of the real reason:
+// issue #620/#642, fixed for the supervisor by #645.)
 //
-// Restart-intensity semantics (documented design — the window is
-// count-based, not time-based):
+// Restart policy — Erlang `transient`: restart only on abnormal exit.
 //
-//   | situation                          | action                              |
+//   | child DOWN                         | action                              |
 //   |------------------------------------|-------------------------------------|
-//   | child DOWN, restarts < max_restarts| restart that child, counter += 1    |
-//   | child DOWN, restarts = max_restarts| intensity exceeded: the supervisor  |
-//   |                                    | terminates itself (its loop         |
+//   | down.Normal                        | no restart — a normal exit is the    |
+//   |                                    | child's own business (its entry      |
+//   |                                    | stays in the list with the dead pid; |
+//   |                                    | that ref never fires again)          |
+//   | down.Other(_) (crash),             | restart that child, counter += 1    |
+//   |   restarts < max_restarts          |                                     |
+//   | down.Other(_),                     | intensity exceeded: the supervisor  |
+//   |   restarts = max_restarts          | terminates itself (its loop         |
 //   |                                    | returns) — a monitoring parent sees |
 //   |                                    | the DOWN; that is the "report"      |
+//   | down.Noproc                        | treated as abnormal, i.e. restarted: |
+//   |                                    | losing a child during start-up is    |
+//   |                                    | not a normal exit                    |
 //   | DOWN for an unknown ref            | ignored, loop continues             |
+//
+// Noproc is defensive only: with spawn_monitor a supervised child's DOWN
+// never carries it, so do not read that row as a real reason path.
+//
+// permanent / temporary restart types are deliberately absent: the one
+// policy this module implements is the reason-aware (transient) one. A
+// child meant to live forever simply never returns from its body.
 //
 //   - the counter is per child and never resets (window = the
 //     supervisor's lifetime), so max_restarts is the total number of
-//     restarts a child may consume
+//     restarts a child may consume; a normal exit consumes none
 //   - a time-based sliding window (max_restarts within max_seconds)
 //     needs timestamps — time.monotonic_ms() exists now (lib/time.ta),
 //     so the mechanism is available; the check lives in handle_down
@@ -32,26 +50,26 @@
 // ("cannot unify Option with Option(int)" for `-> Option(int) { Some(1) }`)
 // — shapes pinned by test/actor/supervisor-lib.ta.
 //
-// start: spawn the supervisor over a list of child start thunks. The
+// start: spawn the supervisor over a list of child body closures. The
 // returned pid is the supervisor handle: monitor it to detect give-up
 // (intensity exceeded) or a crash of the supervision loop itself.
 import "tinyactor:lib/down"
 import "tinyactor:lib/option"
 
-// Entry: one supervised child — its start thunk, the pid it spawned, the
-// monitor ref watching that pid, and how many restarts it has consumed.
-// A declared record, not a four-slot cons nest: cons builds homogeneous
-// lists, so a fn/pid/int/int row needs a type of its own (the nest only
-// typechecked because every field was welded into one invented element
-// type).
+// Entry: one supervised child — its body closure, the pid the supervisor
+// spawned from it, the monitor ref watching that pid, and how many
+// restarts it has consumed. A declared record, not a four-slot cons nest:
+// cons builds homogeneous lists, so a fn/pid/int/int row needs a type of
+// its own (the nest only typechecked because every field was welded into
+// one invented element type).
 pub type Entry {
-  Entry(start_fn, pid, ref, restarts)
+  Entry(body, pid, ref, restarts)
 }
 
-// entry_ref / entry_restarts / entry_start_fn: the field accessors.
-fn entry_start_fn(e) {
+// entry_body / entry_ref / entry_restarts: the field accessors.
+fn entry_body(e) {
   match e {
-    Entry(start_fn, _, _, _) -> start_fn
+    Entry(body, _, _, _) -> body
   }
 }
 
@@ -67,15 +85,15 @@ fn entry_restarts(e) {
   }
 }
 
-// start: spawn a supervisor for a list of child start thunks. Each thunk is
-// a zero-arg fn returning the child's pid; zero-arg fn types are unspellable
-// (spec), so `children` carries no annotation (same treatment as
-// gen_server's init).
+// start: spawn a supervisor for a list of child body closures. Each
+// element is a zero-arg fn — the child's whole body, run in the new
+// process; zero-arg fn types are unspellable (spec), so `children`
+// carries no annotation (same treatment as gen_server's init).
 pub fn start(max_restarts : Int, children) -> Pid {
   spawn(fn { run(max_restarts, start_all(children)) })
 }
 
-// start_all: spawn + monitor every child thunk; one Entry per child.
+// start_all: spawn + monitor every child body; one Entry per child.
 fn start_all(children) {
   if null?(children) {
     nil
@@ -84,38 +102,52 @@ fn start_all(children) {
   }
 }
 
-// start_child: run one start thunk, monitor the new pid, wrap it in an
-// entry carrying the given restart count.
-fn start_child(start_fn, restarts : Int) {
-  let pid = start_fn()
-  let ref = monitor(pid)
-  Entry(start_fn, pid, ref, restarts)
+// start_child: spawn one child body under a fresh watcher and wrap the
+// pair in an entry carrying the given restart count. spawn_monitor is
+// atomic (watcher installed before the child is enqueued), which is what
+// makes the DOWN carry the real reason — never the bare
+// spawn-then-monitor pair.
+fn start_child(body, restarts : Int) {
+  let pair = spawn_monitor(body)
+  Entry(body, tuple-ref(pair, 0), tuple-ref(pair, 1), restarts)
 }
 
 // run: the supervision loop — handle one DOWN at a time.
 fn run(max_restarts : Int, entries) -> Symbol {
   receive {
     down.Down(ref, dead_pid, reason) -> {
-      handle_down(max_restarts, entries, ref)
+      handle_down(max_restarts, entries, ref, reason)
     }
   }
 }
 
-// handle_down: the intensity gate. Within intensity the crashed child is
-// restarted (one_for_one: only its entry is replaced); past intensity the
-// supervisor terminates — the plain return propagates as the process's
-// normal exit.
-fn handle_down(max_restarts : Int, entries, ref : Int) -> Symbol {
+// handle_down: the reason gate in front of the intensity gate. A normal
+// exit is not a failure: transient leaves the child dead and the loop
+// keeps the entry untouched. Any other reason restarts within intensity;
+// past intensity the supervisor terminates — the plain return propagates
+// as the process's normal exit.
+fn handle_down(max_restarts : Int, entries, ref : Int, reason) -> Symbol {
   match find(entries, ref) {
     option.Some(entry) -> {
-      let restarts = entry_restarts(entry)
-      if restarts + 1 > max_restarts {
-        'gave_up
-      } else {
-        run(max_restarts, replace(entries, ref, start_child(entry_start_fn(entry), restarts + 1)))
+      match reason {
+        down.Normal -> run(max_restarts, entries)
+        _ -> restart(max_restarts, entries, entry)
       }
     }
     option.None -> run(max_restarts, entries)
+  }
+}
+
+// restart: the intensity gate for an abnormal exit. Within intensity the
+// crashed child is respawned (one_for_one: only its entry is replaced);
+// past intensity the supervisor gives up.
+fn restart(max_restarts : Int, entries, entry) -> Symbol {
+  let restarts = entry_restarts(entry)
+  if restarts + 1 > max_restarts {
+    'gave_up
+  } else {
+    let ref = entry_ref(entry)
+    run(max_restarts, replace(entries, ref, start_child(entry_body(entry), restarts + 1)))
   }
 }
 

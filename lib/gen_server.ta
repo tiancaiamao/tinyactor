@@ -97,6 +97,14 @@ fn loop(state, handle_call, handle_cast) {
 // monitored for the wait; a DOWN for our ref (server died before
 // replying) crashes this caller instead of hanging forever. Skipped
 // non-reply messages stay in this process's mailbox (selective receive).
+//
+// The reason in that DOWN is not the real death reason and nothing here
+// may expect one (issue #645): call receives an already-running pid, so
+// it can only monitor it after the fact — a server that died before the
+// monitor landed yields down.Noproc, and any other death yields whatever
+// the VM had. The ref still matches, so the caller still fails fast as
+// designed; only the spawner can get a true reason (spawn_monitor, as
+// lib/supervisor.ta now does for its children).
 pub fn call(server : Pid, req : m) -> 'a {
   let ref = monitor(server)
   send(server, Call(req, self()))
