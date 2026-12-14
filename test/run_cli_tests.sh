@@ -862,6 +862,31 @@ grep -qF "work" "$WORK/prof-out.folded" || {
 }
 echo "ok --profile smoke"
 
+# Frame names: qual_prefix (driver.ta) mangles third-party module prefixes to
+# "<last>~<fnv32>" and non-pub members to "<mod>$name". The hash is compile-time
+# identity only — flame graphs must show written names instead.
+mkdir -p "$WORK/proftree/lib" "$WORK/profmod"
+printf 'fn spin(n, acc) { if n <= 0 { acc } else { spin(n - 1, acc + 1) } }\npub fn run(n) { spin(n, 0) }\n' > "$WORK/proftree/lib/widget.ta"
+printf 'example.org/profmod\t../proftree\n' > "$WORK/profmod/tinyactor.deps"
+(
+  cd "$WORK/profmod"
+  "$TINYACTOR" vendor >/dev/null
+  printf 'import "example.org/profmod:lib/widget"\nfn main() { print(widget.run(2000000)) }\n' > main.ta
+  "$TINYACTOR" build main.ta main.tabc >/dev/null
+)
+"$TAVM" -q --profile="$WORK/profname" "$WORK/profmod/main.tabc" | grep -qx '2000000'
+grep -qF "widget.spin" "$WORK/profname.folded" || {
+  echo "CLI TEST FAIL: folded stacks still carry a mangled module name" >&2
+  cat "$WORK/profname.folded" >&2
+  exit 1
+}
+if grep -q '~[0-9]' "$WORK/profname.folded"; then
+  echo "CLI TEST FAIL: folded stacks leaked a qual_prefix hash" >&2
+  cat "$WORK/profname.folded" >&2
+  exit 1
+fi
+echo "ok profiler frame names are demangled"
+
 # Live dump: --profile + TA_PROF=1 must arm vm.prof_dump; the image dumps a
 # mid-run snapshot from a spawned proc while the worker keeps sampling, and
 # both the live files and the end-of-run report appear. The determinism here is
@@ -2202,9 +2227,14 @@ fn work(n, acc) {
 }
 fn main() {
   let me = self()
-  let w = spawn(fn { send(me, work(2000000000, 0)) })
-  let r = recv()
-  print(r)
+  spawn(fn { send(me, work(2000000000, 0)) })
+  spawn(fn { send(me, work(2000000000, 1)) })
+  spawn(fn { send(me, work(2000000000, 2)) })
+  spawn(fn {
+    let inner = fn { send(me, work(2000000000, 3)) }
+    inner()
+  })
+  print(recv())
 }
 INNER
 compile_lisp "$WORK/attach.ta" "$WORK/attach.tabc"
@@ -2241,6 +2271,23 @@ grep -qF "work" "$WORK/attachdir/prof-1.folded" || {
     cat "$WORK/attachdir/prof-1.folded" >&2
     exit 1
 }
+# Lambdas (fn_nameidx = -1) are named from the MAKE_CLOSURE parent, not
+# left as an opaque "fn#N"; the entry fn (fn#0) has no creation site.
+grep -qF "main>lambda#" "$WORK/attachdir/prof-1.folded" || {
+    echo "CLI TEST FAIL: anonymous lambda frame has no readable name" >&2
+    cat "$WORK/attachdir/prof-1.folded" >&2
+    exit 1
+}
+grep -qE 'main>lambda#[0-9]+>lambda#[0-9]+' "$WORK/attachdir/prof-1.folded" || {
+    echo "CLI TEST FAIL: lambda created inside another lambda has no readable name" >&2
+    cat "$WORK/attachdir/prof-1.folded" >&2
+    exit 1
+}
+if grep -q 'fn#[1-9]' "$WORK/attachdir/prof-1.folded"; then
+    echo "CLI TEST FAIL: lambda frame still rendered as fn#N" >&2
+    cat "$WORK/attachdir/prof-1.folded" >&2
+    exit 1
+fi
 [ -s "$WORK/attachdir/prof-2.folded" ] || {
     echo "CLI TEST FAIL: second USR2 dump missing" >&2
     exit 1

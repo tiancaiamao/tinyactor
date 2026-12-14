@@ -16,6 +16,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Sampling gate: SIGUSR2 attach flips prof_on mid-run from a worker while
+ * others sample at budget boundaries. A relaxed stale read only shifts a
+ * sample by one boundary, which is within the profiler's accuracy. */
+static int prof_enabled(const VM *vm) {
+    return atomic_load_explicit(&vm->prof_on, memory_order_relaxed);
+}
+
 /* ================================================================
  * Yield API — clean interface for C functions to suspend the
  * current proc.  Replaces the old 'would-block magic symbol.
@@ -142,7 +149,7 @@ static int do_cfunc_die(VM *vm, Proc *p, long pc, long base, long cbase, long sp
  * boundary; without this, the slice's time is dropped instead of charged to
  * the stack that blocked. prof_on only — zero cost when profiling is off. */
 static void prof_yield(VM *vm, Proc *p) {
-    if (!vm->prof_on)
+    if (!prof_enabled(vm))
         return;
     prof_collect(vm, p, prof_now_ns() - p->prof_last);
 }
@@ -174,10 +181,10 @@ static int do_ccall(VM *vm, Proc *p, long cf, long n, long base, long pc, long c
      * 帧上。否则这段 C 时间会随「下一条边界指令」按指令数摊给不相干的深栈
      * （此前：digest 的几十 µs 全记在 json.write 头上）。 */
     uint64_t cc_t0 = 0;
-    if (vm->prof_on)
+    if (prof_enabled(vm))
         cc_t0 = prof_now_ns();
     Val r = vm->cfuncs[cf].fn(vm, p, cargv, (int)(n - 1));
-    if (vm->prof_on) {
+    if (prof_enabled(vm)) {
         uint64_t t1 = prof_now_ns();
         p->pc = pc;
         p->base = base;
@@ -311,7 +318,7 @@ int run_proc(VM *vm, Proc *p) {
      * 热循环零指令。状态不占 run_proc 局部量：开关直读 vm，时刻存在 Proc 里。
      * 预算加抖动：固定 1000 条会让同构负载的采样点永远落在同几条指令上
      * （采样别名，归因失真）。只在 profiling 时偏移，生产调度不受影响。 */
-    if (vm->prof_on) {
+    if (prof_enabled(vm)) {
         p->prof_last = prof_now_ns();
         budget += (long)((p->prof_last >> 10) & 0x7FF);
     }
@@ -417,7 +424,7 @@ int run_proc(VM *vm, Proc *p) {
             p->base = base;                                                                                \
             p->cbase = (int)(cbase - vm->words);                                                           \
             PUB_REGS(); /* 采样前发布：walker 的 caller 链按 p->sp 界读，旧界会截断栈 */ \
-            if (vm->prof_on) {                                                                             \
+            if (prof_enabled(vm)) {                                                                        \
                 uint64_t now = prof_now_ns();                                                              \
                 prof_collect(vm, p, now - p->prof_last);                                                   \
                 p->prof_last = now;                                                                        \

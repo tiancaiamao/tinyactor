@@ -243,7 +243,7 @@ VM *vm_new(void) {
     vm->nworkers = 1;
     vm->wake_pipe_r = -1;
     vm->wake_pipe_w = -1;
-    vm->prof_live_armed = 0;
+    atomic_init(&vm->prof_live_armed, 0);
     atomic_init(&vm->prof_dump_req, 0);
     atomic_init(&vm->main_dead, 0);
     atomic_init(&vm->main_crashed, 0);
@@ -805,7 +805,7 @@ int prof_dump_snapshot(VM *vm, const char *path);
 static Val vm_prof_dump_fn(VM *vm, Proc *p, Val *args, int nargs) {
     (void)p;
     (void)nargs;
-    if (!vm->prof_live_armed)
+    if (!atomic_load_explicit(&vm->prof_live_armed, memory_order_relaxed))
         return val_int(-1); /* 未武装（--profile / TA_PROF 都没设）：拒绝 */
     if (!val_is_string(args[0]))
         return val_int(-1);

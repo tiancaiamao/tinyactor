@@ -600,9 +600,11 @@ struct VM {
     atomic_int entry_done;
     Val exit_val;
 
-    /* Per-fn_id name table (NULL entry = anonymous fn, fallback
-     * "fn#<id>"). Filled by the host at image load (tavm
-     * install_frame_hooks) — used by prof.c / crash report. */
+    /* Per-fn_id name table (NULL entry = unnamed entry fn, profiler falls
+     * back to "fn#<id>"). Filled by the host at image load (tavm
+     * install_frame_hooks) with display names: qual_prefix hashes removed,
+     * lambdas named from their MAKE_CLOSURE parent. Used by prof.c /
+     * crash report. */
     char **fn_names;
     int fn_names_count, fn_names_cap;
 
@@ -762,14 +764,17 @@ struct VM {
     atomic_int threads_join_done;
     pthread_t main_tid;
 
-    /* Sampling profiler (src/prof.c) — prof_on set once before the run loop
-     * starts and never changed during it, so the run loop reads a plain int.
-     * (Live dumps read/flip it via the prof.dump cfunc, worker context only.) */
-    int prof_on;
-    struct ProfState *prof;
+    /* Sampling profiler (src/prof.c). SIGUSR2 attach publishes prof/prof_on
+     * mid-run from one worker while the other workers sample at budget
+     * boundaries: relaxed loads for the flag, release/acquire for the pointer
+     * (a worker that sees the flag must see a fully built ProfState). When
+     * off, the hot loop pays ~zero. */
+    atomic_int prof_on;
+    _Atomic(struct ProfState *) prof;
     /* TA_PROF=1 中途抓火焰图：--profile 开了采样（prof_init）之后，这个
-     * cfunc（prof.dump）才可用；缺省 0 = 未武装，dump 返回 -1。 */
-    int prof_live_armed;
+     * cfunc（prof.dump）才可用；缺省 0 = 未武装，dump 返回 -1。attach 也会
+     * 从 worker 置位，故用原子（relaxed：布尔语义）。 */
+    atomic_int prof_live_armed;
     /* SIGUSR2 attach：handler 只置这个原子标志（async-signal-safe），
      * worker_loop 顶部与 trace 消费点同一位置认领消费。请求文件路径由
      * 宿主 env 给出（TA_PROF_REQ），dump 输出名前缀同源。0 = 无请求。 */

@@ -32,18 +32,11 @@
  *   <base>.folded  — Brendan Gregg folded stacks: flamegraph.pl compatible
  *   stderr summary — total time, samples, top-10 hot functions
  *
- * prof_on reads: the TICK check samples at budget boundaries; prof_init /
- * prof_finish flip it — all run on a worker thread (TICK
- * publishers, cfunc dispatch, the live-dump call site), never from a signal
- * handler or another thread mid-slice, so plain int stays sound.  prof_arm
- * (SIGUSR2 attach path) flips it from that same worker context — arming
- * mid-run means the loop starts paying sampling cost suddenly, acceptable
- * because attaching is a deliberate diagnostic act.  Caveat: with a
- * multi-worker pool the other workers read prof_on/prof mid-slice while the
- * consuming worker writes it — unsynchronized by design (plain int, torn
- * reads impossible for the flag semantics we need: "roughly on or off").
- * The default pool size is 1; don't grow this without revisiting.
- * When off, the hot loop pays ~zero.
+ * prof_on / prof are atomics: SIGUSR2 attach publishes them mid-run from one
+ * worker while others sample at budget boundaries. Flag loads are relaxed (a
+ * sample just before/after the flip is fine); the pointer is published release
+ * and read acquire, so no worker sees a half-built ProfState. When off, the
+ * hot loop pays ~zero.
  */
 
 #include "ta.h"
@@ -184,7 +177,7 @@ static ProfEntry *prof_find_or_add(ProfState *ps, const int *frames, int depth, 
 /* ------------------------------------------------------------------ */
 
 void prof_init(VM *vm, const char *out_path) {
-    if (vm->prof)
+    if (atomic_load_explicit(&vm->prof, memory_order_acquire))
         return;
     ProfState *ps = calloc(1, sizeof(ProfState));
     if (!ps)
@@ -196,9 +189,18 @@ void prof_init(VM *vm, const char *out_path) {
         free(ps);
         return;
     }
-    vm->prof = ps;
-    vm->prof_on = 1;
     ps->wall_start_ns = prof_now_ns();
+    /* 两个 worker 先后收到 USR2 时可能同时进 arm：CAS 只让一份状态发布，
+     * 输家销毁自己那份未发布的副本。 */
+    struct ProfState *expected = NULL;
+    if (!atomic_compare_exchange_strong_explicit(&vm->prof, &expected, ps, memory_order_release,
+                                                 memory_order_acquire)) {
+        free(ps->out_base);
+        pthread_mutex_destroy(&ps->lock);
+        free(ps);
+        return;
+    }
+    atomic_store_explicit(&vm->prof_on, 1, memory_order_relaxed);
 }
 
 /* Reset p->prof_last before run_proc's first slice: run_proc anchors each
@@ -209,7 +211,7 @@ void prof_init(VM *vm, const char *out_path) {
 void prof_arm_proc(Proc *p) { p->prof_last = prof_now_ns(); }
 
 void prof_collect(VM *vm, Proc *p, uint64_t dt_ns) {
-    ProfState *ps = vm->prof;
+    ProfState *ps = atomic_load_explicit(&vm->prof, memory_order_acquire);
     if (!ps || dt_ns == 0 || p->mem == NULL)
         return;
 
@@ -441,7 +443,7 @@ static int prof_write_file(const char *base, const char *ext, const VM *vm, cons
  * 提供（cfunc = TA 传入），终局 dump 沿用 prof_init 的 base。
  * 返回：两个文件都写成功 = 1（调用方据此决定要不要报 "written"）。 */
 int prof_dump_snapshot(VM *vm, const char *path) {
-    ProfState *ps = vm->prof;
+    ProfState *ps = atomic_load_explicit(&vm->prof, memory_order_acquire);
     if (!ps)
         return 0;
     int ok;
@@ -459,20 +461,23 @@ int prof_dump_snapshot(VM *vm, const char *path) {
 void prof_arm(VM *vm, const char *base) { prof_init(vm, base); }
 
 /* 附加路径的 dump：<dir>/prof-<序号>.{json,folded}，序号 = 本次 attach 会话内
- * 递增（ProfState.dump_seq，跨 dump 不重置）。运行在 prof_dump_req 消费点
- * （worker 正常上下文），单消费者，序号无竞争。
+ * 递增（ProfState.dump_seq，跨 dump 不重置）。两次 USR2 可被两个 worker
+ * 分别认领，所以序号在 ps->lock 下取，避免同号覆盖。
  * 输出目录来自调用方（TA_PROF_REQ），**不**复用 ps->out_base —— 那是
  * --profile 的文件基名（"<base>.json"），拿它当目录会写成 "<base>/prof-1.json"，
  * 而且 env 给的目录会被无声忽略。 */
 void prof_dump_live(VM *vm, const char *dir) {
-    ProfState *ps = vm->prof;
+    ProfState *ps = atomic_load_explicit(&vm->prof, memory_order_acquire);
     if (!ps)
         return;
+    pthread_mutex_lock(&ps->lock);
+    int seq = ++ps->dump_seq;
+    pthread_mutex_unlock(&ps->lock);
     size_t n = strlen(dir) + 32;
     char *path = malloc(n);
     if (!path)
         return;
-    snprintf(path, n, "%s/prof-%d", dir, ++ps->dump_seq);
+    snprintf(path, n, "%s/prof-%d", dir, seq);
     int ok = prof_dump_snapshot(vm, path);
     if (ok)
         fprintf(stderr, "profiler dump written: %s.{json,folded}\n", path);
@@ -480,10 +485,10 @@ void prof_dump_live(VM *vm, const char *dir) {
 }
 
 void prof_finish(VM *vm) {
-    if (!vm->prof)
+    ProfState *ps = atomic_load_explicit(&vm->prof, memory_order_acquire);
+    if (!ps)
         return;
-    ProfState *ps = vm->prof;
-    vm->prof_on = 0;
+    atomic_store_explicit(&vm->prof_on, 0, memory_order_relaxed);
     pthread_mutex_lock(&ps->lock);
 
     qsort(ps->entries, (size_t)ps->entry_count, sizeof(ProfEntry), cmp_entry_desc);
@@ -501,5 +506,5 @@ void prof_finish(VM *vm) {
     free(ps->out_base);
     pthread_mutex_destroy(&ps->lock);
     free(ps);
-    vm->prof = NULL;
+    atomic_store_explicit(&vm->prof, NULL, memory_order_release);
 }
