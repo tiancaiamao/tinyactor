@@ -1,0 +1,8 @@
+// lambda-param-junk-parse-errors.ta — issue #619 评审补的负例：匿名 fn 的
+// 参数名位与顶层 fn 同规。`fn (5) { }` 曾把标记解构成名叫 parse_error 的
+// 参数，静默编译成功（AST 里出现 (lambda (parse_error) nil)）——现在
+// extract_names/extract_types 跳过标记对，标记整个上抛给深扫，必须拒绝。
+// expect: expected a parameter name (identifier) at line 6, col 25 (token '5')
+fn main() { let g = fn (5) { } }
+fn main2() { let g = fn (5, x) { } }
+fn main3() { print(fn (5) { 1 }) }

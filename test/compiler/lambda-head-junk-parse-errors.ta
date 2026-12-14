@@ -1,0 +1,4 @@
+// lambda-head-junk-parse-errors.ta — issue #619 同族：表达式位置的匿名 fn，
+// 头部之后只接受 '(' / '->' / '{'。`fn 5 { }` 曾把 `5` 静默吞成函数体。
+// expect: expected '(' after fn (write: fn(x) { ... }) at line 4, col 24 (token '5')
+fn main() { let f = fn 5 { } print(1) }

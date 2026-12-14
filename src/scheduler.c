@@ -20,6 +20,7 @@
 
 #include "ta.h"
 #include "ta_inline.h"
+#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
@@ -439,7 +440,7 @@ int proc_spawn_begin(VM *vm, Proc *parent, Val clos, Proc **out_np, Val *out_own
 /* ---- 收场（退出）：唯一决策点 ---------------------------------------------
  *
  * MT 硬点 c（退出语义统一）：「谁决定结束」只能有一处。满足收场条件的任一
- * worker（worker_loop）、无活进程的 proc_die、宿主收尾的 vm_poller_stop，
+ * worker（worker_loop）、无活进程的 proc_die、宿主收尾的 vm_threads_stop，
  * 都调这个函数 —— 别处不再各自写 vm->stop。它做三件事：
  *
  *   置 stop      —— worker 每轮开头读它、退出（不必自己判收场）；
@@ -450,7 +451,7 @@ int proc_spawn_begin(VM *vm, Proc *parent, Val clos, Proc **out_np, Val *out_own
  *
  * 广播不持 rq_lock（与 proc_die 老路径一致）：等的一方回循环顶重读谓词，
  * 且 timedwait 有 100ms 兜底，漏一次广播最多多等一拍，不会挂死。 */
-static void vm_request_stop(VM *vm) {
+void vm_request_stop(VM *vm) {
     atomic_store(&vm->stop, 1);
     pthread_cond_broadcast(&vm->rq_cond);
     vm_wake_poller(vm);
@@ -493,6 +494,60 @@ void vm_signal_reset(void) { g_signal_stop = 0; }
 
 int vm_signal_pending(void) { return (int)g_signal_stop; }
 
+/* ---- 崩溃报告：栈上拼缓冲，一次 write() 出站（issue #630）--------------
+ * 一条报告以前拆成 5+ 次 fprintf(stderr,...)：stdio 的 FILE 锁只保证
+ * 单次调用原子，两次调用之间别的 worker 的报告可以插进来，把行结构
+ * 打烂（TSAN CI 首跑 car-cdr-nil-crash 假红即此——不是 TSAN 竞态，是
+ * 真实输出并发 bug，多 worker 下复现率 ~10%）。现在在栈缓冲里拼出
+ * 完整报告再一次 write(2)：对管道，≤PIPE_BUF 的单次 write 由 POSIX
+ * 保证不穿插；对普通文件（测试重定向 stderr 的形态），共享偏移量的
+ * 单次 write 天然整块落盘。报告文本与旧实现逐字节一致；唯一的例外是
+ * 深栈超长时按整帧截断（叶子优先保留、根帧信息量最低）并补一行
+ * "   ..."，64 帧上限本身不变——截断只会发生在 64 帧 × 超长帧名
+ * 同时出现时，正常报告永远走不到。
+ * proc_die 与 proc_oom_finish 共用（两处原本各抄一份 fprintf 序列）。 */
+/* snprintf 返回「想写的长度」——超长内容会让 n 越过缓冲，必须每步夹回
+ * cap-1，否则后续 cap - n 会下溢成巨值。 */
+static inline int crash_buf_clamp(int n, size_t cap) {
+    return (n < 0 || (size_t)n >= cap) ? (int)cap - 1 : n;
+}
+
+static void crash_report_write(VM *vm, int pid, Val reason, const int *frames, int depth) {
+    char buf[4096];
+    size_t cap = sizeof buf;
+    int n = crash_buf_clamp(snprintf(buf, cap, "** CRASH pid %d: '", pid), cap);
+    if (val_is_symbol(reason)) {
+        const char *rname = vm_symbol_name(vm, val_get_symbol(reason));
+        n = crash_buf_clamp(n + snprintf(buf + n, cap - (size_t)n, "%s", rname ? rname : "?"), cap);
+    } else {
+        n = crash_buf_clamp(n + snprintf(buf + n, cap - (size_t)n, "?"), cap);
+    }
+    n = crash_buf_clamp(n + snprintf(buf + n, cap - (size_t)n, "\n"), cap);
+    int emitted = 0;
+    for (int i = 0; i < depth; i++) {
+        const char *name = vm_fn_name(vm, frames[i]);
+        int k =
+            snprintf(buf + n, cap - (size_t)n, "   at %s (fn %d)\n", name ? name : "?", frames[i]);
+        if (k < 0 || (size_t)n + (size_t)k >= cap)
+            break; /* 超长：整帧丢弃，往下补截断标记 */
+        n += k;
+        emitted++;
+    }
+    if (emitted < depth)
+        n = crash_buf_clamp(n + snprintf(buf + n, cap - (size_t)n, "   ...\n"), cap);
+
+    size_t off = 0;
+    while (off < (size_t)n) {
+        ssize_t w = write(2, buf + off, (size_t)n - off);
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            break; /* stderr 写失败无路可报，静默放弃（与旧 fflush 一致） */
+        }
+        off += (size_t)w;
+    }
+}
+
 void proc_die(VM *vm, Proc *p, Val reason) {
     trace_die(p->pid, val_is_symbol(reason) ? (int)val_get_symbol(reason) : -1);
     /* main() died abnormally → the host must exit non-zero. Set the flag at
@@ -521,19 +576,7 @@ void proc_die(VM *vm, Proc *p, Val reason) {
         if (p->mem != NULL) {
             int frames[64];
             int depth = vm_walk_stack(vm, p, frames, 64);
-            fprintf(stderr, "** CRASH pid %d: '", p->pid);
-            if (val_is_symbol(reason)) {
-                const char *rname = vm_symbol_name(vm, val_get_symbol(reason));
-                fprintf(stderr, "%s", rname ? rname : "?");
-            } else {
-                fprintf(stderr, "?");
-            }
-            fprintf(stderr, "\n");
-            for (int i = 0; i < depth; i++) {
-                const char *name = vm_fn_name(vm, frames[i]);
-                fprintf(stderr, "   at %s (fn %d)\n", name ? name : "?", frames[i]);
-            }
-            fflush(stderr);
+            crash_report_write(vm, p->pid, reason, frames, depth);
         }
         /* main_crashed flag itself is set at proc_die entry above */
     }
@@ -669,12 +712,7 @@ void proc_oom_finish(VM *vm, Proc *p) {
     Val reason = val_symbol((uint32_t)sym);
     int frames[64];
     int depth = vm_walk_stack(vm, p, frames, 64);
-    fprintf(stderr, "** CRASH pid %d: 'oom\n", p->pid);
-    for (int i = 0; i < depth; i++) {
-        const char *name = vm_fn_name(vm, frames[i]);
-        fprintf(stderr, "   at %s (fn %d)\n", name ? name : "?", frames[i]);
-    }
-    fflush(stderr);
+    crash_report_write(vm, p->pid, reason, frames, depth);
 
     /* 旧 arena 的遗产：归属资源逐个释放（proc_die 原本在 DOWN 广播后做
      * 这一步，顺序前提是 DOWN 构建会移动堆对象 —— 这里旧堆直接整个
@@ -882,7 +920,7 @@ void vm_close_fd(VM *vm, int fd) {
      *
      * 降级/单线程模式由 push 就地排空，这里不会等待。停机竞态熔断：若
      * vm_request_stop 恰落在 poller 最后一轮 drain 之后（poller 退出前
-     * 不再消费队列），不能永等 —— vm_poller_stop 的 join 后收尾排空会
+     * 不再消费队列），不能永等 —— vm_threads_stop 的 join 后收尾排空会
      * 兜底关掉残留 fd，仅「返回 ⟹ 已关」的保证在停机窗口放宽。 */
     pthread_mutex_lock(&vm->wait_lock);
     while (defer_queue_contains(vm, fd) && !atomic_load(&vm->stop))
@@ -1069,15 +1107,44 @@ void vm_poller_start(VM *vm) {
     vm->io_thread_started = 1;
 }
 
-void vm_poller_stop(VM *vm) {
+/* 线程收尾的唯一出口（#638）：request stop → 等全部 worker 报「不再跑
+ * proc」→ join worker 池 → join io poller → join 后排空残留 close 队列 →
+ * 点亮 threads_join_done。只在主线程调用：vm_run 收尾一处；宿主退出漏斗
+ * （main.c poller_join_at_exit）的主线程分支是另一处（主线程 exit 时不再
+ * 回到 vm_run 收尾）。
+ *
+ * 等全量 done 再 join 是确定性的关键（评审 A5）：done 位只有两个来源 ——
+ * worker 正常返回 loop（worker_thread_entry），或进退出漏斗时由漏斗登记
+ * （两者互斥、且都发生在该 worker 停跑 proc 之后）。全量 done 之后不可
+ * 能再有新的漏斗进入者，exiting_mask 快照才能作为 skip 判据；在快照之前
+ * join 到一个正在漏斗里等 threads_join_done 的线程会永等。stop 在此之前
+ * 已发布，等待有界：各 worker 跑完当前片即返回。漏斗里的 worker 跳过
+ * join：它活着但永不返回（进程退出检查只报 finished-unjoined，活着的它
+ * 不报），等它的是放行后的 _exit，不是 join。 */
+void vm_threads_stop(VM *vm) {
     vm_request_stop(vm);
+    unsigned long long full = vm->workers_created ? (1ULL << vm->workers_created) - 1 : 0;
+    while ((unsigned long long)atomic_load(&vm->workers_done_mask) != full)
+        sched_yield();
+    unsigned long long skip = (unsigned long long)atomic_load(&vm->exiting_mask);
+    for (int i = 0; i < vm->workers_created; i++) {
+        if (skip & (1ULL << i))
+            continue; /* 退出漏斗里的 worker：join 会死锁（见函数注释） */
+        pthread_join(vm->workers[i], NULL);
+    }
+    vm->workers_created = 0;
+    /* 位图随本轮收尾归零（与 vm_run 尾的 stop 归零同一纪律）：漏斗里等
+     * threads_join_done 的 worker 只读 threads_join_done，不再触碰位图。 */
+    atomic_store(&vm->workers_done_mask, 0);
+    atomic_store(&vm->exiting_mask, 0);
     if (vm->io_thread_started) {
-        pthread_join(vm->io_thread, NULL);
         vm->io_thread_started = 0;
+        pthread_join(vm->io_thread, NULL);
         /* join 后收尾：排空残留关闭队列并广播，正在 vm_close_fd 里等待的
          * worker 得以返回（stop 时刻理论已无等待者，防御性保证）。 */
         defer_close_drain(vm);
     }
+    atomic_store(&vm->threads_join_done, 1);
 }
 
 /* ================================================================
@@ -1096,27 +1163,43 @@ void vm_poller_stop(VM *vm) {
  *
  * 池大小 = vm->nworkers：本线程 + (nworkers-1) 条线程，都是 worker_loop。
  * 本线程不是「第 0 个特例」，它是池成员之一（也 join 别人）；nworkers<=1
- * （默认）时一条线程都不建 —— “单线程”不是一条平行分支，只是池大小为 1。
+ * （显式 NWORKERS=1 / 库形态）时一条线程都不建 —— “单线程”不是一条平行分支，
+ * 只是池大小为 1。
  * ================================================================ */
 
-/* 池上限：worker 句柄与 ctx 用栈数组装（不需 malloc 失败路径），故须有
- * 编译期上限。64 远超任何真机核数，纯防御（越界在 vm_run 里钳制）。 */
-#define MAX_WORKERS 64
+/* 池上限：worker 句柄在 VM 结构里（TA_MAX_WORKERS，见 ta.h）；启动参数
+ * 与 ctx 用栈数组装（不需 malloc 失败路径）。 */
 
 /* 池 worker 的启动参数：VM + entry pid。没有 per-worker 可变态（老版的
  * WorkerCtx.current_proc 只在 force-stop 路径写、无人读，已丢）—— proc
- * 的恢复态在 Proc 里（D2），当前 proc 由调用方显式传入。 */
+ * 的恢复态在 Proc 里（D2），当前 proc 由调用方显式传入。slot 是本线程在
+ * workers[] 里的下标，出生即定（喂给 tls_worker_slot）。 */
 typedef struct {
     VM *vm;
     int entry_pid;
     int ring_idx; /* flight recorder 的 per-worker ring 下标 */
+    int slot;     /* workers[] 下标 */
 } WorkerCtx;
+
+/* 本线程的池槽号：worker_thread_entry 出生即写，主线程 / 非池线程保持
+ * -1。退出漏斗用它把「我在漏斗里」登记进 VM 的位图 —— 槽号是线程身份，
+ * 不依赖 workers_created 的发布时序（worker 可能在主线程循环赋值
+ * workers_created 之前就跑完 proc 并发起 exit，靠扫描 workers[] 会漏）。
+ * 读它的是本线程自己，无并发。 */
+static _Thread_local int tls_worker_slot = -1;
+
+int vm_current_worker_slot(void) { return tls_worker_slot; }
 
 static void worker_loop(VM *vm, int entry_pid, int ring_idx);
 
 static void *worker_thread_entry(void *arg) {
     WorkerCtx *wc = arg;
+    tls_worker_slot = wc->slot;
     worker_loop(wc->vm, wc->entry_pid, wc->ring_idx);
+    /* 报「本 worker 不再跑 proc」：vm_threads_stop 等全量 done 之后才决定
+     * join 谁 —— 此后不可能再有新的漏斗进入者，skip 判据（exiting_mask）
+     * 才是确定性的（评审 A5）。置位后线程随即退出，join 立等可取。 */
+    atomic_fetch_or(&wc->vm->workers_done_mask, 1ULL << wc->slot);
     return NULL;
 }
 
@@ -1264,6 +1347,19 @@ static void worker_loop(VM *vm, int entry_pid, int ring_idx) {
         if (atomic_load(&vm->rq_count) == 0 && !atomic_load(&vm->stop))
             pthread_cond_timedwait(&vm->rq_cond, &vm->rq_lock, &deadline);
         pthread_mutex_unlock(&vm->rq_lock);
+
+        /* 收场/终止决策可能在上一拍等待期间被发布：entry 正常返回不经过
+         * proc_die（op_ret 直接置 entry_done），wait 表本来就空，而 stop 要
+         * 等某个 worker 空转到收场分支才置位。若在这里不复读这两个决策，
+         * 「poller 唤醒路径上 unregister→enqueue 之间的瞬态空窗」给 suspect
+         * 攒下第 1 拍，entry 死后的空表凑满第 2 拍 —— 对一个刚刚正常跑完
+         * 打出 PASS 的程序报 deadlock，还顺带在 exit 前跳过 poller join
+         * （#638：TSAN 把这条 finished-unjoined 线程报成 thread leak）。
+         * 复读后 continue：loop 顶重读 stop，空转分支里 entry_done 走唯一
+         * 收场决策点。真死锁（entry 活着、无人可跑也无人挂起、无收场决策）
+         * 两拍判据依旧成立，不受影响。 */
+        if (atomic_load(&vm->stop) || atomic_load(&vm->entry_done))
+            continue;
         /* 死锁判据：没有任何可跑的（runq 空 + 没有 worker 手上有活）也没有
          * 任何挂起的（wait 表空）—— 有挂起者就不算死锁（BEAM 语义：main 还
          * 活着就等投递；main 死后走 proc_die 的清算，不在这里报）。 */
@@ -1303,17 +1399,17 @@ void vm_run(VM *vm, Proc *entry) {
 
     /* worker 池：本线程 + nthreads 条线程 = nworkers 个 worker_loop。 */
     int nthreads = vm->nworkers - 1;
-    if (nthreads > MAX_WORKERS)
-        nthreads = MAX_WORKERS;
+    if (nthreads > TA_MAX_WORKERS)
+        nthreads = TA_MAX_WORKERS;
     /* trace 队列必须在起线程之前分配：worker 起手 trace_bind 拿 TLS 门。 */
     trace_pool_alloc(vm, nthreads + 1);
-    pthread_t workers[MAX_WORKERS];
-    WorkerCtx ctxs[MAX_WORKERS];
+    WorkerCtx ctxs[TA_MAX_WORKERS];
     int created = 0;
     for (int i = 0; i < nthreads; i++) {
         ctxs[i].vm = vm;
         ctxs[i].entry_pid = entry->pid;
         ctxs[i].ring_idx = i + 1;
+        ctxs[i].slot = i;
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         /* 32 MiB：解释器用宿主栈做 RStack 底（见 proc_stack），默认 8 MiB
@@ -1322,19 +1418,19 @@ void vm_run(VM *vm, Proc *entry) {
         /* 建不出来就少一个 worker：无 -pthread 的宿主（wasm）pthread_create
          * 直接失败，退化成纯内联单线程 —— 并行度小 ≠ 结果不同，语义仍正
          * 确，与 io poller 的降级同一条路（见 vm_poller_start），不 abort。 */
-        int ok = (pthread_create(&workers[i], &attr, worker_thread_entry, &ctxs[i]) == 0);
+        int ok = (pthread_create(&vm->workers[i], &attr, worker_thread_entry, &ctxs[i]) == 0);
         pthread_attr_destroy(&attr);
         if (!ok)
             break; /* created == i 是 join 的不变量：不能跳过失败项再建后面的 */
         created++;
     }
+    vm->workers_created = created;
 
-    /* 本线程也干活（先干活再 join）：池成员之一，不是纯 joiner。 */
+    /* 本线程也干活（先干活再 join）：池成员之一，不是纯 joiner。
+     * join 本体在 vm_threads_stop（唯一收尾出口，#638）。 */
     worker_loop(vm, entry->pid, 0);
 
-    for (int i = 0; i < created; i++)
-        pthread_join(workers[i], NULL);
-    vm_poller_stop(vm);
+    vm_threads_stop(vm);
     /* stop 在「一轮 run 收尾」归零（见 vm_poller_start 的注释）：下一轮 run
      * 从头计，同时不吞掉本轮起跑前到达的停机请求。 */
     atomic_store(&vm->stop, 0);

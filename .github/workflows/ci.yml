@@ -123,6 +123,75 @@ jobs:
       - name: Run full test suite (parallel)
         run: make -j8 test
 
+  # TSAN 并发安全权威门（issue #622）。
+  #
+  # 为什么在 Linux、不在 macOS：macOS 的 TSAN 运行时（compiler-rt）在多线程
+  # 首次 TLS 实例化 / 信号路径上会集体饿死在全局 SlotLock，栈里没有竞争对
+  # （plain 构建不挂死），属 llvm 已知问题族。因此本机 macOS 上「TSAN 全绿」
+  # 不能当并发安全的证明，「TSAN 挂死」也不能当被测代码有 bug 的证据——
+  # 本机 TSAN 挂了先怀疑运行时，别先怀疑自己的改动；权威结论看本 job。
+  # Linux 的 libtsan 没有这条已知问题，这里的红/绿才可信。
+  #
+  # 固定值（不引配置面，写死即可）：NWORKERS=4 钉 VM worker 池大小（不依赖
+  # runner 核数；多 worker 才能走到被 TSAN 看的多线程路径）；TEST_JOBS=2 钉
+  # 用例级并发（TSAN 二进制慢 2-3 倍，并发太高会把单例顶过 per-test 超时）；
+  # TSAN_OPTIONS 只收紧不放松：halt_on_error=1 见到第一个竞态立即退出非零、
+  # exitcode=66 让竞态直接变成 job 红——竞态是「见到就失败」，不是打日志。
+  tsan:
+    runs-on: ubuntu-latest
+    # 目标 ~20 分钟（裁剪后的子集，见 Makefile test-tsan-ci 的取舍说明）；
+    # 硬上限 25 用来区分慢与挂死，卡死快速失败、日志随 job 结束立即可读。
+    timeout-minutes: 25
+
+    env:
+      NWORKERS: "4"
+      TEST_JOBS: "2"
+      TSAN_OPTIONS: "halt_on_error=1:exitcode=66"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang (only if missing)
+        run: |
+          command -v clang >/dev/null 2>&1 || {
+            sudo apt-get update
+            sudo apt-get install -y clang
+          }
+          clang --version
+
+      # 负例自证：门必须能红。编译一个故意有 data race 的微型程序，断言
+      # 本 job 同款 TSAN_OPTIONS 下退出码非 0——防的是「TSAN 静默失效」
+      # （运行时缺失 / 插桩被吞 / 环境变量没传到子进程），那种失效会让
+      # 后面的 suite 永远绿、门的权威性归零。
+      - name: Race probe — the gate must be able to fail
+        run: |
+          cat > /tmp/race_probe.c <<'EOF'
+          #include <pthread.h>
+          static long counter;
+          static void *inc(void *arg) {
+            (void)arg;
+            for (long i = 0; i < 100000; i++) counter++;
+            return 0;
+          }
+          int main(void) {
+            pthread_t a, b;
+            pthread_create(&a, 0, inc, 0);
+            pthread_create(&b, 0, inc, 0);
+            pthread_join(a, 0);
+            pthread_join(b, 0);
+            return 0;
+          }
+          EOF
+          clang -fsanitize=thread -O1 -g /tmp/race_probe.c -o /tmp/race_probe -lpthread
+          if /tmp/race_probe; then
+            echo "::error::TSAN did NOT flag the deliberate race — the gate is blind, fix the toolchain/env before trusting this job"
+            exit 1
+          fi
+          echo "race probe failed as expected (exit $?): TSAN detection is live"
+
+      - name: TSAN build + concurrency-priority test subset
+        run: make test-tsan-ci
+
   # 后端双轨 gate：bridge（TA ast → lisp 管线 → tavm 语义正/负例）+
   # corpus（test/basic 全量对拍：tavm stdout == tinyactor stdout）。默认 VM
   # 切换的决策数据源，红了就不许切。

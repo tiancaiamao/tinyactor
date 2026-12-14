@@ -237,8 +237,9 @@ VM *vm_new(void) {
     atomic_init(&vm->stop, 0);
     atomic_init(&vm->busy_workers, 0);
     atomic_init(&vm->drain, 0);
-    /* Worker 池默认关（单线程 = 语义基准）：宿主按 NWORKERS 覆盖
-     * （main.c 的 setup_nworkers），VM 自己不读进程环境。 */
+    /* Worker 池默认 1 是库形态的保守初值：VM 自己不读进程环境，并行度由宿主
+     * 定（main.c 的 host_nworkers：CLI 宿主默认机器在线核数，NWORKERS 可覆盖；
+     * 嵌入式宿主自行决定是否改这个初值）。 */
     vm->nworkers = 1;
     vm->wake_pipe_r = -1;
     vm->wake_pipe_w = -1;
@@ -247,6 +248,15 @@ VM *vm_new(void) {
     atomic_init(&vm->main_dead, 0);
     atomic_init(&vm->main_crashed, 0);
     atomic_init(&vm->entry_done, 0);
+    atomic_init(&vm->threads_join_done, 0);
+    atomic_init(&vm->workers_done_mask, 0);
+    atomic_init(&vm->exiting_mask, 0);
+    atomic_init(&vm->exiting, 0);
+    /* 退出漏斗的主线程身份：vm_new 只在宿主主线程调用（native 一轮、wasm
+     * 重入都是同一条线程），出生时烙定，之后只读。 */
+    vm->main_tid = pthread_self();
+    vm->io_thread_started = 0;
+    vm->workers_created = 0;
     vm->main_pid = -1;
     trace_init(vm);
 

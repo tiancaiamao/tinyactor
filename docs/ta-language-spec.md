@@ -161,6 +161,10 @@ match v {
 
 **没有**一元负号表达式、`**` 幂。取反写 `0 - x`。
 
+**`()` 不是合法表达式**（parse error，issue #619）：空值写 `nil`，不要用空括号
+凑一个"空值"。括号表里的逗号也不是表达式——`(,)` / `(a,,b)` / `(a,)` 同样
+是定位 parse error。
+
 一元 `!` 是布尔取反，**脱糖为裸内置调用** `not(e)`（`not` 是核心 cfunc，
 api.c 注册，typecheck 承诺 `not : Bool -> Bool`，#586）：
 
@@ -248,6 +252,12 @@ fn main() {
 函数是一等值：可绑定、传递、返回。**没有部分应用**：`f(x, y)` 必须一次给齐参数。
 **没有局部函数定义**：函数体内不能定义命名函数，匿名函数也无名可自引
 ——所有递归辅助函数都提到顶层。
+
+名位都是**定位 parse error**，不会静默吞掉造出假符号（issue #619）：`fn` 后必须
+是标识符名（匿名 fn 只在表达式位置）；名后只接受 `(` 参数表 / `->` 返回类型 /
+`{` 函数体，其它 token 直接报错；参数名、`let` 名是绑定名位，只接受标识符
+（及既有关键字用法，如 `fn gap(type, …)` 的 `type`）。参数表 / 返回类型之后
+必须紧跟 `{` 开启函数体——`fn f(x) 5 { }` 这类夹带 token 不再被静默吞掉。
 
 ```ta
 fn apply(f, a, b) { f(a, b) }
@@ -746,6 +756,10 @@ Int 和 Float 是完全不同的类型，任何运算符都不做隐式转换：
 
 ## 8. Actor 模型
 
+CLI 宿主的 worker 池默认取机器在线核数（上界 `TA_MAX_WORKERS`）；`NWORKERS=<n>` 可覆盖，
+包括 `NWORKERS=1`——依赖单 worker 调度顺序的测试必须显式写它。VM 库形态（`vm_new`）初值为 1，
+由宿主自行设置。worker 数只改变并行采样，不改变 actor 语义：消息顺序仍由 actor 内串行与邮箱 FIFO 保证。
+
 ### 8.1 原语
 
 | 操作 | 类型 | 说明 |
@@ -756,7 +770,8 @@ Int 和 Float 是完全不同的类型，任何运算符都不做隐式转换：
 | `recv_after(ms)` | `Int -> 'a` | 至多等 ms 毫秒，超时返回 nil，邮箱不动 |
 | `receive { … }` | 见 §8.2 | 选择性接收 |
 | `self()` | `Pid` | 自身 Pid |
-| `monitor(pid)` | `Pid -> Int` | 返回 Int ref；pid 死亡时收 `down.Down(ref, pid, reason)`（`lib/down.ta`） |
+| `monitor(pid)` | `Pid -> Int` | 返回 Int ref；pid 死亡时收 `down.Down(ref, pid, reason)`（`lib/down.ta`）。monitor 执行时 pid **已死**则立即回 `down.Noproc`——与 Erlang 一致的语义，不是 bug |
+| `spawn_monitor(f)` | 返回 `(Pid, Int)` 元组 | spawn 与 monitor 的**原子**原语：watcher 在子进程入队前挂好，DOWN 必然携带真实死因。「spawn 后立刻监视」必须用它——裸 `spawn` 返回到 `monitor` 执行之间子进程可能已在别的 worker 上跑完并崩掉（多 worker 下实测可达 ~15%），此时裸 `monitor` 回 `down.Noproc` 是正确语义。同 `spawn`，`f` 必须是零参闭包 |
 
 ```ta
 fn worker() { print("worker running") }
@@ -833,8 +848,10 @@ fn handler() {
 ### 8.3 进程生命周期与 monitor
 
 - 进程死亡原因：运行期错误（`'divzero`、`cartype`…）或正常返回
-- **正常返回也发 DOWN**：`reason` 为 `down.Normal`；监控已死亡进程时是 `down.Noproc`；
-  崩溃时是 `down.Other("divzero")` 等——运行期错误符号跨消息边界转成 String
+- **正常返回也发 DOWN**：`reason` 为 `down.Normal`；monitor 执行时目标已死是
+  `down.Noproc`（Erlang 一致语义；「spawn 后立刻监视」要用原子原语
+  `spawn_monitor` 才能拿到真实死因，见 §8.1）；崩溃时是 `down.Other("divzero")`
+  等——运行期错误符号跨消息边界转成 String
 - 崩溃时 stderr 打印 `** CRASH pid N: 'reason` 及函数位置
 - main 死亡 → 程序结束（exit 1）；非 main 死亡 → 其余进程继续运行
 

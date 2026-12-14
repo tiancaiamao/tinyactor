@@ -1,0 +1,9 @@
+// empty-parens-parse-errors.ta — issue #619：`()` 与 `(,)` 在表达式位都
+// 不是合法值。parse_paren_list 曾对空元素表取 cdr（`()` 直接 'cdrtype
+// CRASH），逗号位曾静默当 nil（parse_expr 兜底臂吃掉 `,`）。现在都报
+// 定位 parse error，指向 `(` / `,` 本身。
+// expect: '()' is not a valid expression; write nil for an empty value at line 6, col 21 (token '(')
+fn main() { let x = () print(1) }
+fn other() { print(()) }
+fn third() { let x = (,) print(1) }
+fn fourth() { let x = (1,,2) print(1) }

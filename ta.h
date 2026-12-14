@@ -546,6 +546,9 @@ enum {
 
 #define MAX_CFUNCS 512
 
+/* worker 池上限（vm_run 钳制；句柄在 VM 结构里，须编译期定长） */
+#define TA_MAX_WORKERS 64
+
 /* Stringify a sanitizer tag macro (TA_MOD_TAG=tsan → "tsan") for use in
  * module paths: sanitizer builds load lib/http_tsan.dylib etc. */
 #ifdef TA_MOD_TAG
@@ -706,10 +709,10 @@ struct VM {
      * 共享计数 —— 老宿主实现（main.c:357 的 sched 局部 static）每 worker
      * 一份，多 worker 下各自数到上限 = 收场提前 N 倍。 */
     atomic_int drain;
-    /* worker 池大小。默认 1（vm_new 写死 1，宿主按 NWORKERS 覆盖）：
-     * 单线程是语义基准，池要显式开（mt-revival.md §7 开放问题#2）。
-     * vm_run 里 nworkers 个 worker = 本线程 + 另建 nworkers-1 条线程，
-     * <=1 时一条都不建 —— 单线程与池不是两条分支，只是池大小为 1。 */
+    /* worker 池大小。CLI 宿主默认机器在线核数（src/main.c host_nworkers），
+     * NWORKERS 可覆盖（含显式 1，用于依赖单 worker 调度顺序的测试）；VM 库形态
+     * 初值 1，由宿主自行设置。vm_run 里 nworkers 个 worker = 本线程 + 另建
+     * nworkers-1 条线程，<=1 时一条都不建 —— 单线程不是平行分支，只是池大小为 1。 */
     int nworkers;
 
     /* I/O poller wake pipe (multi-thread mode only). An arm site writes a
@@ -730,9 +733,34 @@ struct VM {
      * 保持 net.close 的同步语义（返回即 fd 已关 → 陈旧读必得 EBADF）。 */
     pthread_cond_t defer_close_cv;
 
-    /* io poller 线程句柄（vm_poller_start/stop 管理） */
+    /* io poller 线程句柄（vm_poller_start / vm_threads_stop 管理） */
     pthread_t io_thread;
     int io_thread_started;
+
+    /* worker 池句柄（不含调用方线程）：join 责任只在主线程一处 ——
+     * vm_run 收尾（vm_threads_stop）。 */
+    pthread_t workers[TA_MAX_WORKERS];
+    int workers_created;
+    /* 退出漏斗（#638，src/main.c poller_join_at_exit）的收尾状态。两个
+     * 位图按 workers[] 下标编位（TA_MAX_WORKERS ≤ 64，用 ULL）：
+     *  - workers_done_mask：该 worker 不再跑 proc（worker_thread_entry 正常
+     *    返回时置位；进漏斗的 worker 由漏斗登记）。vm_threads_stop 等全量
+     *    done 之后才决定 join 谁 —— 此后不可能再有新的漏斗进入者，skip
+     *    判据才是确定性的；否则快照读到 0 可能只是登记未发生，join 到一
+     *    个在漏斗里等 threads_join_done 的线程会永等（评审 A5）。
+     *  - exiting_mask：该 worker 在退出漏斗里（活着但永不返回 loop），
+     *    join 跳过；进程退出检查只报 finished-unjoined，活着的它不报。
+     *  - exiting：漏斗赢家已产生。赢家是唯一被放行继续自己 exit() 链的
+     *    线程（最终 _exit 它自己的 code）；输家留在漏斗里等进程消失，
+     *    不抢退出码。
+     *  - main_tid：宿主主线程身份（vm_new 烙定）。join 只在主线程做
+     *    （vm_threads_stop 的不变量），漏斗用它分辨主线程分支（无论输赢
+     *    都自己收尾）与 worker 分支（登记 + 等 threads_join_done 放行）。 */
+    atomic_ullong workers_done_mask;
+    atomic_ullong exiting_mask;
+    atomic_int exiting;
+    atomic_int threads_join_done;
+    pthread_t main_tid;
 
     /* Sampling profiler (src/prof.c) — prof_on set once before the run loop
      * starts and never changed during it, so the run loop reads a plain int.
@@ -777,7 +805,7 @@ int vm_find_cfunc(VM *vm, const char *name);
 
 /* execution */
 void vm_poller_start(VM *vm);
-void vm_poller_stop(VM *vm);
+void vm_threads_stop(VM *vm);
 
 /* 解释器本体（src/vm.c）：每次跑一片后返回下面三个码之一，entry RET 置
  * vm->entry_done + exit_val。唯一调用者 = 运行循环（scheduler.c 的
@@ -818,6 +846,14 @@ void vm_wait_register(VM *vm, Proc *p);
 int vm_wait_count(VM *vm);
 void vm_wait_unregister(VM *vm, Proc *p);
 void vm_wake_poller(VM *vm);
+/* 收场唯一决策点：置 stop + broadcast + wake poller（scheduler.c 注释）。
+ * 导出给宿主退出漏斗（main.c poller_join_at_exit，#638）：worker 线程
+ * 发起的 exit 要先发布停机，主线程的 vm_run 收尾才走得起来。 */
+void vm_request_stop(VM *vm);
+/* 本线程的池槽号（workers[] 下标；主线程 / 非池线程 = -1）：退出漏斗
+ * 用它把「我在漏斗里」登记进 exiting_mask / workers_done_mask。槽号是
+ * 线程出生即定的身份（TLS），与 workers_created 的发布时序无关。 */
+int vm_current_worker_slot(void);
 /* 信号 → 停机的交接（issue #624）：信号处理器只调 vm_signal_mark()（写一个
  * volatile sig_atomic_t，C 标准钦定的 async-signal-safe 访问——atomic 内建
  * 会被 TSAN 等插桩进运行时抢锁，见 scheduler.c g_signal_stop 的注释）；置

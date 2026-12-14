@@ -1,0 +1,8 @@
+// fn-name-extra-token-parse-errors.ta — issue #619: `fn x 5 { }` used to be
+// silently ACCEPTED (skip_to_lbrace hunted past the stray `5` and defined a
+// zero-arg fn x — the file compiled, printed nothing, exited 0). Only
+// '(' params / '->' return type / '{' body may follow the name; anything
+// else is a positioned parse error.
+// expect: expected '(' after the function name (fn name(params) { ... }) at line 7, col 6 (token '5')
+fn x 5 { print(1) }
+fn main() { print(2) }

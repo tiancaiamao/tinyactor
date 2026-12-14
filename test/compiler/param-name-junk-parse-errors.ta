@@ -1,0 +1,6 @@
+// param-name-junk-parse-errors.ta — issue #619 同族：参数名位只接受绑定名
+// （ident / 既有关键字用法）。`fn f(5)` 曾造出名为 `5` 的符号参数，畸形
+// AST 流到 typecheck 的 parse_type_annot 再二次 CRASH（'cdrtype）。
+// expect: expected a parameter name (identifier) at line 5, col 6 (token '5')
+fn f(5) { print(1) }
+fn main() { print(2) }

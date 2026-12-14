@@ -152,7 +152,14 @@ static int64_t timer_register(VM *vm, Proc *caller, int target_pid, int64_t ms, 
         return 0;
     }
     pthread_mutex_lock(&ts->lock);
-    t->id = ++ts->next_id;
+    /* Ownership transfers at timer_insert: once published, `t` belongs to
+     * the poller thread — with ms clamped to 0 it can pop, fire and free
+     * this timer before this worker resumes. Reading t->id after the
+     * unlock was a real use-after-free (the returned id could be garbage),
+     * so no field of `t` may be touched past timer_insert; capture the
+     * return value beforehand. */
+    int64_t id = ++ts->next_id;
+    t->id = id;
     t->target_pid = target_pid;
     t->interval_ms = interval_ms;
     t->deadline_ms = mono_now_ms() + ms;
@@ -162,7 +169,7 @@ static int64_t timer_register(VM *vm, Proc *caller, int target_pid, int64_t ms, 
     /* A poll() already blocked on the lazy 100ms cap must re-scan and
      * adopt the new (earlier) deadline. */
     vm_wake_poller(vm);
-    return t->id;
+    return id;
 }
 
 int64_t timer_next_deadline_ms(VM *vm) {

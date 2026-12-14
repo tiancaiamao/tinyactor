@@ -222,6 +222,22 @@ run_crash_tests() {
     crash_fail "expected rc=1, 'not a Json value' on stdout + CRASH on stderr (issue #571)"
   fi
 
+    # ---------------------------------------------------------------
+  # (b8) worker-thread os.exit: the exit funnel (#638) must finalize the
+    #      run (join only on main, skip the funnel-resident winner via
+  #      exiting_mask) and let the winner _exit with its own code —
+  #      rc=3, no hang, no spurious "tavm:" diagnostic. Regression for
+  #      the post-review races A3 (main-thread loser must still finalize)
+  #      and A5 (join must not reach a funnel-resident worker); the
+  #      multi-winner stress lives in the PR #641 description.
+  # ---------------------------------------------------------------
+  run_crash_case "worker-os-exit" "$crash_dir/worker-os-exit.ta" 3 "NWORKERS=4"
+  if assert_exit && assert_stderr_lacks "tavm:" "CRASH"; then
+    crash_ok
+  else
+    crash_fail "expected rc=3 with no hang and no tavm:/CRASH diagnostic (exit funnel)"
+  fi
+
   # ---------------------------------------------------------------
   # (c) normal program: rc=0, no CRASH on stderr
   # ---------------------------------------------------------------

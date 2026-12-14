@@ -250,7 +250,7 @@ OBJ     = $(SRC:src/%.c=$(OBJ_DIR)/%.o)
 
 .PHONY: all clean test test-basic test-gc test-actor test-module test-compiler \
         test-bootstrap test-example test-cli test-gc-asan test-gc-tsan \
-        test-asan test-tsan test-cov coverage test-1m-actor test-gc-long \
+        test-asan test-tsan test-tsan-ci test-cov coverage test-1m-actor test-gc-long \
         test-unit-gate test-kl-link test-kl-sem \
         bootstrap benchmark benchmark-regression \
                 benchmark-clean fmt fmt-version-check kernfuzz-fast \
@@ -995,6 +995,31 @@ test-tsan: lib/bootstrap.tabc vendor
 	$(MAKE) clean
 	$(MAKE) TSAN=1 all
 	$(SANITIZER_RUNNERS)
+
+# TSAN CI 门（issue #622）——权威并发安全门跑在 Linux CI 上（见 ci.yml 的
+# tsan job），不在 macOS 本机跑。原因：macOS 的 TSAN 运行时（compiler-rt）
+# 在多线程首次 TLS 实例化 / 信号路径上会集体饿死在全局 SlotLock，栈里没有
+# 竞争对（plain 构建不挂死），属 llvm 已知问题族——所以本机 macOS 上
+# 「TSAN 全绿」不能当并发安全的证明，「TSAN 挂死」也不能当被测代码有 bug
+# 的证据。本机 TSAN 挂了先怀疑运行时，权威结论看 CI 的 tsan job。
+#
+# 与 test-tsan（全量 SANITIZER_RUNNERS）的差异是**裁剪**，不是另一套口径：
+# 同样 TSAN=1 构建 + MOD_SUFFIX=_tsan，只是 runner 子集按「并发相关优先」
+# 挑——CI job 墙钟预算 ~20 分钟，全量在 TSAN 下（比 plain 慢 2-3 倍，
+# json-mpc 单例 169s）必然超预算。保留 basic（语言基线 + tls/io-fd 多线程
+# 场景）/ gc（GC 与 worker 线程交界，sanitizer 最初就是为 GC 加的）/
+# actor（multithread-* 池路径 + preempt，并发核心）/ module（C 模块在
+# TSAN 下的 fd/process/buffer 路径）。裁掉 bootstrap / example / compiler：
+# 纯编译器链路、单线程，无并发语义，但 TSAN 下编译慢得最重——丢它们是
+# 有记录的取舍，不是静默丢覆盖。
+test-tsan-ci: export MOD_SUFFIX := _tsan
+test-tsan-ci: lib/bootstrap.tabc vendor
+	$(MAKE) clean
+	$(MAKE) TSAN=1 all
+	bash test/run_basic_tests.sh
+	bash test/run_gc_tests.sh
+	bash test/run_actor_tests.sh
+	bash test/run_module_tests.sh
 
 # ============================================================
 # kernfuzz fast ring (docs/kernel-fuzzing-design.md §9, DELIV-9)
