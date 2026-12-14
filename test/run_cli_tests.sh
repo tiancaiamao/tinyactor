@@ -2230,7 +2230,10 @@ fn main() {
   spawn(fn { send(me, work(2000000000, 0)) })
   spawn(fn { send(me, work(2000000000, 1)) })
   spawn(fn { send(me, work(2000000000, 2)) })
-  spawn(fn { send(me, work(2000000000, 3)) })
+  spawn(fn {
+    let inner = fn { send(me, work(2000000000, 3)) }
+    inner()
+  })
   print(recv())
 }
 INNER
@@ -2272,6 +2275,11 @@ grep -qF "work" "$WORK/attachdir/prof-1.folded" || {
 # left as an opaque "fn#N"; the entry fn (fn#0) has no creation site.
 grep -qF "main>lambda#" "$WORK/attachdir/prof-1.folded" || {
     echo "CLI TEST FAIL: anonymous lambda frame has no readable name" >&2
+    cat "$WORK/attachdir/prof-1.folded" >&2
+    exit 1
+}
+grep -qE 'main>lambda#[0-9]+>lambda#[0-9]+' "$WORK/attachdir/prof-1.folded" || {
+    echo "CLI TEST FAIL: lambda created inside another lambda has no readable name" >&2
     cat "$WORK/attachdir/prof-1.folded" >&2
     exit 1
 }

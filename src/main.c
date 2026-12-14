@@ -590,12 +590,16 @@ static char *display_fn_name(const char *raw) {
 }
 
 /* 匿名 fn（fn_nameidx = -1，lambda / entry）的父函数 = 哪个函数体里有
- * MAKE_CLOSURE 指向它。按 g_optlen 走指令流；操作数与长度不合法就停，
- * 不把坏字节码变成误命名。 */
-static long closure_parent_fid(long fid) {
+ * MAKE_CLOSURE 指向它。一次性扫全图建 parent[fid] 表：lambda 可以嵌在
+ * lambda 里，逐 fn 回扫会漏掉「父帧本身也匿名」的情况。按 g_optlen 走
+ * 指令流；操作数与长度不合法就停，不把坏字节码变成误命名。 */
+static long *build_closure_parents(void) {
+    long *parents = malloc((size_t)(nfns > 0 ? nfns : 1) * sizeof(long));
+    if (!parents)
+        oom();
+    for (long i = 0; i < nfns; i++)
+        parents[i] = -1;
     for (long i = 0; i < nfns; i++) {
-        if (fn_nameidx[i] < 0)
-            continue;
         long pc = g_vm->fn_entry[i], end = pc + fn_codelen[i];
         while (pc < end) {
             int op = (int)g_vm->words[pc];
@@ -604,18 +608,43 @@ static long closure_parent_fid(long fid) {
             signed char len = g_optlen[op];
             if (len <= 0 || pc + len > end)
                 break;
-            if (op == LOP_MAKE_CLOSURE && g_vm->words[pc + 1] == fid)
-                return i;
+            if (op == LOP_MAKE_CLOSURE) {
+                long fid = g_vm->words[pc + 1];
+                if (fid >= 0 && fid < nfns && parents[fid] < 0)
+                    parents[fid] = i;
+            }
             pc += len;
         }
     }
-    return -1;
+    return parents;
+}
+
+/* 用已命名的父帧给匿名子帧命名，返回本轮新命名的数量。多轮调用直到没有
+ * 进展，才能覆盖「A 命名后才轮到 A 创建的 B」以及反向的 fid 次序。 */
+static int name_lambdas_from_parents(long *parents) {
+    int named = 0;
+    for (long i = 0; i < nfns; i++) {
+        if (g_vm->fn_names[i])
+            continue;
+        long p = parents[i];
+        if (p < 0 || p >= nfns || !g_vm->fn_names[p])
+            continue;
+        int n = snprintf(NULL, 0, "%s>lambda#%ld", g_vm->fn_names[p], i);
+        char *name = malloc((size_t)n + 1);
+        if (!name)
+            oom();
+        snprintf(name, (size_t)n + 1, "%s>lambda#%ld", g_vm->fn_names[p], i);
+        g_vm->fn_names[i] = name;
+        named++;
+    }
+    return named;
 }
 
 /* 装载后接通帧名：vm->fn_names[图内 fid]。具名 fn 的名字是去掉 mangle
- * 哈希的可读名；匿名 fn 由 MAKE_CLOSURE 的创建点命名为 "父>lambda#<fid>"
- * （entry 无创建点，留 NULL → 打印 "?"）。walk_stack 钩子同理。单图进程
- * （tavm 只加载一个 .tabc），图内下标就是全局 fid。 */
+ * 哈希的可读名；匿名 fn 由 MAKE_CLOSURE 的创建点命名为 "父>lambda#<fid>"。
+ * 嵌套 lambda 逐轮传播；没有创建点的匿名 fn（入口或编译器直接生成的
+ * 函数体）退化为 "lambda#<fid>"，不再打印不透明的 "fn#<fid>"。walk_stack
+ * 钩子同理。单图进程（tavm 只加载一个 .tabc），图内下标就是全局 fid。 */
 static void install_frame_hooks(void) {
     g_vm->fn_names = calloc((size_t)(nfns > 0 ? nfns : 1), sizeof(char *));
     if (!g_vm->fn_names)
@@ -632,19 +661,24 @@ static void install_frame_hooks(void) {
             continue;
         g_vm->fn_names[i] = display_fn_name(g_vm->symbols[sid]);
     }
-    for (long i = 0; i < nfns; i++) {
+    long *parents = build_closure_parents();
+    while (name_lambdas_from_parents(parents))
+        ;
+    /* fid 0 是入口块，没有创建点也没有有意义的名字；保留 NULL 让 profiler
+     * 打 "fn#0"，避免把入口误报成 lambda。 */
+    for (long i = 1; i < nfns; i++) {
         if (g_vm->fn_names[i])
             continue;
-        long parent = closure_parent_fid(i);
-        if (parent < 0 || !g_vm->fn_names[parent])
-            continue;
-        int n = snprintf(NULL, 0, "%s>lambda#%ld", g_vm->fn_names[parent], i);
+        int n = snprintf(NULL, 0, "lambda#%ld", i);
         char *name = malloc((size_t)n + 1);
         if (!name)
             oom();
-        snprintf(name, (size_t)n + 1, "%s>lambda#%ld", g_vm->fn_names[parent], i);
+        snprintf(name, (size_t)n + 1, "lambda#%ld", i);
         g_vm->fn_names[i] = name;
     }
+    while (name_lambdas_from_parents(parents))
+        ;
+    free(parents);
 
     g_vm->fn_names_count = (int)nfns;
     g_vm->fn_names_cap = (int)nfns;
