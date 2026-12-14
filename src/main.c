@@ -553,9 +553,69 @@ static int lisp_walk_stack(const VM *vm, const Proc *p, int *out, int max_depth)
     return depth;
 }
 
-/* 装载后接通帧名：vm->fn_names[图内 fid]（fn_nameidx = -1 的匿名 fn 留
- * NULL → 打印 "?"）+ walk_stack 钩子。单图进程（tavm 只加载一个 .tabc），
- * 图内下标就是全局 fid。 */
+/* ---- 帧名：内部符号 → 可读名 ----
+ *
+ * driver.ta 的 qual_prefix 把第三方模块名 mangle 成 "<末段>~<fnv32>"，
+ * 非 pub 成员写成 "<mod>$<name>"。哈希是编译期身份，火焰图里只是噪声：
+ * 这里统一去掉 "~<digits>" 并把 "$" 渲染成 "."（"widget~2633$hidden"
+ * → "widget.hidden"）。返回的串 malloc，由 vm_free 释放（见 fn_names）。
+ */
+static char *display_fn_name(const char *raw) {
+    const char *skip_from = NULL, *skip_to = NULL;
+    const char *tilde = strchr(raw, '~');
+    if (tilde) {
+        const char *d = tilde + 1;
+        while (*d >= '0' && *d <= '9')
+            d++;
+        /* 只有紧跟成员分隔符（或串尾）才是 qual_prefix 的哈希；别的 "~"
+         * 可能是用户符号的一部分，原样保留。 */
+        if (d > tilde + 1 && (*d == '$' || *d == '.' || *d == '\0')) {
+            skip_from = tilde;
+            skip_to = d;
+        }
+    }
+    char *out = malloc(strlen(raw) + 1);
+    if (!out)
+        oom();
+    size_t j = 0;
+    for (const char *c = raw; *c; c++) {
+        if (c == skip_from) {
+            c = skip_to - 1; /* for 循环的 ++c 跳到后缀 */
+            continue;
+        }
+        out[j++] = *c == '$' ? '.' : *c;
+    }
+    out[j] = '\0';
+    return out;
+}
+
+/* 匿名 fn（fn_nameidx = -1，lambda / entry）的父函数 = 哪个函数体里有
+ * MAKE_CLOSURE 指向它。按 g_optlen 走指令流；操作数与长度不合法就停，
+ * 不把坏字节码变成误命名。 */
+static long closure_parent_fid(long fid) {
+    for (long i = 0; i < nfns; i++) {
+        if (fn_nameidx[i] < 0)
+            continue;
+        long pc = g_vm->fn_entry[i], end = pc + fn_codelen[i];
+        while (pc < end) {
+            int op = (int)g_vm->words[pc];
+            if (op < 0 || op >= LOP_COUNT)
+                break;
+            signed char len = g_optlen[op];
+            if (len <= 0 || pc + len > end)
+                break;
+            if (op == LOP_MAKE_CLOSURE && g_vm->words[pc + 1] == fid)
+                return i;
+            pc += len;
+        }
+    }
+    return -1;
+}
+
+/* 装载后接通帧名：vm->fn_names[图内 fid]。具名 fn 的名字是去掉 mangle
+ * 哈希的可读名；匿名 fn 由 MAKE_CLOSURE 的创建点命名为 "父>lambda#<fid>"
+ * （entry 无创建点，留 NULL → 打印 "?"）。walk_stack 钩子同理。单图进程
+ * （tavm 只加载一个 .tabc），图内下标就是全局 fid。 */
 static void install_frame_hooks(void) {
     g_vm->fn_names = calloc((size_t)(nfns > 0 ? nfns : 1), sizeof(char *));
     if (!g_vm->fn_names)
@@ -570,8 +630,22 @@ static void install_frame_hooks(void) {
         long sid = val_get_symbol(v);
         if (sid < 0 || sid >= g_vm->sym_count)
             continue;
-        g_vm->fn_names[i] = strdup(g_vm->symbols[sid]);
+        g_vm->fn_names[i] = display_fn_name(g_vm->symbols[sid]);
     }
+    for (long i = 0; i < nfns; i++) {
+        if (g_vm->fn_names[i])
+            continue;
+        long parent = closure_parent_fid(i);
+        if (parent < 0 || !g_vm->fn_names[parent])
+            continue;
+        int n = snprintf(NULL, 0, "%s>lambda#%ld", g_vm->fn_names[parent], i);
+        char *name = malloc((size_t)n + 1);
+        if (!name)
+            oom();
+        snprintf(name, (size_t)n + 1, "%s>lambda#%ld", g_vm->fn_names[parent], i);
+        g_vm->fn_names[i] = name;
+    }
+
     g_vm->fn_names_count = (int)nfns;
     g_vm->fn_names_cap = (int)nfns;
     /* self-time 排名（prof.c）按 [0, fn_count) 枚举 fid：lisp 的 fid 空间就是
@@ -854,9 +928,10 @@ int main(int argc, char **argv) {
     if (prof_out) {
         prof_init(g_vm, prof_out);
         /* TA_PROF=1（与 --profile 同设）：武装 vm.prof_dump —— 长跑进程中途
-         * 抓火焰图的门。只在 worker 正常上下文读，布尔语义无同步需求。 */
+         * 抓火焰图的门。attach 也会从 worker 置位，故用原子写（布尔语义）。 */
         const char *live = getenv("TA_PROF");
-        g_vm->prof_live_armed = (live && *live && strcmp(live, "0") != 0);
+        atomic_store_explicit(&g_vm->prof_live_armed, (live && *live && strcmp(live, "0") != 0),
+                              memory_order_relaxed);
     }
     vm_run(g_vm, entry);
     /* worker 线程发起的 exit（os.exit / fatal，#638）在退出漏斗里发布了

@@ -1243,10 +1243,10 @@ static void prof_attach_consume(VM *vm) {
     const char *dir = getenv("TA_PROF_REQ");
     if (!dir || !*dir)
         return; /* 没装请求目录：门铃空响，安全 no-op */
-    if (!vm->prof) {
+    if (!atomic_load_explicit(&vm->prof, memory_order_acquire)) {
         prof_arm(vm, dir);
-        if (vm->prof) {
-            vm->prof_live_armed = 1;
+        if (atomic_load_explicit(&vm->prof, memory_order_acquire)) {
+            atomic_store_explicit(&vm->prof_live_armed, 1, memory_order_relaxed);
             fprintf(stderr, "profiler attached (SIGUSR2); next USR2 dumps to %s/prof-<n>\n", dir);
         } else {
             fprintf(stderr, "profiler attach failed (out of memory)\n");
