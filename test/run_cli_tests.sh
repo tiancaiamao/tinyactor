@@ -864,9 +864,11 @@ echo "ok --profile smoke"
 
 # Live dump: --profile + TA_PROF=1 must arm vm.prof_dump; the image dumps a
 # mid-run snapshot from a spawned proc while the worker keeps sampling, and
-# both the live files and the end-of-run report appear. Spawn order matters:
-# the worker goes first so the dumper observes a running hot loop. The heredoc
-# is unquoted so $WORK expands into the dump path (the .ta has no other $).
+# both the live files and the end-of-run report appear. The determinism here is
+# single-worker FIFO scheduling: the worker is spawned first so it is sampled
+# before the dumper snapshots. With multiple workers the dumper can snapshot
+# before the first sample, so this one command pins NWORKERS=1 explicitly.
+# The heredoc is unquoted so $WORK expands into the dump path (no other $).
 cat > "$WORK/prof-live.ta" <<EOF
 import "tinyactor:lib/vm"
 fn work(n, acc, dst) {
@@ -889,7 +891,7 @@ compile_lisp "$WORK/prof-live.ta" "$WORK/prof-live.tabc"
 # lib.sh's portable fallback). || LIVE_RC=$? keeps the failure diagnostic
 # reachable under set -e.
 LIVE_RC=0
-TA_PROF=1 "$TAVM" -q --profile="$WORK/prof-live-final" "$WORK/prof-live.tabc" \
+NWORKERS=1 TA_PROF=1 "$TAVM" -q --profile="$WORK/prof-live-final" "$WORK/prof-live.tabc" \
     >"$WORK/prof-live.out" 2>&1 || LIVE_RC=$?
 [ "$LIVE_RC" = "0" ] || {
     echo "CLI TEST FAIL: prof-live run exited $LIVE_RC (hang or crash)" >&2

@@ -756,6 +756,10 @@ Int 和 Float 是完全不同的类型，任何运算符都不做隐式转换：
 
 ## 8. Actor 模型
 
+CLI 宿主的 worker 池默认取机器在线核数（上界 `TA_MAX_WORKERS`）；`NWORKERS=<n>` 可覆盖，
+包括 `NWORKERS=1`——依赖单 worker 调度顺序的测试必须显式写它。VM 库形态（`vm_new`）初值为 1，
+由宿主自行设置。worker 数只改变并行采样，不改变 actor 语义：消息顺序仍由 actor 内串行与邮箱 FIFO 保证。
+
 ### 8.1 原语
 
 | 操作 | 类型 | 说明 |

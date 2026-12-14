@@ -709,10 +709,10 @@ struct VM {
      * 共享计数 —— 老宿主实现（main.c:357 的 sched 局部 static）每 worker
      * 一份，多 worker 下各自数到上限 = 收场提前 N 倍。 */
     atomic_int drain;
-    /* worker 池大小。默认 1（vm_new 写死 1，宿主按 NWORKERS 覆盖）：
-     * 单线程是语义基准，池要显式开（mt-revival.md §7 开放问题#2）。
-     * vm_run 里 nworkers 个 worker = 本线程 + 另建 nworkers-1 条线程，
-     * <=1 时一条都不建 —— 单线程与池不是两条分支，只是池大小为 1。 */
+    /* worker 池大小。CLI 宿主默认机器在线核数（src/main.c host_nworkers），
+     * NWORKERS 可覆盖（含显式 1，用于依赖单 worker 调度顺序的测试）；VM 库形态
+     * 初值 1，由宿主自行设置。vm_run 里 nworkers 个 worker = 本线程 + 另建
+     * nworkers-1 条线程，<=1 时一条都不建 —— 单线程不是平行分支，只是池大小为 1。 */
     int nworkers;
 
     /* I/O poller wake pipe (multi-thread mode only). An arm site writes a
