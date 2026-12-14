@@ -1149,9 +1149,9 @@ Proc *vm_proc_lookup(VM *vm, int pid) {
  *
  * 状态机（无锁，消费点只有一个 worker 同一时刻在跑）：
  *   off → on    prof_init(base) + 置 armed 门；stderr 报文件前缀
- *   on  → dump  采集中再来一发 USR2 = 「现在就要快照」：写 prof-<n> 并继续
- *   off → resume（disarm 后数据保留）
+ *   on  → dump  之后每发 USR2 = 「现在就要快照」：写 prof-<n> 并继续采样
  *   finish → prof_finish 自然出终局报告
+ * 没有 off：诊断场景要数据持续累积，中途关采样没有用户。
  * 简单可预测：一发 USR2 一定有可见响应，不会猜。dump 时序 = 快照发生在
  * 下一轮 worker_loop 顶部，采样计数含「arm 到 dump」整段。
  * 无 TA_PROF_REQ：消费点 no-op（handler 已无条件注册，USR2 不杀进程）。
@@ -1170,10 +1170,9 @@ static void prof_attach_consume(VM *vm) {
         }
     } else {
         /* 已武装：这次 USR2 = 立即 dump 快照（采集继续，进程不死）。
-         * off（disarm/未开）状态下也照 dump——把保留的数据交出来。 */
-        if (!vm->prof_on)
-            vm->prof_on = 1;
-        prof_dump_live(vm);
+         * 输出目录用 env 的 dir，不用 ps->out_base（那是 --profile 的文件
+         * 基名，两个场景可以同时在场）。 */
+        prof_dump_live(vm, dir);
     }
 }
 

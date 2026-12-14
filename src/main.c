@@ -692,18 +692,16 @@ static void run_reset(void) {
  * 等插桩会为每次原子操作进运行时抢全局锁，实测（#624）SIGINT 打进本
  * handler 后 atomic_store 被 TSAN 插桩拦截去抢 SlotLock 且永不返回，进程
  * 烧满 CPU 挂死 50+ 分钟。handler 及其直调链都不插桩（no_sanitize("thread")，
- * 见 scheduler.c 的 g_signal_stop / vm_wake_poller 注释）。完整论证见
- * scheduler.c 的 g_signal_stop 注释。g_vm 在 wasm 重入（run_reset 置空）
- * 窗口里为 NULL，必须防空；窗口内到达的信号由 run_reset 清标志丢弃
- * （同旧行为）。 */
+ * 见 scheduler.c 的 g_signal_stop / vm_wake_poller 注释）；本 handler 内
+ * 唯一的 atomic_store（下方 SIGUSR2 门铃）正因处在未插桩链上才成立——
+ * 换个 handler 记住这条，别只抄形状。完整论证见 scheduler.c 的
+ * g_signal_stop 注释。g_vm 在 wasm 重入（run_reset 置空）窗口里为 NULL，
+ * 必须防空；窗口内到达的信号由 run_reset 清标志丢弃（同旧行为）。 */
 __attribute__((no_sanitize("thread"))) static void on_signal(int sig) {
     VM *vm = g_vm;
     if (sig == SIGUSR2) {
         /* attach 门铃（#625 的 TA_PROF 门只管启动时武装；这个补「没设就
-         * 启动了」的进程）：handler 只置原子标志，消费在 worker 正常上下文。
-         * 这里与 vm_signal_mark 同一条 async-signal-safe 纪律（#624）——
-         * handler 及直调链 no_sanitize("thread")，atomic_store 不进 TSAN
-         * 运行时抢锁。 */
+         * 启动了」的进程）：handler 只置原子标志，消费在 worker 正常上下文。 */
         if (vm)
             atomic_store(&vm->prof_dump_req, 1);
         return;
@@ -761,8 +759,8 @@ int main(int argc, char **argv) {
                 "                    <base>.folded (flamegraph.pl) at run end\n"
                 "  TA_PROF=1         arms vm.prof_dump: a running image can dump live\n"
                 "                    snapshots mid-run (same --profile requirement)\n"
-                "  TA_PROF_REQ=dir   SIGUSR2 attach: `kill -USR2 <pid>` toggles live\n"
-                "                    profiling on/off (no --profile needed); each ON\n"
+                "  TA_PROF_REQ=dir   SIGUSR2 attach: first `kill -USR2 <pid>` arms the\n"
+                "                    sampler (no --profile needed); each further USR2\n"
                 "                    writes <dir>/prof-<n>.{json,folded} and reports\n"
                 "                    the path on stderr. Off by default: USR2 is\n"
                 "                    consumed as a no-op bell, never kills.\n",

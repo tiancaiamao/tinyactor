@@ -36,9 +36,13 @@
  * prof_finish flip it — all run on a worker thread (TICK
  * publishers, cfunc dispatch, the live-dump call site), never from a signal
  * handler or another thread mid-slice, so plain int stays sound.  prof_arm
- * / prof_disarm (SIGUSR2 attach path) also flip it from that same worker
- * context — arming mid-run means the loop starts paying sampling cost
- * suddenly, acceptable because attaching is a deliberate diagnostic act.
+ * (SIGUSR2 attach path) flips it from that same worker context — arming
+ * mid-run means the loop starts paying sampling cost suddenly, acceptable
+ * because attaching is a deliberate diagnostic act.  Caveat: with a
+ * multi-worker pool the other workers read prof_on/prof mid-slice while the
+ * consuming worker writes it — unsynchronized by design (plain int, torn
+ * reads impossible for the flag semantics we need: "roughly on or off").
+ * The default pool size is 1; don't grow this without revisiting.
  * When off, the hot loop pays ~zero.
  */
 
@@ -411,60 +415,67 @@ static void prof_print_summary(const VM *vm, const ProfState *ps) {
 
 /* 写一份报告文件：拼 "<base>.<ext>" 后交给 dump。打不开只报到 stderr ——
  * profiling 输出是可选产物，不该让整个运行失败。 */
-static void prof_write_file(const char *base, const char *ext, const VM *vm, const ProfState *ps,
-                            void (*dump)(FILE *f, const VM *vm, const ProfState *ps)) {
+static int prof_write_file(const char *base, const char *ext, const VM *vm, const ProfState *ps,
+                           void (*dump)(FILE *f, const VM *vm, const ProfState *ps)) {
     size_t n = strlen(base) + strlen(ext) + 2;
     char *path = malloc(n);
     if (!path)
-        return;
+        return 0;
     snprintf(path, n, "%s.%s", base, ext);
     FILE *f = fopen(path, "w");
+    int ok = 0;
     if (f) {
         dump(f, vm, ps);
         fclose(f);
+        ok = 1;
     } else {
         fprintf(stderr, "profiler: cannot write %s\n", path);
     }
     free(path);
+    return ok;
 }
 
 /* 快照 → <path>.json + <path>.folded（不做摘要、不排序、不释放：采样继续，
  * 与终局 dump 共用同一份状态）。每个文件独立 fopen，一半失败不拦另一半 ——
  * 输出是可选产物（prof_write_file 同一立场）。活体 dump 的输出路径由调用方
- * 提供（cfunc = TA 传入），终局 dump 沿用 prof_init 的 base。 */
-void prof_dump_snapshot(VM *vm, const char *path) {
+ * 提供（cfunc = TA 传入），终局 dump 沿用 prof_init 的 base。
+ * 返回：两个文件都写成功 = 1（调用方据此决定要不要报 "written"）。 */
+int prof_dump_snapshot(VM *vm, const char *path) {
     ProfState *ps = vm->prof;
     if (!ps)
-        return;
+        return 0;
+    int ok;
     pthread_mutex_lock(&ps->lock);
-    prof_write_file(path, "json", vm, ps, prof_write_json);
-    prof_write_file(path, "folded", vm, ps, prof_write_folded);
+    ok = prof_write_file(path, "json", vm, ps, prof_write_json) &&
+         prof_write_file(path, "folded", vm, ps, prof_write_folded);
     pthread_mutex_unlock(&ps->lock);
+    return ok;
 }
 
 /* SIGUSR2 attach 路径：给「启动时没 --profile / TA_PROF」的进程中途开采样。
- * arm 复用 prof_init（分配 ProfState + 开采样 + 设 out_base）；disarm 只停
- * 采样、**不释放状态** —— 累计数据留着，下次 arm 接着累积、dump 照常可出。
- * 两条都在 prof_dump_req 的消费点跑（worker 正常上下文），与 prof_init /
- * prof_finish 拨 prof_on 的上下文约束一致（见文件头注释）。 */
+ * arm 复用 prof_init（分配 ProfState + 开采样 + 设 out_base）。运行在
+ * prof_dump_req 的消费点（worker 正常上下文），与 prof_init / prof_finish
+ * 拨 prof_on 的上下文约束一致（见文件头注释）。 */
 void prof_arm(VM *vm, const char *base) { prof_init(vm, base); }
 
-void prof_disarm(VM *vm) { vm->prof_on = 0; }
-
-/* 附加路径的 dump：prof-<序号>.{json,folded}，序号 = 本次 attach 会话内
+/* 附加路径的 dump：<dir>/prof-<序号>.{json,folded}，序号 = 本次 attach 会话内
  * 递增（ProfState.dump_seq，跨 dump 不重置）。运行在 prof_dump_req 消费点
- * （worker 正常上下文），单消费者，序号无竞争。 */
-void prof_dump_live(VM *vm) {
+ * （worker 正常上下文），单消费者，序号无竞争。
+ * 输出目录来自调用方（TA_PROF_REQ），**不**复用 ps->out_base —— 那是
+ * --profile 的文件基名（"<base>.json"），拿它当目录会写成 "<base>/prof-1.json"，
+ * 而且 env 给的目录会被无声忽略。 */
+void prof_dump_live(VM *vm, const char *dir) {
     ProfState *ps = vm->prof;
     if (!ps)
         return;
-    size_t n = strlen(ps->out_base) + 32;
+    size_t n = strlen(dir) + 32;
     char *path = malloc(n);
     if (!path)
         return;
-    snprintf(path, n, "%s/prof-%d", ps->out_base, ++ps->dump_seq);
-    prof_dump_snapshot(vm, path);
-    fprintf(stderr, "profiler dump written: %s.{json,folded}\n", path);
+    snprintf(path, n, "%s/prof-%d", dir, ++ps->dump_seq);
+    int ok = prof_dump_snapshot(vm, path);
+    if (ok)
+        fprintf(stderr, "profiler dump written: %s.{json,folded}\n", path);
     free(path);
 }
 

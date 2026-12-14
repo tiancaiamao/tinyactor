@@ -880,16 +880,18 @@ void prof_finish(VM *vm);                     /* dump + free; idempotent */
 void prof_collect(VM *vm, Proc *p, uint64_t dt_ns);
 /* 中途抓：把累计快照写成 <path>.{json,folded}，状态与采样不动（prof_finish
  * 是「终局 + 释放」，这个是「路过的出口」）。都只准在 worker 上下文调用
- * （TICK 发布方、cfunc 分发），信号 handler 与别的线程禁入，见 prof.c 头注释。 */
-void prof_dump_snapshot(VM *vm, const char *path);
+ * （TICK 发布方、cfunc 分发），信号 handler 与别的线程禁入，见 prof.c 头注释。
+ * 返回 1 = 两个文件都写出（api.c 据此回 0/-1）。 */
+int prof_dump_snapshot(VM *vm, const char *path);
 void prof_arm_proc(Proc *p); /* run_proc 入口调：锚定首片起点，队等不算账 */
-/* SIGUSR2 attach：未武装的进程中途开/关采样。arm = prof_init + 置门；两条
- * 都只准从 worker 正常上下文调（prof_dump_req 消费点），handler 只置标志。
- * dump_live = 按会话序号名（<base>/prof-<n>.{json,folded}）写一份快照并报
- * 路径到 stderr；disarm 保留状态，再 arm/resume 接着累积。 */
-void prof_arm(VM *vm, const char *base); /* base = dump 输出目录前缀 */
-void prof_disarm(VM *vm);
-void prof_dump_live(VM *vm);
+/* SIGUSR2 attach：给「启动时没 --profile / TA_PROF」的进程中途开采样。
+ * arm = prof_init + 置门；dump_live 把快照写成 <dir>/prof-<n>.{json,folded}
+ * 并报路径到 stderr，dir 由调用方给（TA_PROF_REQ），与 --profile 的
+ * 文件基名 base 是两回事。都只准从 worker 正常上下文调（prof_dump_req
+ * 消费点），handler 只置标志。没有 off：诊断场景要数据持续累积，
+ * prof_disarm 不存在——arm 之后唯一的终点是 prof_finish（终局报告）。 */
+void prof_arm(VM *vm, const char *base);      /* base = prof_init 的输出文件基名 */
+void prof_dump_live(VM *vm, const char *dir); /* dir = attach dump 的输出目录 */
 uint64_t prof_now_ns(void);
 
 /* ============================================================

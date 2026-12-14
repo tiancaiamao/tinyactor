@@ -790,7 +790,7 @@ static Val vm_time_us_fn(VM *vm, Proc *p, Val *args, int nargs) {
 }
 
 /* (prof.dump path) -> Int */
-void prof_dump_snapshot(VM *vm, const char *path);
+int prof_dump_snapshot(VM *vm, const char *path);
 
 static Val vm_prof_dump_fn(VM *vm, Proc *p, Val *args, int nargs) {
     (void)p;
@@ -799,8 +799,7 @@ static Val vm_prof_dump_fn(VM *vm, Proc *p, Val *args, int nargs) {
         return val_int(-1); /* 未武装（--profile / TA_PROF 都没设）：拒绝 */
     if (!val_is_string(args[0]))
         return val_int(-1);
-    prof_dump_snapshot(vm, val_get_string(args[0])->data);
-    return val_int(0);
+    return val_int(prof_dump_snapshot(vm, val_get_string(args[0])->data) ? 0 : -1);
 }
 
 static TaFunc vm_module_funcs[] = {{"time_ms", vm_time_ms_fn, 0},
