@@ -5,8 +5,14 @@
 // run_crash_tests.sh). Before isolation this aborted the whole process;
 // now the actor gets a crash report ('oom + real stack on stderr), its
 // monitor delivers down.Down(_, _, 'oom) to main, and an independent
-// survivor actor still runs. Expected stdout (any order of the first two
-// lines): survivor alive / oom isolated / main alive, exit 0.
+// survivor actor still runs. Expected stdout: survivor alive / oom
+// isolated / main alive, exit 0.
+//
+// Both children are monitored. A DOWN is sent when its process exits, so
+// waiting for the survivor's DOWN proves its print happened before main
+// returns — without a sleep or pinning NWORKERS. The two DOWNs can arrive
+// in either order with the default worker pool, so each receive guards on
+// the monitor ref and leaves the other DOWN in the mailbox.
 // expect: PASS
 
 import "tinyactor:lib/down"
@@ -16,15 +22,24 @@ fn eat(n, acc) {
 }
 
 fn main() {
-  let _ = spawn_monitor(fn { eat(100000000, nil) })
-  let _ = spawn(fn {
+  let oom = spawn_monitor(fn { eat(100000000, nil) })
+  let survivor = spawn_monitor(fn {
     let _ = eat(1000, nil)
     print("survivor alive")
     0
   })
-    match recv() {
-    down.Down(_, _, down.Other("oom")) -> print("oom isolated")
-    _ -> print("unexpected down")
+  let oom_ref = tuple-ref(oom, 1)
+  let survivor_ref = tuple-ref(survivor, 1)
+
+  receive {
+    down.Down(r, _, _) when r == survivor_ref -> 0
+  }
+  receive {
+    down.Down(r, _, reason) when r == oom_ref ->
+      match reason {
+        down.Other("oom") -> print("oom isolated")
+        _ -> print("unexpected down")
+      }
   }
   print("main alive")
 }
