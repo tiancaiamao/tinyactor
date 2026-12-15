@@ -321,6 +321,40 @@ fn read_forms(text : String, i : Int, n : Int, acc : List(form.Form)) -> result.
   }
 }
 
+// Batch — 一批顶层 form + 下一个读取位置（--from-kl 流式读入的接缝）。
+type Batch {
+  Batch(forms : List(form.Form), pos : Int)
+}
+
+pub fn batch_forms(b : Batch) -> List(form.Form) { match b { Batch(fs, _) -> fs } }
+pub fn batch_pos(b : Batch) -> Int { match b { Batch(_, p) -> p } }
+
+// read_batch(text, i, k) — 从位置 i 最多读 k 个 form；k <= 0 返回空批。
+// 与 read_program 共用 parse_form / skip_ws，字节语义完全相同，只是把
+// 「整份读完」拆成可反复调用的增量步骤（#511）。
+pub fn read_batch(text : String, i : Int, k : Int) -> result.Result(Batch, String) {
+  read_batch_forms(text, i, str.length(text), nil, k)
+}
+
+fn read_batch_forms(text : String, i : Int, n : Int, acc : List(form.Form),
+k : Int) -> result.Result(Batch, String) {
+  if k <= 0 {
+    result.Ok(Batch(rev(acc, nil), i))
+  } else {
+    let j = skip_ws(text, i, n)
+    if j >= n {
+      result.Ok(Batch(rev(acc, nil), n))
+    } else {
+      match parse_form(text, j, n, 0) {
+        result.Err(msg) -> result.Err(msg)
+        result.Ok(step) -> match step {
+          Step(f, pos) -> read_batch_forms(text, pos, n, cons(f, acc), k - 1)
+        }
+      }
+    }
+  }
+}
+
 // rev: 逆序累积 → 正序（acc 是最内层 tail 的逆序）。
 fn rev(acc : List(form.Form), done : List(form.Form)) -> List(form.Form) {
   if null?(acc) {

@@ -341,7 +341,30 @@ CLI（`--emit-kl` / `--from-kl`），同一命题就不该留第二份实现。�
 三条路同量级：typecheck 是内存大头，`.kl` 路跳过它，所以"多一份文本 + 从文本解析的整树"
 并不比 `.ta` 路贵——同一内存在 `.ta` 路上本来就要建（lower 之前的那棵树）。
 
-复现（floor 会随树/机器浮动，所以给命令而不是数字）：
+消费级大闭包（adme `m3_editor_fs_test.ta`，40 个模块 / `.kl` 57,391 行 / 2.3 MB，
+warm sig cache）在 #511 流式尾段那一版的 floor（历史对照）：
+
+| 路 | HEAD（5206483） | #511 流式尾段 |
+|---|---|---|
+| 完整 `.ta` | 48 MiB abort / 50 MiB 过 | 40 MiB abort / **42 MiB 过** |
+| `--from-kl` | 50 MiB abort / 52 MiB 过 | 50 MiB abort / **52 MiB 过**（打平） |
+
+那一版仍各卡在还没流式化的一端：`.ta` 侧是 typecheck 的输入 form 树，
+`--from-kl` 侧是 reader 一次读出的整份 `.kl` form 表。phase 2 把这两端也改成
+逐块现造现弃（§9.5），同一批同构闭包上的 floor 变成：
+
+| 模块数 | 行数 | `.ta` floor | `--from-kl` floor |
+|---|---:|---:|---:|
+| 13 | 6,051 | 6 MiB | 6 MiB |
+| 26 | 12,096 | 8 MiB | 8 MiB |
+| 52 | 24,186 | 14 MiB | 14 MiB |
+
+两路逐档相同：整程序 form 树已不再驻留，剩余的线性项只是随模块数增长的
+累积字节码 / 常量池（52 模块 `.tabc` 约 740 KB），两条路都要付，不再有
+前端专属的「加一个模块 +0.62 MiB」。复现方法：用 `test/run_kl_link_gate.sh`
+的同形闭包生成器（每模块 52 个函数）分别生成 13 / 26 / 52 模块，先在
+512 MiB 下编译一次预热 warm sig cache，再用
+`TA_ACTOR_HEAP=$((M*1024*1024))` 逐档重编，取最小 `rc=0` 的 `M`。
 
 ```sh
 # 先写 .kl（driver 闭包文本；C3 把 TA reader 自己也算进了闭包）
@@ -421,8 +444,10 @@ Phase C 收尾：C0–C6 全绿后 `.ta → .kl → .tabc` 三段各有入口与
 
 每块独立过**同一个** `lower_program`（与整程序同一条 lower 路）。逐字节等价
 依赖两条结构性事实：TA const 不出口（跨块 const 引用会被 typecheck 拒绝，
-所以 per-chunk const 内联 == 整程序 const 内联的逐块限制）；main 尾调用归
-主文件块（imports 顶置时恰在 flat 末尾）。任何一条被破坏，门先红。
+所以 per-chunk const 内联 == 整程序 const 内联的逐块限制）；main 尾调用不归属
+任何源单元，统一补在**整程序末尾**——`--emit-kl` 写在整 `.kl` 的最后，
+`--emit-kl-dir` 写成一个 `<NN>-main-call.kl` 末块并追加到 manifest（§9.5）。
+任何一条被破坏，门先红。
 
 ### 9.2 链接半边：`--link-kl <out> <f1> <f2> ...`
 
@@ -446,6 +471,33 @@ make test-kl-link      # 已接进 make test 链（双 OS test job 均看守）
 CLI 面提案：`--emit-kl-dir` / `--link-kl` 与 `--emit-kl` / `--from-kl` 同层
 （driver dispatch 参数，见 driver.ta `main`）。用户面 `tinyactor` 前端暂不
 暴露——等逐模块独立编译（每单元 `.kl` 单独 `--from-kl`）落地后再定前端形状。
+
+### 9.5 流式编译尾段（#511）
+
+分块的另一半用途是**驻留**：编译尾段不再建整程序的 lower 树 / 函数表 / 常量池，
+而是逐块 `lower → 编码 → 扔`（`driver.ta` `compile_chunks`，`.ta` 路与
+`--from-kl` 路共用这一个尾段）。块 = §9.1 的归属单元；块内再按 `CHUNK_FORMS`
+（64）切**批**，lower/encode 出来的 `Top` 树只活一批。批只是驻留粒度：不改变
+`.kl` 文件形状（仍一单元一个 `<NN>-<name>.kl`），也不改变产物字节。
+
+跨块延续的状态在 `compile.ta` 的 `Stream` 里：全局绑定表 `g` + 下一个全局 id、
+`Ctx` 的局部槽 / 匿名函数 id / 函数表、标签号、常量池 `pool`、已展平函数 `acc`、
+待展平匿名函数 `late`、名字检查的 `bound`——编号在这些状态里跨块连续，所以
+「逐块」与「整程序一次」的编号顺序相同（两道逐字节门看守的正是这点）。
+
+唯一**必须**整程序先建的输入是 const 内联表（`lower-ast.const_table`）：TA const
+是程序级的、引用可以跨模块，块界不能改变内联结果（§9.1 的结构性事实之一）。
+`--cov` 插桩不走分块（计数号 k 是整程序的），仍作一块喂进同一个尾段。
+
+`.ta` 侧的 typecheck 也沿同一块流推进（`front_loop`）：每块只把本模块的 forms
+喂给 `infer_program_seeded(forms, 已累积声明)`，缓存命中的模块只读 `.sig` 里的
+声明；模块解析阶段把单元压成轻量索引（依赖 / external / 导出名 / import 名），
+递归装载依赖时不再持有已解析单元的 form 树。因此入口 import 一条长链时，
+驻留的只有当前一块的 forms 与跨块累积的声明表——与整程序一次推断逐字节等价。
+
+`--from-kl` 侧同样流式读入：`kl.read_batch(text, pos, CHUNK_FORMS)` 每次只解析
+一批 form 作为一块，`text` 是唯一保留的整程序数据（纯文本，不是 form 树）。
+`.kl` 没有模块归属，块边界就是批边界；两路仍共用 `compile_chunks` 一个尾段。
 
 ### 9.4 `.kl` 语义正例（步 3）
 

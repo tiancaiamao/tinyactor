@@ -730,26 +730,203 @@ fn compile_program(forms : List(ast.Top), g : List(Bind), c : Ctx) -> CompRes {
 }
 
 // compile(prog) -> Out(fns, consts) | Fail(msg)
-// entry（fnid 0）的局部槽从 4 起：槽 0 fn、槽 1..3 与被调帧的 cont 区对齐，
-// 顶层 let 的槽号才与被调帧布局一致。
+// 整程序 = 「一块」的流式路（test/backend/* 与 example 里按整程序调的调用方
+// 口径）。
 pub fn compile(prog : List(ast.Top)) -> Out {
-  match collect_globals(prog, 1, nil) {
-    DupGlobal(msg) -> Fail(msg)
-    Globals(g, nid) ->
-    match check_names(prog, nil, g) {
-      option.Some(msg) -> Fail(msg)
-      option.None ->
-      match compile_program(prog, g, Ctx(nil, nil, 4, nid, nil)) {
-        CompRes(code, Ctx(_, _, ens, _, pool)) -> {
-          let entry = FnRec(0, Anon, 0, cat([IReserve(ens - 4)], cat(code,[IRet(0)])))
-          match flatten_all(insert_fn(entry, pool), nil, nil) {
-            FlatRes(fns, consts) -> Out(fns, consts)
-          }
+  match scan_chunk(prog, scan_new()) {
+    ScanDup(msg) -> Fail(msg)
+    ScanOk(st) -> match encode_chunk(prog, entry_plan(st)) {
+      EncFail(msg) -> Fail(msg)
+      EncOk(st2) -> finish(st2)
+    }
+  }
+}
+
+// =====================================================================
+// 流式尾段：块级两遍（scan → entry_plan → encode → finish）
+// =====================================================================
+// 块序由 driver 定（模块序），块内 tops 就是整程序 tops 的一段连续切片。整
+// 程序路要一次建成的 fns/consts 是 O(整程序)，流式后跨块只留「延续的计数器 +
+// 累积产物」：
+//   scan_new → scan_chunk × n → entry_plan → encode_chunk × n → finish
+// 五个函数的复合；compile(prog) 就是 n = 1 的那一次复合。
+//   · scan：建全局表 g + 匿名号起点 nid，并把每块折叠成骨架 —— define 只留
+//     「吃掉几个匿名号」，顶层 TExpr 留本尊（entry 的 code 要靠它们重生）。
+//   · entry：骨架 + g 编出 entry（fid 0）的 code 并展平 —— 它的常量就是整程序
+//     常量池的前缀（fid 序第一）。
+//   · encode：块内真编（check_names → codegen），define 的 FnRec 当场展平进
+//     累积镜像，匿名 FnRec 攒在 late 里，全部块跑完再展平。
+//
+// 为什么必须两遍：常量池以 entry 的常量打头，而 entry 的 code 含全部块的顶层
+// TExpr、连 ILoad/IGlob 的取舍都取决于**全程序** g —— 池前缀只能在拿到全部 g
+// 与全部顶层 TExpr 之后才算得出。若改为「留到第二遍再重编 entry」，就得把整
+// 程序的 Ins 树留住（整程序驻留又回来了）；留住顶层 TExpr 本尊只是源码级
+// （量 = main 那一句）。
+//
+// fid 序式：insert_fn 按 fid 升序排 —— entry(0) ++ define（顶层顺序）++
+// 匿名 lambda（codegen 顺序，号段整体落在 nid 之后）。于是早块的匿名号**大于**
+// 晚块的 define 号，块内 FnRec 必须按 fid < nid 切成 define 段（立即展平）与
+// 匿名段（late：等所有块的 define 都展平完）。
+
+// 顶层表单的骨架：define 只剩「吃掉几个匿名号」。
+type Skel {
+  SkDef(anons : Int)
+  SkExpr(e : ast.Expr)
+}
+
+// 第一遍的跨块状态：全局表 g + 下一个空闲 fid（= 匿名号起点）+ 反序骨架。
+pub type ScanSt { ScanSt(g : List(Bind), nid : Int, skel : List(Skel)) }
+pub type ScanRes { ScanOk(st : ScanSt) ScanDup(msg : String) }
+
+// 镜像：组装态 —— 常量池 + 已展平的 FnBC（flatten_all 的反序累积槽，原样传回）+ 等展平的匿名 FnRec（正序）。
+type Image { Image(pool : List(ast.Const), acc : List(FnBC), late : List(FnRec)) }
+
+// 第二遍的跨块状态（g / nid 冻结不变，只在前两槽转手）：
+//   · ctx 的 fns 槽恒空 —— 函数不进 ctx，进 img
+//   · bound 是 check_names 的可见名表，**不能**拿 bind_names(ctx.locals) 顶替：
+//     codegen 的 env 会收下 init 里的 let 名（旧行为），introduced 不收，两者
+//     只在「顶层 TExpr 里嵌 let」时分歧；要逐字节复现旧诊断就得按 introduced 累积。
+pub type Stream { Stream(g : List(Bind), nid : Int, ctx : Ctx, bound : List(Symbol), img : Image) }
+pub type EncRes { EncOk(st : Stream) EncFail(msg : String) }
+
+// 第一遍的起点（块从 1 开始给 define 分 fid）。
+pub fn scan_new() -> ScanSt { ScanSt(nil, 1, nil) }
+
+// 第一遍一块：收全局（重名即停 —— 与整程序 collect_globals 同序：块按序扫，
+// 先见先报）并折叠成骨架。
+pub fn scan_chunk(tops : List(ast.Top), st : ScanSt) -> ScanRes {
+  match st {
+    ScanSt(g, nid, skel) -> match collect_globals(tops, nid, g) {
+      DupGlobal(msg) -> ScanDup(msg)
+      Globals(g2, nid2) -> ScanOk(ScanSt(g2, nid2, skel_of(tops, skel)))
+    }
+  }
+}
+
+fn skel_of(tops : List(ast.Top), skel : List(Skel)) -> List(Skel) {
+  match tops {
+    [] -> skel
+    [ast.TDef(_, value) | rest] -> skel_of(rest, cons(SkDef(def_anons(value)), skel))
+    [ast.TExpr(e) | rest] -> skel_of(rest, cons(SkExpr(e), skel))
+  }
+}
+
+// define 值里会吃匿名号的 lambda 个数。define 自己那个 lambda 拿的是 g 里预
+// 分配的号，不吃新号（compile_lambda：fid ≥ 0 时 nfin 不动）；每个 ELambda 恰
+// 好吃一个号，故这就是 compile_lambda 号段规则的投影。非 lambda 的值在
+// check_names 被拒，这里给 0 不影响产物。
+fn def_anons(value : ast.Expr) -> Int {
+  match value {
+    ast.ELambda(_, body) -> anon_lambdas(body)
+    _ -> 0
+  }
+}
+
+fn anon_lambdas(e : ast.Expr) -> Int {
+  match e {
+    ast.EConst(_) -> 0
+    ast.ESym(_) -> 0
+    ast.ELambda(_, body) -> 1 + anon_lambdas(body)
+    ast.ELet(_, init, body) -> anon_lambdas(init) + anon_lambdas(body)
+    ast.EIf(cond, yes, no) -> anon_lambdas(cond) + anon_lambdas(yes) + anon_lambdas(no)
+    ast.EBegin(forms) -> anon_lambdas_seq(forms)
+    ast.ECall(callee, args) -> anon_lambdas(callee) + anon_lambdas_seq(args)
+  }
+}
+
+fn anon_lambdas_seq(forms : List(ast.Expr)) -> Int {
+  match forms {
+    [] -> 0
+    [h | rest] -> anon_lambdas(h) + anon_lambdas_seq(rest)
+  }
+}
+
+// entry_plan — 第一遍收尾：骨架 + g 编出 entry 并展平，得到第二遍的起点。
+// entry 排 fid 序第一，故它的常量就是整程序常量池的前缀（与整程序
+// flatten_all(insert_fn(entry, …)) 同序）。
+pub fn entry_plan(st : ScanSt) -> Stream {
+  match st {
+    ScanSt(g, nid, skel_rev) -> match flatten_all([entry_fn(rev(skel_rev), g, Ctx(nil, nil, 4, nid, nil))], nil, nil) {
+      FlatRes(acc, pool) -> Stream(g, nid, Ctx(nil, nil, 4, nid, nil), nil, Image(pool, acc, nil))
+    }
+  }
+}
+
+// entry 的局部槽从 4 起：槽 0 fn、槽 1..3 与被调帧的 cont 区对齐。
+fn entry_fn(skel : List(Skel), g : List(Bind), c : Ctx) -> FnRec {
+  match entry_code(skel, g, c) {
+    CompRes(code, Ctx(_, _, ns, _, _)) -> FnRec(0, Anon, 0, cat([IReserve(ns - 4)], cat(code,[IRet(0)])))
+  }
+}
+
+// 骨架 → entry 的 code。SkDef 只推进匿名号（与 compile_program 里那条臂对
+// next_fnid 的作用相同）；SkExpr 真编（codegen 从不失败，故这里的 CompRes 只
+// 用得上 ctx）。ns 走完全部 SkExpr 就是 entry 的局部槽上界。
+fn entry_code(skel : List(Skel), g : List(Bind), c : Ctx) -> CompRes {
+  match skel {
+    [] -> CompRes(nil, c)
+    [SkDef(n) | rest] -> match c {
+      Ctx(env, up, ns, nf, fns) -> entry_code(rest, g, Ctx(env, up, ns, nf + n, fns))
+    }
+    [SkExpr(e) | rest] -> match compile_expr(e, g, c, false) {
+      CompRes(fc, c1) -> match entry_code(rest, g, c1) {
+        CompRes(rc, c2) -> CompRes(cat(fc, rc), c2)
+      }
+    }
+  }
+}
+
+// 第二遍一块：check_names（诊断与整程序同序、同文案）→ codegen → 展平。
+// 展平顺序见 fid 序式：define 段立即进镜像，匿名段进 late。
+pub fn encode_chunk(tops : List(ast.Top), st : Stream) -> EncRes {
+  match st {
+    Stream(g, nid, c, bound, Image(pool, acc, late)) -> match check_names(tops, bound, g) {
+      option.Some(msg) -> EncFail(msg)
+      option.None -> match compile_program(tops, g, c) {
+        CompRes(_, Ctx(e2, u2, ns2, nf2, fns2)) ->
+        match flatten_all(define_fns(fns2, nid), pool, acc) {
+          FlatRes(acc2, pool2) ->
+          EncOk(Stream(g, nid, Ctx(e2, u2, ns2, nf2, nil), top_bound(tops, bound), Image(pool2, acc2, cat(late, anon_fns(fns2, nid)))))
         }
       }
     }
   }
 }
+
+// finish — 第二遍收尾：把 late 里攒的匿名函数展平进镜像，交出整程序产物。
+// 显式调用（而不是塞进 encode_chunk）是因为「块跑完了」是调用方才知道的事。
+pub fn finish(st : Stream) -> Out {
+  match st {
+    Stream(_, _, _, _, Image(pool, acc, late)) -> match flatten_all(late, pool, acc) {
+      FlatRes(acc2, pool2) -> Out(rev(acc2), pool2)
+    }
+  }
+}
+
+// 块内顶层 TExpr 引入的名字（check_names 的 bound 增量，与它同一累积序）。
+fn top_bound(tops : List(ast.Top), bound : List(Symbol)) -> List(Symbol) {
+  match tops {
+    [] -> bound
+    [ast.TDef(_, _) | rest] -> top_bound(rest, bound)
+    [ast.TExpr(e) | rest] -> top_bound(rest, cat(introduced(e), bound))
+  }
+}
+
+// 块内 FnRec 按 fid（compile_program 已按 insert_fn 升序给出）切段，两段都保
+// 持原序。keep_below = fid < nid（define 段）。
+fn split_fns(fns : List(FnRec), nid : Int, keep_below : Bool, acc : List(FnRec)) -> List(FnRec) {
+  match fns {
+    [] -> rev(acc)
+    [f | rest] -> match f {
+      FnRec(fid, _, _, _) ->
+      if(fid < nid) == keep_below { split_fns(rest, nid, keep_below, cons(f, acc)) }
+      else { split_fns(rest, nid, keep_below, acc) }
+    }
+  }
+}
+
+fn define_fns(fns : List(FnRec), nid : Int) -> List(FnRec) { split_fns(fns, nid, true, nil) }
+fn anon_fns(fns : List(FnRec), nid : Int) -> List(FnRec) { split_fns(fns, nid, false, nil) }
 
 // =====================================================================
 // fuse：指令融合（flatten / depth 吃同一棵融合后的 Ins 树）
@@ -1010,9 +1187,13 @@ fn insert_at(fid : Int, fr : FnRec, pool : List(FnRec)) -> List(FnRec) {
 
 // 每个函数：define 名入池 → fuse → 展平 body → 算 maxd（必须在展平前，词流已
 // 认不出指令边界）。d0 = nargs + 4；首指令 IReserve 自己把 d 抬过局部变量区。
+//
+// acc 是反序累积槽：**返回值仍旧反序** —— 中间块把手里的 acc 原样传回就能
+// 接着累（每块多一个 O(块) 的 cons，不碰已有前缀）；正序由最后的持有者一
+// 次 rev 交出（finish）。
 fn flatten_all(fns : List(FnRec), pool : List(ast.Const), acc : List(FnBC)) -> FlatRes {
   match fns {
-    [] -> FlatRes(rev(acc), pool)
+    [] -> FlatRes(acc, pool)
     [FnRec(_, nm, na, code) | rest] -> {
       let p0 = match nm {
         Named(s) -> pool_add(ast.CSym(s), pool)
