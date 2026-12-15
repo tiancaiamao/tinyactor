@@ -3338,6 +3338,11 @@ fn compile_ta(src, out, cache_dir, emit_kl, emit_kl_dir, with_cov, verbose) {
   // 只有声明与 const 头（小）跨块留下，函数体 forms 已弃。
   let tables = front_tables(front)
   let fctx = FieldCtx(typecheck.prog_env(tc), typecheck.prog_fslots(tc))
+  // const 内联表是唯一必须整程序先建的东西：const 声明是程序级的，引用
+  // 可以跨模块（`log.DEBUG`），而 lower 只在给定 form 表里找 const。
+  // 尾段按 64 form 切批，故两路都必须共用这张表（否则引用与声明落在不同
+  // 批时，未内联的常量名会被当成普通符号编进词流）。
+  let ctab = lower-ast.const_table(expanded_forms(front_consts(front), tables, fctx))
   // --cov 插桩：计数号 k 是**整程序**编号，分块会让每块从 0 重数 ——
   // 故 --cov 唯一一处显式重建整棵 form 树（collect_forms），当作单块交给
   // 同一个尾段。普通路不付这份驻留。
@@ -3346,11 +3351,8 @@ fn compile_ta(src, out, cache_dir, emit_kl, emit_kl_dir, with_cov, verbose) {
     let ir = covinst.instrument(expanded_forms(forms, tables, fctx))
     covinst.write_covmap(str.concat(out, ".covmap"), covinst.inst_rows(ir))
     compile_chunks(once_stream(reverse(covinst.inst_forms(ir))), "",
-    fn(fs : List(form.Form)) { lower-ast.lower_program(fs) }, out, nil, nil, 0)
+    fn(fs : List(form.Form)) { lower-ast.lower_program_nomain(fs, ctab) }, out, nil, nil, 1)
   } else {
-    // const 内联表是唯一必须整程序先建的东西：const 声明是程序级的，引用
-    // 可以跨模块（`log.DEBUG`），而 lower 只在给定 form 表里找 const。
-    let ctab = lower-ast.const_table(expanded_forms(front_consts(front), tables, fctx))
     compile_chunks(stream, ta_manifest(tac),
     fn(fs : List(form.Form)) { ta_prep(fs, tables, fctx, ctab) }, out, emit_kl, emit_kl_dir, 1)
   }
