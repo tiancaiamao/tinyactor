@@ -1,0 +1,1 @@
+((import "tinyactor:lib/vm" "vm") (type-sig c nil String) (define (c) (vm.backtrace)) (type-sig b nil String) (define (b) (let s (c) s)) (type-sig a nil String) (define (a) (let s (b) s)) (define (main) (begin (print (a)) 0)))
