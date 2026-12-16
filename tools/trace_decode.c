@@ -39,8 +39,9 @@ typedef struct {
     uint32_t seq;
     unsigned char *payload;
     int skip;
-    uint64_t flow_id; /* Chrome trace flow arrow: spawn/send -> run */
-    uint64_t order;   /* stable tie-breaker for equal ts/seq/kind */
+    int64_t force_dur_us; /* unclosed B: render as X ending at the last record */
+    uint64_t flow_id;     /* Chrome trace flow arrow: spawn/send -> run */
+    uint64_t order;       /* stable tie-breaker for equal ts/seq/kind */
 } Record;
 
 typedef struct {
@@ -463,7 +464,11 @@ static void print_perfetto(const Record *r) {
         if (!dur_ms)
             dur_ms = json_int_field(r->payload, r->len, "duration_ms");
         const char *ph = "i";
-        if (phase && phase[1] == 0) {
+        if (r->force_dur_us) {
+            /* Still-open span (live or killed run): a B with no E in the files.
+             * Perfetto drops unclosed slices, so close it at the last record. */
+            ph = "X";
+        } else if (phase && phase[1] == 0) {
             if (strchr("XBE", phase[0]))
                 ph = phase;
             else if (phase[0] == 'I' || phase[0] == 'i')
@@ -472,7 +477,9 @@ static void print_perfetto(const Record *r) {
         printf("{\"name\":\"%s\",\"cat\":\"%s\",\"ph\":\"%s\",\"ts\":%" PRId64 ","
                "\"pid\":1,\"tid\":1",
                name ? name : "business", cat ? cat : "biz", ph, us);
-        if (!strcmp(ph, "X") && dur_ms > 0)
+        if (r->force_dur_us)
+            printf(",\"dur\":%lld", (long long)r->force_dur_us);
+        else if (!strcmp(ph, "X") && dur_ms > 0)
             printf(",\"dur\":%lld", (long long)dur_ms * 1000);
         if (!strcmp(ph, "i"))
             fputs(",\"s\":\"t\"", stdout);
@@ -491,9 +498,18 @@ static void print_perfetto(const Record *r) {
     }
 }
 
-/* Perfetto does not tolerate orphan B/E: ring rotation can truncate spans. */
+/* Perfetto does not tolerate orphan B/E: ring rotation can truncate spans.
+ * Orphan E halves are dropped, and so are B halves whose E never landed
+ * (crash, kill, or a span that is still open while the run is live) — except
+ * that a trailing open B is kept and closed at the last record timestamp, so
+ * prompt/turn/event_loop stay visible for a running or stuck run. */
 static void drop_unbalanced_spans(Records *rs) {
     size_t nspan = 0;
+    int64_t last_ts = 0;
+    for (size_t i = 0; i < rs->n; i++) {
+        if (rs->v[i].ts > last_ts)
+            last_ts = rs->v[i].ts;
+    }
     int *idx = malloc((rs->n ? rs->n : 1) * sizeof(int));
     if (!idx)
         exit(1);
@@ -552,8 +568,14 @@ static void drop_unbalanced_spans(Records *rs) {
             }
             free(ph);
         }
-        if (!want_begin && last_begin != (size_t)-1)
-            rs->v[idx[last_begin]].skip = 1;
+        if (!want_begin && last_begin != (size_t)-1) {
+            Record *open = &rs->v[idx[last_begin]];
+            int64_t dur_us = (last_ts - open->ts) / 1000;
+            if (dur_us < 1)
+                dur_us = 1;
+            open->force_dur_us = dur_us;
+            open->skip = 0;
+        }
         free(group);
         free(sid);
     }

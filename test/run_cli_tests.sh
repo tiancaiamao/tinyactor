@@ -359,17 +359,35 @@ fn main() {
   }
 }
 EOF
-mkdir -p "$WORK/tracedir" "$WORK/tracebiz" "$WORK/tracedrop" "$WORK/tracewrap" "$WORK/traceflush" "$WORK/tracespan" "$WORK/tracespandup"
-for phase in runtime biz drop queue flush span span_dup; do
+cat > "$WORK/trace_span_open.ta" <<'EOF'
+import "tinyactor:lib/trace"
+import "tinyactor:lib/vm"
+
+fn main() {
+  if trace.set_sink(vm.get_arg(0), 4, 65536) != 0 {
+    print("sink open failed")
+  } else {
+    let open = trace.span("{\"name\":\"open\",\"phase\":\"B\",\"cat\":\"turn\",\"spanId\":\"open-1\",\"parentSpanId\":\"\",\"fields\":{}}")
+    let b = trace.span("{\"name\":\"paired\",\"phase\":\"B\",\"cat\":\"turn\",\"spanId\":\"paired-1\",\"parentSpanId\":\"\",\"fields\":{}}")
+    let e = trace.span("{\"name\":\"paired\",\"phase\":\"E\",\"cat\":\"turn\",\"spanId\":\"paired-1\",\"parentSpanId\":\"\",\"fields\":{}}")
+    let _ = trace.emit("{\"name\":\"work\",\"phase\":\"i\",\"cat\":\"biz\",\"fields\":{}}")
+    let _ = trace.flush()
+    print("done")
+  }
+}
+EOF
+mkdir -p "$WORK/tracedir" "$WORK/tracebiz" "$WORK/tracedrop" "$WORK/tracewrap" "$WORK/traceflush" "$WORK/tracespan" "$WORK/tracespandup" "$WORK/tracespanopen"
+for phase in runtime biz drop queue flush span span_dup span_open; do
     compile_lisp "$WORK/trace_$phase.ta" "$WORK/trace_$phase.tabc"
     case "$phase" in
-        runtime) sink="$WORK/tracedir" ;;
-        biz)     sink="$WORK/tracebiz" ;;
-        drop)    sink="$WORK/tracedrop" ;;
-        queue)   sink="$WORK/tracewrap" ;;
-        flush)   sink="$WORK/traceflush" ;;
-        span)    sink="$WORK/tracespan" ;;
-        span_dup) sink="$WORK/tracespandup" ;;
+        runtime)   sink="$WORK/tracedir" ;;
+        biz)       sink="$WORK/tracebiz" ;;
+        drop)      sink="$WORK/tracedrop" ;;
+        queue)     sink="$WORK/tracewrap" ;;
+        flush)     sink="$WORK/traceflush" ;;
+        span)      sink="$WORK/tracespan" ;;
+        span_dup)  sink="$WORK/tracespandup" ;;
+        span_open) sink="$WORK/tracespanopen" ;;
     esac
     NWORKERS=4 "$TAVM" "$WORK/trace_$phase.tabc" "$sink" >"$WORK/trace_$phase.out" 2>&1
     grep -Fq "done" "$WORK/trace_$phase.out" || {
@@ -578,6 +596,21 @@ events = json.load(open(sys.argv[1]))["traceEvents"]
 phases = [e.get("ph") for e in events if e.get("name") == "prompt"]
 if phases != ["B", "E"]:
     raise SystemExit("CLI TEST FAIL: ring/ledger Perfetto phases: %r" % phases)
+PY
+
+# A B with no E (span still open: live, killed, or OOM'd run) must not vanish
+# from Perfetto — it is closed at the last record as an X with dur > 0, while
+# already-paired B/E spans keep their B/E shape.
+"$PROJECT_DIR/tools/trace_decode" --perfetto "$WORK/tracespanopen"/trace-*.bin >"$WORK/trace.span.open.perfetto.json"
+python3 - "$WORK/trace.span.open.perfetto.json" <<'PY'
+import json, sys
+events = json.load(open(sys.argv[1]))["traceEvents"]
+open_span = [e for e in events if e.get("name") == "open"]
+if len(open_span) != 1 or open_span[0].get("ph") != "X" or open_span[0].get("dur", 0) <= 0:
+    raise SystemExit("CLI TEST FAIL: unclosed span not closed as X: %r" % open_span)
+phases = [e.get("ph") for e in events if e.get("name") == "paired"]
+if phases != ["B", "E"]:
+    raise SystemExit("CLI TEST FAIL: paired Perfetto span phases: %r" % phases)
 PY
 
 # Oversize emit is accounted and visible as a DROP record.
