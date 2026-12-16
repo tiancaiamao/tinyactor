@@ -317,20 +317,23 @@ run_crash_tests() {
         crash_fail "expected rc=0 plus a 'oom report with mailbox bytes and an arena walk"
   fi
 
-  # ---------------------------------------------------------------
+    # ---------------------------------------------------------------
   # (f4) 'oom 现场 #2 — 一次进不去的拷贝：死的是刚 spawn 的空 arena actor，
   #      arena walk 无从下手（assert_stderr_lacks 就是这条契约），能说的是
-  #      这次拷贝本身：need + copy tree/dedup + 谁 spawn 的（栈帧）。见
-  #      test/crash/oom-incoming-too-big.ta 的注释。
+  #      这次拷贝本身：need + copy tree/dedup + 谁 spawn 的（栈帧）+ 剖开
+  #      这棵树（TA_COPY_SKETCH=1：逐孩子字节数，看出 record 里哪个字段重）。
+  #      见 test/crash/oom-incoming-too-big.ta 的注释。
   # ---------------------------------------------------------------
-  run_crash_case "oom-incoming-too-big" "$crash_dir/oom-incoming-too-big.ta" 134 "TA_ACTOR_HEAP=64K"
+  run_crash_case "oom-incoming-too-big" "$crash_dir/oom-incoming-too-big.ta" 134 \
+    "TA_ACTOR_HEAP=64K TA_COPY_SKETCH=1"
       if assert_exit && assert_stderr_has "actor heap arena exhausted" \
      "cannot reserve arena room for an incoming copy" "need " "cap 64 KiB" \
      "copy tree:" "copy tree dedup:" "largest: string" \
-     "copy asked by pid " "at main (fn " && assert_stderr_lacks "arena walk:"; then
+     "copy asked by pid " "at main (fn " \
+     "sketch (TA_COPY_SKETCH=1" "16.0 KiB" "Five" && assert_stderr_lacks "arena walk:"; then
     crash_ok
   else
-    crash_fail "expected rc=134 plus a fatality naming the copy (need + tree + dedup + asker frames)"
+    crash_fail "expected rc=134 plus a fatality naming the copy (need + tree + dedup + asker frames + sketch)"
   fi
 
   # ---------------------------------------------------------------

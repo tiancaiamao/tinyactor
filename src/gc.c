@@ -510,10 +510,50 @@ static void copy_asker_report(const VM *vm, const Proc *asker) {
     fflush(stderr);
 }
 
+/* TA_COPY_SKETCH=1：把拷贝树逐层剖开，每个孩子多大、是什么。总量/去重/最大
+ * 字符串那三行能说出「一份 4.4 MiB 的 record 被复制了」，说不出 record 里
+ * 哪个字段重 —— ai6 的答案是 CtlOps / types.Deps 这种「ops 记录里又抓了整
+ * 份 deps」的递归，只有一层层的字节数看得出来。默认关：报告要短，剖开是
+ * 一时之需。 */
+static void sketch_children(const VM *vm, Val v, int depth, int *budget) {
+    int nk = 0;
+    const Val *kids = val_node_shape(NULL, v, &nk, NULL);
+    for (int i = 0; kids != NULL && i < nk && *budget > 0; i++) {
+        (*budget)--;
+        Val c = kids[i];
+        int sz = val_tree_size(c, TA_HEAP_MIN_OBJECT, NULL);
+        char size[16], lab[96] = "";
+        heap_size_str(size, sz);
+        int cnk = 0;
+        const Val *ck = val_node_shape(NULL, c, &cnk, NULL);
+        if (ck != NULL && cnk > 0 && val_is_symbol(ck[0])) { /* 记录头 = 类型名 */
+            const char *nm = vm_symbol_name((VM *)vm, val_get_symbol(ck[0])); /* 只读 */
+            snprintf(lab, sizeof lab, "%s", nm ? nm : "?");
+        } else if (val_is_string(c)) {
+            HeapString *s = val_get_string(c);
+            snprintf(lab, sizeof lab, "%.40s (%d B)", s->data, s->len);
+        } else if (val_tag(c) == TAG_CLOS || val_tag(c) == TAG_CLOS_ID) {
+            const char *nm = vm_fn_name(vm, (int)val_closure_entry(c));
+            snprintf(lab, sizeof lab, "fn %ld %s", val_closure_entry(c), nm ? nm : "?");
+        } else if (val_is_int(c)) {
+            snprintf(lab, sizeof lab, "%lld", (long long)val_get_int(c));
+        }
+        fprintf(stderr, "tavm:   %*s[%d] %9s  %s\n", depth * 2, "", i, size, lab);
+        if (depth < 5 && ck != NULL && sz > (1 << 13))
+            sketch_children(vm, c, depth + 1, budget);
+    }
+}
+
 /* 「进不去的拷贝」的全部现场，两半各报各的（缺哪半就少哪行，不编）。 */
 void gc_copy_report(OomCopy copy) {
     if (copy.tree != NULL)
         copy_message_report(*copy.tree);
     if (copy.asker != NULL)
         copy_asker_report(copy.vm, copy.asker);
+    if (copy.tree != NULL && copy.vm != NULL && getenv("TA_COPY_SKETCH") != NULL) {
+        int budget = 90;
+        fprintf(stderr, "tavm:   sketch (TA_COPY_SKETCH=1; 90 行内，只展开 >8 KiB 的孩子):\n");
+        sketch_children((const VM *)copy.vm, *copy.tree, 1, &budget);
+        fflush(stderr);
+    }
 }

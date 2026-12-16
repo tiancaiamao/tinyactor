@@ -80,8 +80,12 @@ arena 属主不是当前运行 proc 的语境：隔离 die 需要跨线程 / 半
   `copy tree dedup: 275.1 KiB in 6726 objects (x100.3 repeat)`、
   `copy asked by pid 0 at server.start (fn 827) <- serve_acp_socket`。
   一眼定性：一份 275 KiB 的 deps 被 1004 个嵌套闭包各抓一份 ——
-  `val_deep_copy` 是树拷、不保共享 —— 于是乘成 31 MiB。这与「一坨
+    `val_deep_copy` 是树拷、不保共享 —— 于是乘成 31 MiB。这与「一坨
   31 MiB 的 payload」修法完全相反，而 `need` 那个数字分不出两者。
+  `TA_COPY_SKETCH=1` 再往下剖一层：按孩子列字节数 + 类型名（只展开
+  >8 KiB 的，90 行内），这才看得出 record 里**哪个字段**重 —— ai6 是
+  `RealDeps[1] CtlDeps 1.4 MiB`、`RealDeps[11] commands.Deps 1.4 MiB`
+  这种「ops 记录里又抓了整份 deps」的递归。默认关，报告要短。
 
 不需要 Go 那种按分配点采样的 heap profile：arena 是每 actor 私有有
 cap 的连续块 + 每对象自带 header，「谁炸的」cap 已指名 pid，「攥着
