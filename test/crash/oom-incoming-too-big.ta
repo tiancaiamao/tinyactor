@@ -1,0 +1,26 @@
+// 'oom 现场：spawn 时闭包要搬进子 arena 的树太大。
+//
+// 死的会是个刚 spawn 的空 arena actor（arena 0 KiB）—— arena walk 什么都
+// 走不出来，而它要搬的东西还在父堆里。于是现场只剩两行：fatal 行的 need
+// （这一次拷贝要多少字节）和 incoming message（这棵树多大、最大节点是什么）。
+// 这里 big 只有 16 KiB，但 Five(big, big, big, big, big) 让预估里它出现五次（尺寸
+// 按出现次数算，保守高估），80 KiB > 64 KiB 的 cap。
+// 这是 fatal（不是 'oom 隔离）：闭包拷贝没有「半边成功」的中间态。
+// 跑的时候给 TA_ACTOR_HEAP=64K（见 run_crash_tests.sh 的 (f4)）。
+
+type Five { Five(a, b, c, d, e) }
+
+fn pad(n) {
+  if n <= 1 { "x" } else { pad(n / 2) <> pad(n / 2) }
+}
+
+fn main() {
+  let big = pad(16 * 1024)
+  let held = Five(big, big, big, big, big)
+  let id = spawn(fn {
+    let _ = held
+    0
+  })
+  let _ = id
+  print("unreachable")
+}

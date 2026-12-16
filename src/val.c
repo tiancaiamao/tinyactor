@@ -395,8 +395,10 @@ int val_tree_size(Val root, int min_object, int *has_res) {
         Val v = work[--n];
         int nk, raw;
         const Val *kids = val_node_shape(NULL, v, &nk, &raw);
-        int size = (raw + 7) & ~7;
-        total += size < min_object ? min_object : size;
+        if (val_is_heap(v)) { /* 立即数就地进槽，不占拷贝的地 */
+            int size = (raw + 7) & ~7;
+            total += size < min_object ? min_object : size;
+        }
         if (has_res && val_tag(v) == TAG_RESOURCE)
             *has_res = 1;
         for (int i = nk - 1; i >= 0; i--)

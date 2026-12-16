@@ -199,6 +199,10 @@ int mbox_deliver(VM *vm, Proc *sender, Proc *target, Val msg) {
         target->mbox_frag_head = frag;
     target->mbox_frag_tail = frag;
     target->mbox_count++;
+    /* 邮箱字节记账（读者：'oom 报告，不加锁）。分片正文长度在 frag_copy 里
+     * 累到 frag->size，这里加上分片头部就是这条消息的全部场外 Malloc。 */
+    atomic_fetch_add_explicit(&target->mbox_bytes, (int64_t)(sizeof(MsgFragment) + frag->size),
+                              memory_order_relaxed);
     if (has_res) {
         /* 归属移交（§4）三处改写之二：fragment 里每个副本 + 发送方自己
          * 堆里的旧 header（第三处在 spawn 路径）。入队后、唤醒前，在同一
@@ -217,21 +221,33 @@ int mbox_deliver(VM *vm, Proc *sender, Proc *target, Val msg) {
     return 0;
 }
 
-/* 摘下邮箱头的 fragment（*调用方须已持 mbox_lock*）。三处摘头（pop /
- * pop_cfunc / recv_commit）共用这一份指针手术：漏改 tail 或漏减 count
- * 就是邮箱错乱，这种手术不该有第二份。 */
-MsgFragment *mbox_detach_head_locked(Proc *p) {
+/* 摘下邮箱第 idx 个 fragment（0 = 头；*调用方须已持 mbox_lock*）。三处
+ * 摘头（pop / pop_cfunc / recv_commit）共用这一份指针手术：漏改 tail /
+ * count / mbox_bytes 就是邮箱错乱，这种手术不该有第二份。 */
+MsgFragment *mbox_detach_locked(Proc *p, int idx) {
+    MsgFragment *prev = NULL;
     MsgFragment *frag = p->mbox_frag_head;
-    p->mbox_frag_head = frag->next;
-    if (!p->mbox_frag_head)
-        p->mbox_frag_tail = NULL;
+    for (int i = 0; i < idx && frag; i++) {
+        prev = frag;
+        frag = frag->next;
+    }
+    if (!frag)
+        return NULL; /* idx 越界（邮箱已不一致）：不动账，交给调用方 */
+    if (prev)
+        prev->next = frag->next;
+    else
+        p->mbox_frag_head = frag->next;
+    if (frag == p->mbox_frag_tail)
+        p->mbox_frag_tail = prev; /* prev==NULL：邮箱空了 */
     p->mbox_count--;
+    atomic_fetch_sub_explicit(&p->mbox_bytes, (int64_t)(sizeof(MsgFragment) + frag->size),
+                              memory_order_relaxed);
     return frag;
 }
 
 static MsgFragment *mbox_detach_head(Proc *p) {
     pthread_mutex_lock(&p->mbox_lock);
-    MsgFragment *frag = mbox_detach_head_locked(p);
+    MsgFragment *frag = mbox_detach_locked(p, 0);
     pthread_mutex_unlock(&p->mbox_lock);
     return frag;
 }
@@ -249,6 +265,7 @@ void mbox_drain(Proc *p) {
     }
     p->mbox_frag_head = p->mbox_frag_tail = NULL;
     p->mbox_count = 0;
+    atomic_store_explicit(&p->mbox_bytes, 0, memory_order_relaxed);
     pthread_mutex_unlock(&p->mbox_lock);
 }
 
@@ -260,7 +277,8 @@ Val mbox_pop(Proc *p) {
     /* The message may exceed the arena's free space, and the gate-closed
      * deep copy below cannot grow the arena — reserve first (gate is open
      * here, so growth is a safe collection). */
-    proc_reserve_heap(p, val_tree_size(frag->root, TA_HEAP_MIN_OBJECT, NULL));
+    OomCopy copy = {&frag->root, NULL, NULL}; /* sender 不在现场：分片只带值 */
+    proc_reserve_heap(p, val_tree_size(frag->root, TA_HEAP_MIN_OBJECT, NULL), copy);
     Val v = val_deep_copy(p, p, frag->root, NULL); /* 校验已在入队时做过（§4） */
     free(frag);
     return v;
@@ -365,6 +383,7 @@ Proc *proc_new(VM *vm) {
     p->mbox_frag_head = NULL;
     p->mbox_frag_tail = NULL;
     p->mbox_count = 0;
+    atomic_init(&p->mbox_bytes, 0);
     pthread_mutex_init(&p->mbox_lock, NULL);
 
     /* I/O wait state: no fd and no deadline until vm_watch_fd() sets one */
@@ -418,7 +437,8 @@ int proc_spawn_begin(VM *vm, Proc *parent, Val clos, Proc **out_np, Val *out_own
     proc_ensure_heap(np);
     /* 闭包整体深拷入子堆：子绝不持父堆指针（父可独立 GC/死）。
      * 先 reserve：新 arena 很小，关门拷贝不能增长它。 */
-    proc_reserve_heap(np, val_tree_size(clos, TA_HEAP_MIN_OBJECT, NULL));
+    OomCopy copy = {&clos, vm, parent};
+    proc_reserve_heap(np, val_tree_size(clos, TA_HEAP_MIN_OBJECT, NULL), copy);
     int res_err = 0;
     Val owned = val_deep_copy(parent, np, clos, &res_err);
     if (res_err) {
@@ -651,7 +671,8 @@ void proc_die(VM *vm, Proc *p, Val reason) {
      * here: reserve the walk's room, then close the gate for the whole walk.
      * (p's heap is freed a few lines below; the request, if any, is dropped
      * with it — no drain needed.) */
-    proc_reserve_heap(p, p->watcher_count * down_msg_heap_bytes(vm, reason));
+    OomCopy no_copy = {NULL, NULL, NULL}; /* down 消息是就地搭的，没有现成的树 */
+    proc_reserve_heap(p, p->watcher_count * down_msg_heap_bytes(vm, reason), no_copy);
     proc_gc_enter(p);
     for (int i = 0; i < p->watcher_count; i++) {
         int wid = p->watchers[i];
@@ -713,6 +734,9 @@ void proc_oom_finish(VM *vm, Proc *p) {
     int frames[64];
     int depth = vm_walk_stack(vm, p, frames, 64);
     crash_report_write(vm, p->pid, reason, frames, depth);
+    /* 现场报告：旧 arena 还活着才有得看（下面几行就 free 了）。'oom 的
+     * 「为什么」几乎总在「这个 actor 手里攥着什么」里 —— 见 gc.c。 */
+    gc_heap_report(p);
 
     /* 旧 arena 的遗产：归属资源逐个释放（proc_die 原本在 DOWN 广播后做
      * 这一步，顺序前提是 DOWN 构建会移动堆对象 —— 这里旧堆直接整个

@@ -314,7 +314,8 @@ int run_proc(VM *vm, Proc *p) {
     do {                                                                                           \
         if ((char *)(vsp - (n)) - (char *)p->mem < p->heap_ptr) {                                  \
             PUB_REGS();                                                                            \
-            ta_arena_fatal(p, "stack slot past the reserved frame — frame height under-counted");  \
+            ta_arena_fatal(p, "stack slot past the reserved frame — frame height under-counted",   \
+                           0);                                                                     \
         }                                                                                          \
     } while (0)
 #else

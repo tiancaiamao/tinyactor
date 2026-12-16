@@ -329,6 +329,11 @@ struct Proc {
     MsgFragment *mbox_frag_head; /* fragment list head */
     MsgFragment *mbox_frag_tail; /* fragment list tail */
     int mbox_count;              /* number of queued messages */
+    /* 排队消息的字节数（sizeof(MsgFragment) + 分片正文）。fragment 是堆外
+     * malloc，所以这是这个 actor 唯一一条不受 arena cap 约束的成长路径，
+     * 只有记账才看得见（'oom 报告 / 事后问「堆炸还是邮箱炸」）。写者都持
+     * mbox_lock，读者（'oom 报告，可能来自别的线程）不加锁 → atomic。 */
+    atomic_int_fast64_t mbox_bytes;
     pthread_mutex_t mbox_lock;
 
     /* selective-receive scan cursor: index of the next mailbox fragment
@@ -900,9 +905,10 @@ void proc_oom_finish(VM *vm, Proc *p);
  * 重复 payload / 无 proc 上下文），消息未入队、归属不动 —— 调用方把
  * 违规映射成进程隔离错误（cfunc_send），其余调用点消息无资源、不可达。 */
 int mbox_deliver(VM *vm, Proc *sender, Proc *target, Val msg);
-/* 摘下邮箱头 fragment 的指针手术本体，*调用方须已持 p->mbox_lock*。
- * 不加锁的摘头（mbox_pop / mbox_pop_cfunc）走 scheduler.c 内部包装。 */
-MsgFragment *mbox_detach_head_locked(Proc *p);
+/* 摘下邮箱第 idx 个 fragment（0 = 头）的指针手术本体 —— tail / count /
+ * mbox_bytes 的维护只此一份，*调用方须已持 p->mbox_lock*。不加锁的
+ * 摘头（mbox_pop / mbox_pop_cfunc）走 scheduler.c 内部包装。 */
+MsgFragment *mbox_detach_locked(Proc *p, int idx);
 /* 丢弃邮箱里未投递的 fragment（连同其中的资源）：proc_die / vm_free 用 */
 void mbox_drain(Proc *p);
 Val mbox_pop(Proc *p);
@@ -1138,6 +1144,22 @@ int gc_obj_size(void *obj);
  * place). Returns 0; running out of cap is fatal here — a callback result
  * that cannot fit is a genuine out-of-memory. */
 void gc_collect_converge(Proc *p, Val *extra_root);
+/* OOM 现场：线性扫一遍 arena，把「这个 actor 手里攥着什么」数到 stderr ——
+ * 按 HeapHeader->type 的字节/对象直方图 + 最大的几个对象。只读、不分配
+ * （崩溃现场不能再次分配）。arena 里是完整对象还是半成品取决于调用点：
+ * 只给「arena 静止且完整」的现场调（proc_oom_finish / ta_arena_fatal），
+ * 见 docs/oom-isolation-design.md。 */
+void gc_heap_report(Proc *p);
+
+/* 一次「进不去的拷贝」的现场：拷贝要进 arena 却失败了，那棵树还在父堆 /
+ * off-heap 分片里（arena 是空的，gc_heap_report 一无所获），而「是谁要的」
+ * 决定该去翻哪一行代码。两半都可缺：说得出多少报多少。 */
+typedef struct {
+    const Val *tree;   /* 拷不进来的那棵树；NULL = 说不清是什么 */
+    const VM *vm;      /* 走 asker 的栈帧用；asker 为 NULL 时不看 */
+    const Proc *asker; /* 要这次拷贝的 actor（父 actor / sender） */
+} OomCopy;
+void gc_copy_report(OomCopy copy);
 
 /* All static inline helpers (proc_push/pop/peek, proc_heap_alloc,
  * proc_arena_grow, val_as_pair/clos, etc.) live here: */
