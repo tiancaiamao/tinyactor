@@ -213,6 +213,18 @@ expected_pattern() {
   grep -m1 '^// expect: ' "$file" 2>/dev/null | sed 's/^\/\/ expect: //'
 }
 
+# log_read FILE — FILE with NUL bytes stripped.
+#
+# 程序输出可以带 NUL（TA 字符串是 char* + len，见 test/basic/string-escapes.ta），
+# 而 bash 变量是 C 字符串，装不下 NUL：4.3+ 每遇到一次就往 stderr 打一行
+# "warning: command substitution: ignored null byte in input"（#643）。噪声本身
+# 无害，但它常年挂在 gate 日志里，真出现「输出带 NUL」的回归时反而被忽略。
+# 所以凡是把**日志读进 shell 变量**的 $(...) 都走这里——字节仍原样留在 log
+# 文件里，被测程序的 NUL 语义不受影响，剥掉的只是 shell 的副本。
+log_read() {
+  LC_ALL=C tr -d '\000' < "$1"
+}
+
 # sanitizer_reports LOG -> print sanitizer report blocks (TSAN / ASAN /
 # UBSAN) verbatim, each capped in aggregate by SANITIZER_REPORT_MAX_LINES.
 # A block runs from its header (a `WARNING:|ERROR: <X>Sanitizer:` line or a
@@ -224,7 +236,7 @@ expected_pattern() {
 # log peppered with dozens of reports from flooding CI output.
 SANITIZER_REPORT_MAX_LINES="${SANITIZER_REPORT_MAX_LINES:-200}"
 sanitizer_reports() {
-  awk -v max_lines="$SANITIZER_REPORT_MAX_LINES" '
+  log_read "$1" | awk -v max_lines="$SANITIZER_REPORT_MAX_LINES" '
     { line[NR] = $0 }
     start == 0 && (/WARNING: [A-Za-z]*Sanitizer: / || /ERROR: [A-Za-z]*Sanitizer: / ||
                    /: runtime error: /) { start = NR }
@@ -237,7 +249,7 @@ sanitizer_reports() {
         printed++
       }
     }
-  ' "$1"
+  '
 }
 
 # print_fail_context LOG — the failure-scene printer shared by every
@@ -297,9 +309,9 @@ run_test() {
   done
 
   local elapsed=$((SECONDS - start))
-  local output=$(head -1 "$log")
+  local output=$(log_read "$log" | head -1)
   # 失败现场留痕：负例 FAIL 分支都拼上 log 头几行，CI 上才有得查
-  local log_head=$(head -6 "$log" | tr '\n' '|' | cut -c1-500)
+  local log_head=$(log_read "$log" | head -6 | tr '\n' '|' | cut -c1-500)
 
   # Output assertions for positive tests: `// expect: <pattern>` requires
   # the pattern to appear in the output (compiler warnings included);
@@ -319,8 +331,8 @@ run_test() {
     local accept_on accept_re expect_on pass_msg fail_msg fail_entry
     IFS=';' read -r _ accept_on accept_re expect_on pass_msg fail_msg fail_entry <<< "$neg_row"
     local accept_text="$output" expect_text="$output"
-    if [ "$accept_on" = log ]; then accept_text=$(cat "$log"); fi
-    if [ "$expect_on" = log ]; then expect_text=$(cat "$log"); fi
+    if [ "$accept_on" = log ]; then accept_text=$(log_read "$log"); fi
+    if [ "$expect_on" = log ]; then expect_text=$(log_read "$log"); fi
     if [ $exit_code -ne 0 ] && grep -qE "$accept_re" <<< "$accept_text"; then
       if [ -n "$expect_pat" ] && ! grep -qF "$expect_pat" <<< "$expect_text"; then
         echo -e "${RED}❌ FAIL${NC} (rejected but output missing: $expect_pat) (${elapsed}s)"
@@ -412,7 +424,7 @@ run_category() {
   pool_run "$jobs" "$out" run_test "${files[@]}"
 
   for i in "${!files[@]}"; do
-    verdict=$(cat "$out/$i.log")
+    verdict=$(log_read "$out/$i.log")
     printf '%s\n' "$verdict"
     TOTAL=$((TOTAL + 1))
     case "$verdict" in
