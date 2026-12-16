@@ -1,0 +1,50 @@
+// 'oom autopsy: the arena walk and the mailbox accounting both show up on
+// the crash report.
+//
+// A victim actor has its mailbox stuffed with ~1 KiB messages (off-heap
+// malloc fragments — the one growth path that escapes the arena cap), then
+// exhausts its own arena building a list. The 'oom line must report the
+// queued mailbox (msgs / KiB) and the arena walk must say what the arena
+// actually held (pairs, here) — the "what is this actor holding" answer the
+// crash report used to lack. The 200 flood messages stay queued: the victim
+// selects on "go", which main sends last, behind them.
+// expect: PASS
+
+import "tinyactor:lib/down"
+
+fn pad(n) {
+  if n <= 1 { "x" } else { pad(n / 2) <> pad(n / 2) }
+}
+
+fn eat(n, acc) {
+  if n <= 0 { acc } else { eat(n - 1, cons(n, acc)) }
+}
+
+fn flood(pid, chunk, n) {
+  if n > 0 {
+    send(pid, chunk)
+    flood(pid, chunk, n - 1)
+  }
+}
+
+fn main() {
+  let victim = spawn_monitor(fn {
+    receive {
+      "go" -> {
+        let _ = eat(100000000, nil)
+        0
+      }
+    }
+  })
+  let pid = tuple-ref(victim, 0)
+  let ref = tuple-ref(victim, 1)
+  flood(pid, pad(1024), 200)
+  send(pid, "go")
+  receive {
+    down.Down(r, _, reason) when r == ref ->
+      match reason {
+        down.Other("oom") -> print("oom isolated")
+        _ -> print("unexpected down")
+      }
+  }
+}

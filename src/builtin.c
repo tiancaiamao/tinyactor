@@ -136,22 +136,8 @@ Val cfunc_recv_commit(VM *vm, Proc *p, Val *a, int n) {
     (void)vm;
     (void)a;
     (void)n;
-    int target = p->peek_index - 1;
     pthread_mutex_lock(&p->mbox_lock);
-    MsgFragment *frag;
-    if (target == 0) {
-        frag = mbox_detach_head_locked(p); /* 顺带维护 tail / count */
-    } else {
-        MsgFragment *prev = p->mbox_frag_head;
-        for (int i = 0; i < target - 1; i++)
-            prev = prev->next;
-        frag = prev->next;
-        prev->next = frag->next;
-        if (frag == p->mbox_frag_tail)
-            p->mbox_frag_tail = prev;
-        p->mbox_count--;
-    }
-    free(frag);
+    free(mbox_detach_locked(p, p->peek_index - 1)); /* 顺带维护 tail/count/bytes */
     p->peek_index = 0;
     pthread_mutex_unlock(&p->mbox_lock);
     return val_nil();

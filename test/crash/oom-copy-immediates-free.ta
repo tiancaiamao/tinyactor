@@ -1,0 +1,24 @@
+// 立即数不占拷贝的地：闭包抓满立即数时，`need` 不该把它们按 16 B 一个算。
+// 修前每个立即数被算成 TA_HEAP_MIN_OBJECT（16 B），这棵树里 4096 个立即数
+// 就是 64 KiB 的空账 —— 一个真装得下的 spawn（50 KiB）会被 cap 误杀。ai6 的
+// `ai serve` 就因此凭空多算了 7.6 MiB。
+// 跑的时候给 TA_ACTOR_HEAP=96K（见 run_crash_tests.sh 的 (f5)）。
+
+type Node { Node(a, b, c, d, e, f, g, h) }
+
+fn lvl1() { Node(1, 1, 1, 1, 1, 1, 1, 1) }
+
+fn lvl2(x) { Node(x, x, x, x, x, x, x, x) }
+
+fn main() {
+  let held = lvl2(lvl2(lvl2(lvl1())))
+  let id = spawn(fn {
+    let _ = held
+    receive {
+      N -> 0
+    }
+  })
+  let _ = send(id, N)
+  print("ok")
+  0
+}
