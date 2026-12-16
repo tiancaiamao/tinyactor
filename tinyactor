@@ -273,11 +273,12 @@ prune_empty_parents() {
 # 时旧的那棵原样留着，跟「描述文件写错 = vendor/ 一个字节都不动」同一个态度。
 clone_tree() {
     local root="$1" tree="$2" url="$3" ref="$4"
-    local dir="$root/vendor/$tree" tmp commit want=""
+    local dir="$root/vendor/$tree" tmp commit want="" short_sha=""
     # deps 第三列直接写 40-hex commit sha = 钉死这一个 commit（#431）。
     case "$ref" in
         *[!0-9a-f]*) ;;
         ????????????????????????????????????????) want="$ref" ;;
+        ???????*) short_sha=1 ;;   # 7-39 位 hex = 写短的 sha，不是分支名（#592）
     esac
     # lock 命中（同一 url+ref 解析过的 commit）就用锁定的 sha：分支/tag 后来
     # 推进了也不跟 ——「这次构建用哪个 commit」只由 lock 回答，两台机器一致。
@@ -320,11 +321,22 @@ clone_tree() {
         fi
         commit="$want"
     elif [ -n "$ref" ]; then
-        git clone --quiet --depth 1 --single-branch --branch "$ref" "$url" "$tmp/repo" || {
+        # git 自己会说「远程分支 … 未发现」：短 sha 那里那句把人指去查上游分支，
+        # 而病根是 deps 第三列写短了。stderr 先收进文件 —— 这条路径上成功时原样
+        # 放出去，失败时按 ref 的形状决定说不说（见下）。
+        git clone --quiet --depth 1 --single-branch --branch "$ref" "$url" "$tmp/repo" 2>"$tmp/git.err" || {
+            if [ -z "$short_sha" ]; then
+                cat "$tmp/git.err" >&2
+            fi
             rm -rf "$tmp"
             echo "error: $tree: 取不到 ${url}（ref '${ref}'）" >&2
+            if [ -n "$short_sha" ]; then
+                echo "  ref '${ref}' 是不完整的 commit sha：deps 第三列要么写 40 位全 sha，要么写分支/tag 名" >&2
+            fi
             return 1
         }
+        cat "$tmp/git.err" >&2
+        rm -f "$tmp/git.err"
     else
         git clone --quiet --depth 1 --single-branch "$url" "$tmp/repo" || {
             rm -rf "$tmp"
