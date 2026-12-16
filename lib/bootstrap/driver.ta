@@ -60,20 +60,14 @@ fn reverse(lst) { rev_app(lst, nil) }
 
 // Parse source content with the TA tokenizer/parser.
 // 成功 ParseOk(forms)，失败 ParseBad(已定位的「path: 消息」)。
-// pub（7b-4）：CLI 半程复用同一验证链（check_syntax +
-// find_parse_error + check_toplevel_forms + 富位置报告），两条宿主路径
-// 对负例的拒绝口径由此同源——lisp 侧自造 parse 检查曾放行 10 个负例。
+// pub（7b-4）：CLI 半程复用同一验证链（check_syntax + parser.parse_program +
+// check_toplevel_forms + 富位置报告），两条宿主路径对负例的拒绝口径由此同源
+// ——lisp 侧自造 parse 检查曾放行 10 个负例。
 // parse 结果：成功带 form 表，失败带已定位的错误消息（不再用 (forms . err)
 // 点对——M8：异构点对改具名 ADT，为 cons 收紧铺路）。
 type ParseOut {
   ParseOk(forms : List(form.Form))
   ParseBad(msg : String)
-}
-
-// parser 内嵌的 (parse_error msg tokpos) 标记的深扫结果。
-type ParseMark {
-  NoMark
-  Mark(msg : String, at : Int)
 }
 
 pub fn parse_module_content(content, path, with_cov) -> ParseOut {
@@ -84,16 +78,20 @@ pub fn parse_module_content(content, path, with_cov) -> ParseOut {
   if null?(err) == false {
     ParseBad(str.concat(str.concat(path, ": "), err))
   } else {
-    // parser 的两个入口，都直接产 form.Form 树（本层不经过未类型化副本）。
-    let parsed_f = if with_cov == 1 {
-      parser.parse_forms_cov(toks, content, path)
+    // parser 的两个入口，都直接产 Parsed（树或第一条错误，本层不经过未类型化副本）。
+    let parsed = if with_cov == 1 {
+      parser.parse_program_cov(toks, content, path)
     } else {
-      parser.parse_forms(toks)
+      parser.parse_program(toks)
     }
-    match find_parse_error(parsed_f) {
-      Mark(msg, tokpos) ->
-      ParseBad(str.concat(str.concat(path, ": "), err_at(content, tok_off(toks, tokpos), msg, tok_text(toks, tokpos))))
-      NoMark -> {
+    match parsed {
+      parser.ParsedErr(e) ->
+      match e {
+        // 错误带外（issue #637）：位置由 driver 现算行列，与树无关。
+        parser.PErr(msg, tokpos) ->
+        ParseBad(str.concat(str.concat(path, ": "), err_at(content, tok_off(toks, tokpos), msg, tok_text(toks, tokpos))))
+      }
+      parser.ParsedOk(parsed_f) -> {
         // Top-level form check: bare expressions are silently ignored by the
         // typechecker, which used to turn garbage input into an empty no-op
         // program.
@@ -105,59 +103,6 @@ pub fn parse_module_content(content, path, with_cov) -> ParseOut {
         }
       }
     }
-  }
-}
-
-// find_parse_error(forms) -> Mark(msg, at) 或 NoMark（树干净）。
-// The parser embeds a (parse_error msg tokpos) marker form in the AST when
-// it rejects a user-written form (e.g. prefix (and ...) / (or ...)); tokpos
-// is the offending token index, used for the line/col in the message (see
-// mk_parse_error in parser.ta). The marker can land at any depth —
-// top-level, a function body, a let value, a match arm — so scan the whole
-// tree, and report the EARLIEST offence (min tokpos): recovery keeps
-// parsing after a marker, so a later slot can carry another marker, and
-// tree-walk order (params vs body) does not match source order.
-// 结构性保证（issue #619 评审）：标记身份用 parser.is_parse_error_marker
-// 的三段结构判据判定；不是标记的形状（含头是 'parse_error 的用户同名
-// 标识符与畸形碎片）一律继续往下扫，绝不提前返回 NoMark。
-fn find_parse_error(forms : List(form.Form)) -> ParseMark {
-  if null?(forms) {
-    NoMark
-  } else {
-    let f = car(forms)
-    let items = form.items(f)
-    let here = if parser.is_parse_error_marker(f) {
-      // (parse_error msg tokpos)：三段真列表，msg 是字符串原子、tokpos 是
-      // 整数原子（位置就是第三个元素；M3 之前它是点对尾
-      // (parse_error msg . tokpos)，退场后不用再猜 cdr 拿到什么）。
-      match form.nth(items, 1) {
-        form.FAtom(ast.CStr(msg)) -> Mark(msg, tokpos_at(form.nth(items, 2)))
-        _ -> NoMark
-      }
-    } else {
-      NoMark
-    }
-    earliest(here, earliest(find_parse_error(items), find_parse_error(cdr(forms))))
-  }
-}
-
-// earliest(a, b) — 两个扫描结果里 token 下标更靠前的那个；NoMark 让位。
-fn earliest(a : ParseMark, b : ParseMark) -> ParseMark {
-  match a {
-    NoMark -> b
-    Mark(_, at_a) ->
-    match b {
-      NoMark -> a
-      Mark(_, at_b) -> if at_a <= at_b { a } else { b }
-    }
-  }
-}
-
-// tokpos_at(f) — marker 第三个元素（token 下标）；形状不对 → 0（首 token）。
-fn tokpos_at(f : form.Form) -> Int {
-  match f {
-    form.FAtom(ast.CInt(n)) -> n
-    _ -> 0
   }
 }
 
@@ -3286,7 +3231,8 @@ fn compile_ta(src, out, cache_dir, emit_kl, emit_kl_dir, with_cov, verbose) {
     die("cannot read source file")
   }
   // parse 验证统一走 parse_module_content：check_syntax（tokenizer 级）+
-  // find_parse_error（AST 内嵌 marker 深扫）+ check_toplevel_forms
+  // parser.parse_program（解析错误带外：ParsedErr 里直接是第一条错）+
+  // check_toplevel_forms
   // （裸表达式 / import 缺名），错误串带 issue #66 富位置（line/col/near）。
   // 7b-4 实测：lisp 侧自造的 int?(ast) 检查放行了 10 个负例。
   let parsed = match parse_module_content(text, src, with_cov) {
