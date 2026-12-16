@@ -1250,7 +1250,7 @@ fn infer_untagged_ctor(name : Symbol, args : List(form.Form), env : List(EnvEntr
 // so a plain assq on `type Point { Point(x, y, z) }` answers "typedecl".
 // Constructor routing asks "is there a constructor named name?" — pick by
 // tag, not by shadowing order. nil also covers a name that is only a type.
-fn ctor_binding(name : Symbol, env : List(EnvEntry)) -> option.Option(EnvEntry) {
+pub fn ctor_binding(name : Symbol, env : List(EnvEntry)) -> option.Option(EnvEntry) {
   match env {
     nil -> option.None
     cons(e, rest) -> {
@@ -3789,7 +3789,7 @@ fn table_named(tables : List(VariantTable), cname : Symbol) -> option.Option(Var
 // Mirror of ctor_binding: `type Ctx { Ctx(...) }` puts a constructor of the
 // same name in the env too, and a plain lookup may hit that Ctor entry first
 // — keep walking for the typedecl instead of giving up (issue #406).
-fn typedecl_binding(name : Symbol, env : List(EnvEntry)) -> option.Option(EnvEntry) {
+pub fn typedecl_binding(name : Symbol, env : List(EnvEntry)) -> option.Option(EnvEntry) {
   match env {
     nil -> option.None
     cons(e, rest) -> {
@@ -5355,6 +5355,12 @@ pub fn prog_fslots(p : Prog) -> List(FSlot) { subst_fslots(prog_s(p)) }
 // 来，位置化通道照常拿全表。
 pub fn with_fslots(p : Prog, slots : List(FSlot)) -> Prog {
   Prog(prog_env(p), Subst(subst_buckets(prog_s(p)), subst_errors(prog_s(p)), slots), prog_counter(p))
+}
+
+// with_errors(p, errors) — 逐模块推断时把各模块的诊断按程序顺序并回一份
+// Prog（诊断仍是最新的在前，渲染次序与整程序一趟推断一致）。
+pub fn with_errors(p : Prog, errors : List(TcError)) -> Prog {
+  Prog(prog_env(p), Subst(subst_buckets(prog_s(p)), errors, subst_fslots(prog_s(p))), prog_counter(p))
 }
 
 // === 签名运输：字段读槽位 ⇄ form ===

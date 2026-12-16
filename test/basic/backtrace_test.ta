@@ -1,0 +1,26 @@
+// vm.backtrace(): the caller chain as a value, leaf..root.
+// Tail calls reuse frames (a/b/main earlier collapse); here the result is bound
+// so each frame survives -> "at c / at b / at a / at main", and the anonymous
+// entry frame is dropped (no "at ?").
+// expect: at a
+// expect-not: at ?
+import "tinyactor:lib/vm" as vm
+
+fn c() -> String {
+  vm.backtrace()
+}
+
+fn b() -> String {
+  let s = c()
+  s
+}
+
+fn a() -> String {
+  let s = b()
+  s
+}
+
+fn main() {
+  print(a())
+  0
+}

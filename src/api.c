@@ -812,8 +812,35 @@ static Val vm_prof_dump_fn(VM *vm, Proc *p, Val *args, int nargs) {
     return val_int(prof_dump_snapshot(vm, val_get_string(args[0])->data) ? 0 : -1);
 }
 
+/* vm.backtrace() -> String — the calling process's TA call stack, leaf..root,
+ * one "at <fn>\n" line per frame, capped at VM_BACKTRACE_MAX frames / 4 KiB.
+ * Empty string when the image never installed a walker (v1) or the process
+ * has no frames. Same frame graph the CRASH report and sampler use
+ * (vm_walk_stack + vm_fn_name); unlike those it is a *value* the caller can
+ * attach to an error instead of dying. */
+#define VM_BACKTRACE_MAX 64
+static Val vm_backtrace_fn(VM *vm, Proc *p, Val *args, int nargs) {
+    (void)args;
+    (void)nargs;
+    int frames[VM_BACKTRACE_MAX];
+    int depth = vm_walk_stack(vm, p, frames, VM_BACKTRACE_MAX);
+    char buf[4096];
+    int n = 0;
+    for (int i = 0; i < depth; i++) {
+        const char *name = vm_fn_name(vm, frames[i]);
+        if (!name || !*name)
+            continue; /* 匿名帧（entry 跳板）：对 error 栈是噪声，跳过 */
+        int k = snprintf(buf + n, sizeof buf - (size_t)n, "at %s\n", name);
+        if (k < 0 || (size_t)n + (size_t)k >= sizeof buf)
+            break; /* 超长：整帧丢弃，避免截断半行 */
+        n += k;
+    }
+    return val_string(p, buf, n);
+}
+
 static TaFunc vm_module_funcs[] = {{"time_ms", vm_time_ms_fn, 0},
                                    {"time_us", vm_time_us_fn, 0},
+                                   {"backtrace", vm_backtrace_fn, 0},
                                    {"get_arg", vm_get_arg_fn, 1},
                                    {"prof_dump", vm_prof_dump_fn, 1},
                                    {"cfunc_index", vm_cfunc_index_fn, 1},
@@ -826,4 +853,4 @@ static TaFunc vm_module_funcs[] = {{"time_ms", vm_time_ms_fn, 0},
                                    {"free_tok_vec", vm_free_tok_vec_fn, 1},
                                    {NULL, NULL, 0}};
 
-void vm_register_vm_module(VM *vm) { vm_register_module(vm, "vm", vm_module_funcs, 12); }
+void vm_register_vm_module(VM *vm) { vm_register_module(vm, "vm", vm_module_funcs, 13); }

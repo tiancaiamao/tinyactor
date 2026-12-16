@@ -7,9 +7,9 @@
 //
 // Cache entry layout (.build/modules/<name>-<key>.sig):
 //
-//   TASIG6 <srclen> <sighash>\n        — header line
+//   TASIG7 <srclen> <sighash>\n        — header line
 //
-// Version: TASIG6 (was TASIG5, was TASIG4, was TASIG3, was TASIG2, was TASIG1). Bumped when the serialized type
+// Version: TASIG7 (was TASIG6, was TASIG5, was TASIG4, was TASIG3, was TASIG2, was TASIG1). Bumped when the serialized type
 // representation changed incompatibly, so an entry frozen by an older
 // compiler is rejected on read rather than reused with stale types:
 //   TASIG2 — base type names went lowercase (int/bool/list) → uppercase;
@@ -24,6 +24,9 @@
 //   TASIG6 — the entry gained the unit's field-read slot table (typecheck
 //            fslot_forms): cache-hit units are not re-inferred, so their
 //            slots must ride in the entry (driver's expand_field_reads).
+//   TASIG7 — a `type` unit now exports its TypeDecl entry, not the same-named
+//            Ctor: per-module typecheck needs the variant table for cross-module
+//            exhaustiveness (a Ctor-only entry left match arms "partial").
 //   <srclen bytes: module source, verbatim>\n
 //   <exports s-expression>\n
 //
@@ -176,7 +179,7 @@ pub fn sig_load_entry(text, expect_source) {
     if str.length(text) < 8 {
       nil
     } else {
-      if str.substr(text, 0, 7) != "TASIG6 " {
+      if str.substr(text, 0, 7) != "TASIG7 " {
         nil
       } else {
         let nl = str.index_of(text, "\n")
@@ -278,7 +281,7 @@ pub fn sig_store(cachedir, name, key, source, etext, sighash) {
   if file.mkdir_p(cachedir) != 1 {
     0
   } else {
-    let header = str.concat("TASIG6 ",
+    let header = str.concat("TASIG7 ",
     str.concat(str.from_int(str.length(source)),
     str.concat(" ", str.concat(str.from_int(sighash), "\n"))))
     let body = str.concat(source, str.concat("\n", str.concat(etext, "\n")))
@@ -318,13 +321,39 @@ pub fn unit_bindings(ownforms, mod, env, acc) {
       def_binding(mod, name, env, rest)
     } else if form.is_sym(head, 'const) {
       def_binding(mod, form.sym_at(form.nth(items, 1)), env, rest)
+    } else if form.is_sym(head, 'type-sig) || form.is_sym(head, 'external_fn) {
+      // external_fn / 无定义的 type-sig 只有声明：整程序推断时它们在 forms
+      // 里，逐模块推断必须显式搬进 seed，否则引用侧报 has no export（#511）。
+      // 有 define 的 type-sig 是注解，其 Bind 已由 define 收进签名，再收一次
+      // 会让缓存条目里每个函数出现两遍（warm 路签名膨胀 2x）。
+      let name = form.sym_at(form.nth(items, 1))
+      if has_definition(ownforms, name) { rest } else { def_binding_val(name, env, rest) }
     } else if form.is_sym(head, 'type) {
       // 类型名本身也要进签名：'typedecl 条目是 match 穷尽性检查的索引。
       let name = form.sym_at(form.nth(items, 1))
-      ctor_bindings(form.items(form.nth(items, 2)), env,
-      def_binding_val(name, env, rest))
+      // (type Name params variants...) —— 构造器从第 4 项起；第 3 项是类型
+      // 参数表，旧代码误把它当变体表，导致所有构造器都没进 seed（#511）。
+      ctor_bindings(cdr(cdr(cdr(items))), env,
+      typedecl_binding_val(name, env, rest))
     } else {
       rest
+    }
+  }
+}
+
+// has_definition(forms, name) — type-sig 只是 define 的注解时不能再收一条
+// Bind：it 与 define 指向同一个 env 条目，重复收进签名会翻倍 exports 段。
+fn has_definition(forms, name) {
+  if null?(forms) {
+    false
+  } else {
+    let items = form.items(car(forms))
+    let head = form.nth(items, 0)
+    if form.is_sym(head, 'define) || form.is_sym(head, 'define_pub) {
+      let dname = form.sym_at(form.nth(form.items(form.nth(items, 1)), 0))
+      if dname == name { true } else { has_definition(cdr(forms), name) }
+    } else {
+      has_definition(cdr(forms), name)
     }
   }
 }
@@ -363,7 +392,16 @@ fn ctor_bindings(variants, env, acc) {
     } else {
       form.sym_at(head)
     }
-    ctor_bindings(cdr(variants), env, def_binding_val(cname, env, acc))
+    ctor_bindings(cdr(variants), env, ctor_binding_val(cname, env, acc))
+  }
+}
+
+// 构造器与类型名同名的模块里 env_find 先撞上 TypeDecl；签名必须按**种类**
+// 取 Ctor，否则跨模块 match 报 unknown constructor（#511）。
+fn ctor_binding_val(name, env, acc) {
+  match typecheck.ctor_binding(name, env) {
+    option.Some(e) -> cons(e, acc)
+    option.None -> acc
   }
 }
 
@@ -371,6 +409,15 @@ fn def_binding_val(name, env, acc) {
   let b = alist_assoc(name, env)
   if null?(b) == false { cons(b, acc) }
   else { acc }
+}
+
+// 类型名与构造子同名时 env_find 先撞上 Ctor；逐模块 seed 必须按种类取
+// TypeDecl，否则跨模块的 match 穷尽性检查看不到变体表（#511 warm cache）。
+fn typedecl_binding_val(name, env, acc) {
+  match typecheck.typedecl_binding(name, env) {
+    option.Some(e) -> cons(e, acc)
+    option.None -> acc
+  }
 }
 
 // unit_dep_names(ownforms, self, acc) — the module's direct non-builtin
