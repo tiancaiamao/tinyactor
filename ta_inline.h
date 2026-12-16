@@ -332,20 +332,31 @@ static inline int ta_arena_cap_env(void) {
     return value;
 }
 
+/* 'oom 统计行的唯一一份（fatal / 隔离 die 共用，字段不许漂移）。need =
+ * 触发这次竭尽的那次请求的字节数（0 = 该位点说不清是多少）—— 「一次 40
+ * MiB 的整块」和「第 2000 个 24 B 的 pair」是两种完全不同的病，光看
+ * arena 用量分不出来。 */
+static inline void ta_oom_report(Proc *p, const char *prefix, const char *what, int need) {
+    char needbuf[32] = "";
+    if (need > 0)
+        snprintf(needbuf, sizeof needbuf, ", need %d B", need);
+    fprintf(stderr,
+            "%sactor heap arena exhausted (%s) — pid %d: "
+            "arena %d KiB, heap %d KiB, stack %d B, mailbox %d msgs / %lld KiB%s, cap %d KiB. "
+            "Raise TA_ACTOR_HEAP (bytes) to give each actor a bigger arena.\n",
+            prefix, what, p->pid, p->mem_size / 1024, p->heap_ptr / 1024, -p->sp * (int)sizeof(Val),
+            p->mbox_count,
+            (long long)(atomic_load_explicit(&p->mbox_bytes, memory_order_relaxed) / 1024), needbuf,
+            ta_arena_cap_env() / 1024);
+    fflush(stderr);
+}
+
 /* Running out of arena is fatal, and loud. The alternative — handing back
  * a nil Val and letting the program continue on a half-built structure —
  * turns a resource bound into a wrong answer. Same principle as the
  * procs[] bound in proc_new (issue #129). */
-static inline void ta_arena_fatal(Proc *p, const char *what) {
-    fprintf(stderr,
-            "tavm: fatal: actor heap arena exhausted (%s) — pid %d: "
-            "arena %d KiB, heap %d KiB, stack %d B, mailbox %d msgs / %lld KiB, cap %d KiB. "
-            "Raise TA_ACTOR_HEAP (bytes) to give each actor a bigger arena.\n",
-            what, p->pid, p->mem_size / 1024, p->heap_ptr / 1024, -p->sp * (int)sizeof(Val),
-            p->mbox_count,
-            (long long)(atomic_load_explicit(&p->mbox_bytes, memory_order_relaxed) / 1024),
-            ta_arena_cap_env() / 1024);
-    fflush(stderr);
+static inline void ta_arena_fatal(Proc *p, const char *what, int need) {
+    ta_oom_report(p, "tavm: fatal: ", what, need);
     gc_heap_report(p); /* 现场还没动：arena 里攥着什么都数出来（只读） */
     abort();
 }
@@ -358,19 +369,11 @@ static inline void ta_arena_fatal(Proc *p, const char *what) {
  * abort 版（ta_arena_fatal）保留给 arena 属主不是当前运行 proc 的语境
  * （spawn 建帧、消息重排、callback 收敛）：那些点隔离 die 需要跨线程/
  * 半构造收场，另案处理。 */
-static inline void proc_oom_mark(Proc *p, const char *what) {
+static inline void proc_oom_mark(Proc *p, const char *what, int need) {
     if (p->oom_dying)
         return;
     p->oom_dying = 1;
-    fprintf(stderr,
-            "tavm: actor heap arena exhausted (%s) — pid %d: "
-            "arena %d KiB, heap %d KiB, stack %d B, mailbox %d msgs / %lld KiB, cap %d KiB. "
-            "Raise TA_ACTOR_HEAP (bytes) to give each actor a bigger arena.\n",
-            what, p->pid, p->mem_size / 1024, p->heap_ptr / 1024, -p->sp * (int)sizeof(Val),
-            p->mbox_count,
-            (long long)(atomic_load_explicit(&p->mbox_bytes, memory_order_relaxed) / 1024),
-            ta_arena_cap_env() / 1024);
-    fflush(stderr);
+    ta_oom_report(p, "tavm: ", what, need);
 }
 
 /* Reserve `need` usable bytes (excluding the chunk slice) below the stack
@@ -460,7 +463,8 @@ static inline void proc_push(Proc *p, Val v) {
          * cannot move once it holds an object. All that is left is to
          * reserve more room while the heap is still empty. */
         if (proc_arena_grow(p, (1 - p->sp) * (int)sizeof(Val)) != 0)
-            ta_arena_fatal(p, "stack and heap meet before the new frame fits");
+            ta_arena_fatal(p, "stack and heap meet before the new frame fits",
+                           (1 - p->sp) * (int)sizeof(Val));
         /* The slot moves with the arena's new top: recompute off against the
          * new mem_size. Nothing to re-check — a successful grow leaves
          * heap_ptr back at 0 with mem_size large enough for this slot. */
@@ -515,14 +519,18 @@ static inline int proc_stack_reserve(Proc *p, int lo_idx, int isolated) {
         if (proc_arena_grow(p, (1 - lo_idx) * (int)sizeof(Val)) != 0 &&
             gc_collect(p, (1 - lo_idx) * (int)sizeof(Val)) != 0) {
             if (!isolated)
-                ta_arena_fatal(p, "stack and heap meet before the new frame fits");
-            proc_oom_mark(p, "stack and heap meet before the new frame fits");
+                ta_arena_fatal(p, "stack and heap meet before the new frame fits",
+                               (1 - lo_idx) * (int)sizeof(Val));
+            proc_oom_mark(p, "stack and heap meet before the new frame fits",
+                          (1 - lo_idx) * (int)sizeof(Val));
             return -1;
         }
         if (p->mem_size + lo_idx * (int)sizeof(Val) < p->heap_ptr) {
             if (!isolated)
-                ta_arena_fatal(p, "stack and heap meet before the new frame fits");
-            proc_oom_mark(p, "stack and heap meet before the new frame fits");
+                ta_arena_fatal(p, "stack and heap meet before the new frame fits",
+                               (1 - lo_idx) * (int)sizeof(Val));
+            proc_oom_mark(p, "stack and heap meet before the new frame fits",
+                          (1 - lo_idx) * (int)sizeof(Val));
             return -1;
         }
     }
@@ -900,8 +908,10 @@ __attribute__((always_inline)) static inline const Val *val_node_shape(void *dst
  * cannot grow the arena (its worklist holds unrooted Vals), so the room
  * must exist beforehand. The gate must be open here: growth is a
  * collection rooted at the TA stack (or a plain reservation while the
- * heap is empty). */
-static inline void proc_reserve_heap(Proc *p, int bytes) {
+ * heap is empty). `incoming` 是这次要拷进来的那棵树（可 NULL）：拿不到
+ * 空间时它还在分片里，就地报一下它是什么 —— 空 arena 的死者自己什么都
+ * 没有（gc_message_report）。 */
+static inline void proc_reserve_heap(Proc *p, int bytes, const Val *incoming) {
     if (p->mem_size - p->heap_ptr + proc_stack_lo(p) * (int)sizeof(Val) >=
         bytes + TA_HEAP_FIT_SLACK)
         return;
@@ -912,10 +922,15 @@ static inline void proc_reserve_heap(Proc *p, int bytes) {
          * with the stack. Floor-aware: the copy must also clear the deepest
          * reserved frame. */
         int stack_bytes = -proc_stack_lo(p) * (int)sizeof(Val);
-        if (proc_arena_grow(p, p->heap_ptr + stack_bytes + bytes + TA_STACK_HEADROOM) != 0)
-            ta_arena_fatal(p, "cannot reserve arena room for an incoming copy");
+        if (proc_arena_grow(p, p->heap_ptr + stack_bytes + bytes + TA_STACK_HEADROOM) != 0) {
+            if (incoming != NULL)
+                gc_message_report(*incoming);
+            ta_arena_fatal(p, "cannot reserve arena room for an incoming copy", bytes);
+        }
     } else if (gc_collect(p, bytes + TA_STACK_HEADROOM) != 0) {
-        ta_arena_fatal(p, "incoming data does not fit: heap + stack exceed the arena");
+        if (incoming != NULL)
+            gc_message_report(*incoming);
+        ta_arena_fatal(p, "incoming data does not fit: heap + stack exceed the arena", bytes);
     }
 }
 
@@ -1043,7 +1058,7 @@ static inline void *proc_heap_alloc(Proc *p, int size) {
     if (p->ccall != NULL && !p->ccall->converge) {
         void *obj = callback_arena_alloc(p->ccall, size);
         if (obj == NULL)
-            ta_arena_fatal(p, "out of memory allocating a callback chunk");
+            ta_arena_fatal(p, "out of memory allocating a callback chunk", size);
         return obj;
     }
 
@@ -1081,18 +1096,18 @@ static inline void *proc_heap_alloc(Proc *p, int size) {
          * check itself from stranding the pushes that follow it (#232: a
          * deep copy that exactly fit was then consumed by a push). */
         if (p->gc_gate != 0)
-            ta_arena_fatal(p, "allocation inside a closed GC gate");
+            ta_arena_fatal(p, "allocation inside a closed GC gate", size);
         if (p->oom_dying || gc_collect(p, size + TA_STACK_HEADROOM) != 0) {
             /* Arena 竭尽（'oom 隔离 die）：标记后仍返回可写内存 —— 调用方
              * 的写 header/payload 纪律不变；产出的 Val 不会被解释器消费
              * （RELOAD_REGS 的 oom 检查先触发）。已标记后跳过 gc_collect：
              * 栈上已有指向 scratch 的 Val，realloc 会使其悬垂，任何一次
              * 意外成功的移动收集都会扫到它 —— 直到 die 前一律不再收集。 */
-            proc_oom_mark(p, "allocation does not fit: heap + stack exceed the arena");
+            proc_oom_mark(p, "allocation does not fit: heap + stack exceed the arena", size);
             if (p->oom_scratch_cap < size) {
                 void *grown = realloc(p->oom_scratch, (size_t)size);
                 if (grown == NULL)
-                    ta_arena_fatal(p, "system malloc failed during actor OOM");
+                    ta_arena_fatal(p, "system malloc failed during actor OOM", size);
                 p->oom_scratch = grown;
                 p->oom_scratch_cap = size;
             }

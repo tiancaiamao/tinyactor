@@ -314,7 +314,22 @@ run_crash_tests() {
      grep -qF "oom isolated" "$CRASH_OUTLOG"; then
     crash_ok
   else
-    crash_fail "expected rc=0 plus a 'oom report with mailbox bytes and an arena walk"
+        crash_fail "expected rc=0 plus a 'oom report with mailbox bytes and an arena walk"
+  fi
+
+  # ---------------------------------------------------------------
+  # (f4) 'oom 现场 #2 — 一次进不去的拷贝：死的是刚 spawn 的空 arena actor，
+  #      arena walk 无从下手（assert_stderr_lacks 就是这条契约），能说的是
+  #      分片里那棵树本身：need + incoming message。见
+  #      test/crash/oom-incoming-too-big.ta 的注释。
+  # ---------------------------------------------------------------
+  run_crash_case "oom-incoming-too-big" "$crash_dir/oom-incoming-too-big.ta" 134 "TA_ACTOR_HEAP=64K"
+      if assert_exit && assert_stderr_has "actor heap arena exhausted" \
+     "cannot reserve arena room for an incoming copy" "need " "cap 64 KiB" \
+     "incoming message:" "largest: string" && assert_stderr_lacks "arena walk:"; then
+    crash_ok
+  else
+    crash_fail "expected rc=134 plus a fatality naming the incoming message (need + its tree)"
   fi
 
   # ---------------------------------------------------------------

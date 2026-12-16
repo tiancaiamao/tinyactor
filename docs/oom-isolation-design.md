@@ -65,6 +65,16 @@ arena 属主不是当前运行 proc 的语境：隔离 die 需要跨线程 / 半
 - **邮箱记账**（`Proc.mbox_bytes`）：邮箱 fragment 是堆外 malloc，是
   唯一不受 arena cap 约束的成长路径，不记账就永远看不见。'oom 统计行
   现在带 `mailbox N msgs / M KiB`。
+- **need**（统计行的 `need N B`）：触发这次竭尽的那一次请求有多少
+  字节。`arena 40 KiB` 分不出「一次 40 MiB 的整块」和「第 2000 个
+  24 B 的 pair」，这一个数就能 —— 位点说不清是多少时（越界断言一类）
+  就不报，不编一个数出来。
+- **incoming message**（`gc_message_report`）：一次「进不去的拷贝」死
+  者是刚 spawn 的空 arena actor，arena walk 无从下手 —— 要搬的那棵
+  树还在堆外的分片里。就地量一遍它：总量 + 对象数 + 最大的那个
+  字符串/bytes + 正文前缀。实测价值：`ai serve` 起手一 spawn 就往新
+  actor 塞 38.9 MiB / 1,171,562 个对象的天量数据结构，光看
+  `arena 0 KiB` 无从得知，这两行直接指名。
 
 不需要 Go 那种按分配点采样的 heap profile：arena 是每 actor 私有有
 cap 的连续块 + 每对象自带 header，「谁炸的」cap 已指名 pid，「攥着
@@ -78,5 +88,7 @@ cap 的连续块 + 每对象自带 header，「谁炸的」cap 已指名 pid，�
 `arena-oversized.ta`（单对象超 cap，走收敛位点 → rc 1）、
 `actor-oom-isolation.ta`（子 actor 撑爆，main + survivor 存活收 DOWN →
 rc 0）、`oom-with-mailbox.ta`（邮箱塞满 200 条 1 KiB 再撑爆堆 →
-报告同时给邮箱字节与 arena 直方图 → rc 0）。语义变化：前两者的期望从
+报告同时给邮箱字节与 arena 直方图 → rc 0）、`oom-incoming-too-big.ta`
+（spawn 的闭包预估超 cap → 空 arena 死者报 need + incoming message，
+没有 arena walk → rc 134）。语义变化：前两者的期望从
 abort(134) 改为 'oom crash。

@@ -1150,6 +1150,7 @@ void gc_collect_converge(Proc *p, Val *extra_root);
  * 只给「arena 静止且完整」的现场调（proc_oom_finish / ta_arena_fatal），
  * 见 docs/oom-isolation-design.md。 */
 void gc_heap_report(Proc *p);
+void gc_message_report(Val root);
 
 /* All static inline helpers (proc_push/pop/peek, proc_heap_alloc,
  * proc_arena_grow, val_as_pair/clos, etc.) live here: */

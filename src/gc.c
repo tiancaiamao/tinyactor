@@ -55,7 +55,7 @@ static void *gc_copy_obj(Proc *p, void *obj) {
      * internal invariant — a violation means the bound was wrong, which is
      * a bug to fix, not a condition to handle. */
     if (p->gc_to_size + sz > p->gc_to_cap + p->sp * (int)sizeof(Val))
-        ta_arena_fatal(p, "live set does not fit below the stack during collection");
+        ta_arena_fatal(p, "live set does not fit below the stack during collection", sz);
     void *new_obj = p->gc_to + p->gc_to_size;
     memcpy(new_obj, obj, sz);
     p->gc_to_size += sz;
@@ -140,7 +140,8 @@ void gc_collect_converge(Proc *p, Val *extra_root) {
         /* 竭尽不收场：标记 'oom（幂等），失败发生在拷贝前的 sizing 阶段，
          * chunk 与结果 Val 原样未动 —— do_ccall 检查 oom_dying 后走 cfunc
          * die 收口（结果丢弃，callback_arena_release 已由调用方完成）。 */
-        proc_oom_mark(p, "callback result does not fit: heap + stack exceed the arena");
+        proc_oom_mark(p, "callback result does not fit: heap + stack exceed the arena",
+                      p->ccall->total);
 }
 
 static int gc_collect_internal(Proc *p, int extra_room, Val *extra_root) {
@@ -175,12 +176,12 @@ static int gc_collect_internal(Proc *p, int extra_room, Val *extra_root) {
     if (p->gc_to == NULL) {
         p->gc_to = calloc(1, want);
         if (p->gc_to == NULL)
-            ta_arena_fatal(p, "cannot reserve the collection semispace");
+            ta_arena_fatal(p, "cannot reserve the collection semispace", want);
         p->gc_to_cap = want;
     } else if (p->gc_to_cap < want) {
         uint8_t *grown = realloc(p->gc_to, want);
         if (grown == NULL)
-            ta_arena_fatal(p, "cannot reserve the collection semispace");
+            ta_arena_fatal(p, "cannot reserve the collection semispace", want);
         p->gc_to = grown;
         p->gc_to_cap = want;
     }
@@ -372,6 +373,50 @@ void gc_heap_report(Proc *p) {
             heap_preview(preview, (const char *)((HeapBytes *)h)->data, ((HeapBytes *)h)->len);
         fprintf(stderr, "tavm:     largest: %-8s %7d B%s%s%s\n", heap_type_name(h->type), top_sz[i],
                 preview[0] ? " \"" : "", preview, preview[0] ? "\"" : "");
+    }
+    fflush(stderr);
+}
+
+/* 「一次进不去的大拷贝」现场：死者是空 arena 的 actor，gc_heap_report 走
+ * 不出任何东西，而消息本体还在 off-heap 的分片里（投递成功才拷进 arena）。
+ * 就地量一遍这棵树：总量 + 最大的那个节点 + 正文预览 —— 「一坨 40 MiB 的
+ * payload」和「第 2000 个 24 B 的 pair」是两种病，`need` 那个数字独自分不
+ * 出来。同一个尺寸公式（val_node_shape），只多一份打印。 */
+void gc_message_report(Val root) {
+    Val *work = NULL;
+    int n = 0, cap = 0, total = 0, objs = 0, best_sz = 0;
+    Val best = 0;
+
+    TA_PUSH(work, n, cap, root);
+    while (n > 0) {
+        Val v = work[--n];
+        int nk = 0, raw = 0;
+        const Val *kids = val_node_shape(NULL, v, &nk, &raw);
+        int sz = (raw + 7) & ~7;
+        total += sz < TA_HEAP_MIN_OBJECT ? TA_HEAP_MIN_OBJECT : sz;
+        objs++;
+        if (raw > best_sz && (val_tag(v) == TAG_STRING || val_tag(v) == TAG_BYTES)) {
+            best_sz = raw;
+            best = v;
+        }
+        for (int i = nk - 1; i >= 0; i--)
+            TA_PUSH(work, n, cap, kids[i]);
+    }
+    free(work);
+
+    char size[16];
+    heap_size_str(size, total);
+    fprintf(stderr, "tavm:   incoming message: %s in %d objects%s", size, objs,
+            best_sz > 0 ? ", largest: " : "\n");
+    if (best_sz > 0) {
+        const HeapHeader *h = val_heap_ptr(best);
+        char preview[HEAP_REPORT_PREVIEW + 1];
+        heap_preview(preview,
+                     h->type == HEAP_STRING ? ((const HeapString *)h)->data
+                                            : (const char *)((const HeapBytes *)h)->data,
+                     h->type == HEAP_STRING ? ((const HeapString *)h)->len
+                                            : ((const HeapBytes *)h)->len);
+        fprintf(stderr, "%-8s %7d B \"%s\"\n", heap_type_name(h->type), best_sz, preview);
     }
     fflush(stderr);
 }
