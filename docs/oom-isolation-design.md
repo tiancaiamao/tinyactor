@@ -74,7 +74,7 @@ arena 属主不是当前运行 proc 的语境：隔离 die 需要跨线程 / 半
   下手 —— 要搬的那棵树还在父堆 / 堆外的分片里。就地量一遍它：总量 +
   类型分布、去重后还剩多少、最大的那个字符串/bytes + 正文前缀、以及
   **谁要的这次拷贝**（要方的 TA 栈帧，格式同 CRASH 报告）。
-  实测价值（`ai serve` 起手一 spawn 就搬 38.9 MiB / 1.17M 对象）：光看
+  实测价值（`ai serve` 起手一 spawn 就搬 31.1 MiB / 674k 堆对象）：光看
   `arena 0 KiB` 无从得知，这四行直接点名 —— `copy tree: 31.1 MiB in
   674532 objects (string 418892, pair 136633, tuple 118003, clos 1004)`、
   `copy tree dedup: 275.1 KiB in 6726 objects (x100.3 repeat)`、
