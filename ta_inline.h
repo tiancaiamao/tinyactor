@@ -908,10 +908,10 @@ __attribute__((always_inline)) static inline const Val *val_node_shape(void *dst
  * cannot grow the arena (its worklist holds unrooted Vals), so the room
  * must exist beforehand. The gate must be open here: growth is a
  * collection rooted at the TA stack (or a plain reservation while the
- * heap is empty). `incoming` 是这次要拷进来的那棵树（可 NULL）：拿不到
- * 空间时它还在分片里，就地报一下它是什么 —— 空 arena 的死者自己什么都
- * 没有（gc_message_report）。 */
-static inline void proc_reserve_heap(Proc *p, int bytes, const Val *incoming) {
+ * heap is empty). `copy` 是这次拷贝的现场（那棵树还在父堆/分片里 + 谁要
+ * 的，两半都可缺）：拿不到空间时就地报出来 —— 空 arena 的死者自己什么都
+ * 没有（gc_copy_report）。 */
+static inline void proc_reserve_heap(Proc *p, int bytes, OomCopy copy) {
     if (p->mem_size - p->heap_ptr + proc_stack_lo(p) * (int)sizeof(Val) >=
         bytes + TA_HEAP_FIT_SLACK)
         return;
@@ -923,13 +923,11 @@ static inline void proc_reserve_heap(Proc *p, int bytes, const Val *incoming) {
          * reserved frame. */
         int stack_bytes = -proc_stack_lo(p) * (int)sizeof(Val);
         if (proc_arena_grow(p, p->heap_ptr + stack_bytes + bytes + TA_STACK_HEADROOM) != 0) {
-            if (incoming != NULL)
-                gc_message_report(*incoming);
+            gc_copy_report(copy);
             ta_arena_fatal(p, "cannot reserve arena room for an incoming copy", bytes);
         }
     } else if (gc_collect(p, bytes + TA_STACK_HEADROOM) != 0) {
-        if (incoming != NULL)
-            gc_message_report(*incoming);
+        gc_copy_report(copy);
         ta_arena_fatal(p, "incoming data does not fit: heap + stack exceed the arena", bytes);
     }
 }

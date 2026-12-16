@@ -277,7 +277,8 @@ Val mbox_pop(Proc *p) {
     /* The message may exceed the arena's free space, and the gate-closed
      * deep copy below cannot grow the arena — reserve first (gate is open
      * here, so growth is a safe collection). */
-    proc_reserve_heap(p, val_tree_size(frag->root, TA_HEAP_MIN_OBJECT, NULL), &frag->root);
+    OomCopy copy = {&frag->root, NULL, NULL}; /* sender 不在现场：分片只带值 */
+    proc_reserve_heap(p, val_tree_size(frag->root, TA_HEAP_MIN_OBJECT, NULL), copy);
     Val v = val_deep_copy(p, p, frag->root, NULL); /* 校验已在入队时做过（§4） */
     free(frag);
     return v;
@@ -436,7 +437,8 @@ int proc_spawn_begin(VM *vm, Proc *parent, Val clos, Proc **out_np, Val *out_own
     proc_ensure_heap(np);
     /* 闭包整体深拷入子堆：子绝不持父堆指针（父可独立 GC/死）。
      * 先 reserve：新 arena 很小，关门拷贝不能增长它。 */
-    proc_reserve_heap(np, val_tree_size(clos, TA_HEAP_MIN_OBJECT, NULL), &clos);
+    OomCopy copy = {&clos, vm, parent};
+    proc_reserve_heap(np, val_tree_size(clos, TA_HEAP_MIN_OBJECT, NULL), copy);
     int res_err = 0;
     Val owned = val_deep_copy(parent, np, clos, &res_err);
     if (res_err) {
@@ -669,7 +671,8 @@ void proc_die(VM *vm, Proc *p, Val reason) {
      * here: reserve the walk's room, then close the gate for the whole walk.
      * (p's heap is freed a few lines below; the request, if any, is dropped
      * with it — no drain needed.) */
-    proc_reserve_heap(p, p->watcher_count * down_msg_heap_bytes(vm, reason), NULL);
+    OomCopy no_copy = {NULL, NULL, NULL}; /* down 消息是就地搭的，没有现成的树 */
+    proc_reserve_heap(p, p->watcher_count * down_msg_heap_bytes(vm, reason), no_copy);
     proc_gc_enter(p);
     for (int i = 0; i < p->watcher_count; i++) {
         int wid = p->watchers[i];

@@ -1150,7 +1150,16 @@ void gc_collect_converge(Proc *p, Val *extra_root);
  * 只给「arena 静止且完整」的现场调（proc_oom_finish / ta_arena_fatal），
  * 见 docs/oom-isolation-design.md。 */
 void gc_heap_report(Proc *p);
-void gc_message_report(Val root);
+
+/* 一次「进不去的拷贝」的现场：拷贝要进 arena 却失败了，那棵树还在父堆 /
+ * off-heap 分片里（arena 是空的，gc_heap_report 一无所获），而「是谁要的」
+ * 决定该去翻哪一行代码。两半都可缺：说得出多少报多少。 */
+typedef struct {
+    const Val *tree;   /* 拷不进来的那棵树；NULL = 说不清是什么 */
+    const VM *vm;      /* 走 asker 的栈帧用；asker 为 NULL 时不看 */
+    const Proc *asker; /* 要这次拷贝的 actor（父 actor / sender） */
+} OomCopy;
+void gc_copy_report(OomCopy copy);
 
 /* All static inline helpers (proc_push/pop/peek, proc_heap_alloc,
  * proc_arena_grow, val_as_pair/clos, etc.) live here: */

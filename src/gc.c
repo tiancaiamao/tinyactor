@@ -378,13 +378,53 @@ void gc_heap_report(Proc *p) {
 }
 
 /* 「一次进不去的大拷贝」现场：死者是空 arena 的 actor，gc_heap_report 走
- * 不出任何东西，而消息本体还在 off-heap 的分片里（投递成功才拷进 arena）。
- * 就地量一遍这棵树：总量 + 最大的那个节点 + 正文预览 —— 「一坨 40 MiB 的
- * payload」和「第 2000 个 24 B 的 pair」是两种病，`need` 那个数字独自分不
- * 出来。同一个尺寸公式（val_node_shape），只多一份打印。 */
-void gc_message_report(Val root) {
+ * 不出任何东西，而那棵树还在父堆 / off-heap 分片里（拷贝成功才进 arena）。
+ * 就地量一遍它：总量 + 对象数 + 类型分布 + 最大的那个字符串/bytes + 正文
+ * 前缀 —— 「一坨 40 MiB 的 payload」和「第 2000 个 24 B 的 pair」是两种
+ * 病，`need` 那个数字独自分不出来。尺寸公式同一个（val_node_shape）。 */
+#define COPY_REPORT_TAGS 7 /* pair/clos/string/bytes/resource/tuple/imm */
+
+static int copy_tag_slot(Val v) {
+    switch (val_tag(v)) {
+    case TAG_PAIR:
+        return 0;
+    case TAG_CLOS:
+        return 1;
+    case TAG_STRING:
+        return 2;
+    case TAG_BYTES:
+        return 3;
+    case TAG_RESOURCE:
+        return 4;
+    case TAG_TUPLE:
+        return 5;
+    default:
+        return COPY_REPORT_TAGS - 1; /* 立即数（int/float/nil/symbol/fnid…） */
+    }
+}
+
+/* 对象地址 → 去重排序的键。DAG 共享 / 同一个值被 N 个闭包各抓一份，在
+ * 预估里就计成 N 份（val_deep_copy 是树拷，不保共享）—— 「一坨 39 MiB
+ * 的 payload」和「一份 4 MiB 的 deps 被 10 个闭包各抓一份」修法完全相反，
+ * 总量那个数分不出它们，去重后的节点数才行。 */
+typedef struct {
+    uintptr_t key;
+    int sz;
+} CopyNode;
+
+static int copy_node_cmp(const void *a, const void *b) {
+    uintptr_t x = ((const CopyNode *)a)->key, y = ((const CopyNode *)b)->key;
+    return x < y ? -1 : x > y;
+}
+
+static void copy_message_report(Val root) {
+    static const char *const names[COPY_REPORT_TAGS] = {"pair", "clos",  "string", "bytes",
+                                                        "res",  "tuple", "imm"};
     Val *work = NULL;
+    CopyNode *nodes = NULL;
     int n = 0, cap = 0, total = 0, objs = 0, best_sz = 0;
+    int node_count = 0, node_cap = 0;
+    int counts[COPY_REPORT_TAGS] = {0};
     Val best = 0;
 
     TA_PUSH(work, n, cap, root);
@@ -392,12 +432,17 @@ void gc_message_report(Val root) {
         Val v = work[--n];
         int nk = 0, raw = 0;
         const Val *kids = val_node_shape(NULL, v, &nk, &raw);
-        int sz = (raw + 7) & ~7;
-        total += sz < TA_HEAP_MIN_OBJECT ? TA_HEAP_MIN_OBJECT : sz;
-        objs++;
-        if (raw > best_sz && (val_tag(v) == TAG_STRING || val_tag(v) == TAG_BYTES)) {
-            best_sz = raw;
-            best = v;
+        counts[copy_tag_slot(v)]++;
+        if (val_is_heap(v)) { /* 与 val_tree_size 同一套账：立即数不占拷贝的地 */
+            int sz = (raw + 7) & ~7;
+            sz = sz < TA_HEAP_MIN_OBJECT ? TA_HEAP_MIN_OBJECT : sz;
+            total += sz;
+            objs++;
+            TA_PUSH(nodes, node_count, node_cap, ((CopyNode){(uintptr_t)val_heap_ptr(v), sz}));
+            if (raw > best_sz && (val_tag(v) == TAG_STRING || val_tag(v) == TAG_BYTES)) {
+                best_sz = raw;
+                best = v;
+            }
         }
         for (int i = nk - 1; i >= 0; i--)
             TA_PUSH(work, n, cap, kids[i]);
@@ -406,8 +451,35 @@ void gc_message_report(Val root) {
 
     char size[16];
     heap_size_str(size, total);
-    fprintf(stderr, "tavm:   incoming message: %s in %d objects%s", size, objs,
-            best_sz > 0 ? ", largest: " : "\n");
+    fprintf(stderr, "tavm:   copy tree: %s in %d objects (", size, objs);
+    for (int row = 0, first = 1; row < COPY_REPORT_TAGS - 1; row++) {
+        int pick = -1;
+        for (int i = 0; i < COPY_REPORT_TAGS - 1; i++)
+            if (counts[i] > 0 && (pick < 0 || counts[i] > counts[pick]))
+                pick = i;
+        if (pick < 0)
+            break;
+        fprintf(stderr, "%s%s %d", first ? "" : ", ", names[pick], counts[pick]);
+        first = 0;
+        counts[pick] = 0; /* 已报，抹掉让下一轮选下一个 */
+    }
+    fprintf(stderr, "), %d immediates\n", counts[COPY_REPORT_TAGS - 1]);
+
+    qsort(nodes, (size_t)node_count, sizeof *nodes, copy_node_cmp);
+    int distinct = 0, distinct_bytes = 0;
+    for (int i = 0; i < node_count; i++) {
+        if (i > 0 && nodes[i].key == nodes[i - 1].key)
+            continue; /* 同一个对象又数了一次 */
+        distinct++;
+        distinct_bytes += nodes[i].sz;
+    }
+    free(nodes);
+    if (distinct < node_count) {
+        heap_size_str(size, distinct_bytes);
+        fprintf(stderr, "tavm:   copy tree dedup: %s in %d objects (x%.1f repeat)\n", size,
+                distinct, (double)node_count / (double)(distinct ? distinct : 1));
+    }
+
     if (best_sz > 0) {
         const HeapHeader *h = val_heap_ptr(best);
         char preview[HEAP_REPORT_PREVIEW + 1];
@@ -416,7 +488,32 @@ void gc_message_report(Val root) {
                                             : (const char *)((const HeapBytes *)h)->data,
                      h->type == HEAP_STRING ? ((const HeapString *)h)->len
                                             : ((const HeapBytes *)h)->len);
-        fprintf(stderr, "%-8s %7d B \"%s\"\n", heap_type_name(h->type), best_sz, preview);
+        fprintf(stderr, "tavm:   largest: %-8s %7d B \"%s\"\n", heap_type_name(h->type), best_sz,
+                preview);
     }
     fflush(stderr);
+}
+
+/* 谁要的这次拷贝：要方（父 actor / sender）的 TA 栈帧，格式与 CRASH 报告
+ * 同一份（leaf..root）。没有这一行，报告只说「有人往新 actor 塞了 39 MiB」，
+ * 说不出是哪一行 spawn/send —— ai6 实测就卡在这里。 */
+static void copy_asker_report(const VM *vm, const Proc *asker) {
+    int frames[32];
+    int depth = vm_walk_stack(vm, asker, frames, 32);
+
+    fprintf(stderr, "tavm:   copy asked by pid %d", asker->pid);
+    for (int i = 0; i < depth; i++) {
+        const char *name = vm_fn_name(vm, frames[i]);
+        fprintf(stderr, "%s%s (fn %d)", i == 0 ? " at " : " <- ", name ? name : "?", frames[i]);
+    }
+    fprintf(stderr, "\n");
+    fflush(stderr);
+}
+
+/* 「进不去的拷贝」的全部现场，两半各报各的（缺哪半就少哪行，不编）。 */
+void gc_copy_report(OomCopy copy) {
+    if (copy.tree != NULL)
+        copy_message_report(*copy.tree);
+    if (copy.asker != NULL)
+        copy_asker_report(copy.vm, copy.asker);
 }

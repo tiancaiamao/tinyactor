@@ -320,16 +320,30 @@ run_crash_tests() {
   # ---------------------------------------------------------------
   # (f4) 'oom 现场 #2 — 一次进不去的拷贝：死的是刚 spawn 的空 arena actor，
   #      arena walk 无从下手（assert_stderr_lacks 就是这条契约），能说的是
-  #      分片里那棵树本身：need + incoming message。见
+  #      这次拷贝本身：need + copy tree/dedup + 谁 spawn 的（栈帧）。见
   #      test/crash/oom-incoming-too-big.ta 的注释。
   # ---------------------------------------------------------------
   run_crash_case "oom-incoming-too-big" "$crash_dir/oom-incoming-too-big.ta" 134 "TA_ACTOR_HEAP=64K"
       if assert_exit && assert_stderr_has "actor heap arena exhausted" \
      "cannot reserve arena room for an incoming copy" "need " "cap 64 KiB" \
-     "incoming message:" "largest: string" && assert_stderr_lacks "arena walk:"; then
+     "copy tree:" "copy tree dedup:" "largest: string" \
+     "copy asked by pid " "at main (fn " && assert_stderr_lacks "arena walk:"; then
     crash_ok
   else
-    crash_fail "expected rc=134 plus a fatality naming the incoming message (need + its tree)"
+    crash_fail "expected rc=134 plus a fatality naming the copy (need + tree + dedup + asker frames)"
+  fi
+
+  # ---------------------------------------------------------------
+  # (f5) need 别把立即数算成钱：一个只抓立即数的闭包（need 46 KiB）在 96 KiB
+  #      cap 下必须起得来。修前每个立即数按 TA_HEAP_MIN_OBJECT 记账，
+  #      4681 个立即数多算 75 KiB → need 122 KiB → 误杀。见
+  #      test/crash/oom-copy-immediates-free.ta 的注释。
+  # ---------------------------------------------------------------
+  run_crash_case "oom-copy-immediates-free" "$crash_dir/oom-copy-immediates-free.ta" 0 "TA_ACTOR_HEAP=96K"
+  if assert_exit && grep -qF "ok" "$CRASH_OUTLOG" && assert_stderr_lacks "fatal:"; then
+    crash_ok
+  else
+    crash_fail "expected rc=0: immediates must not be charged against the copy's arena room"
   fi
 
   # ---------------------------------------------------------------
