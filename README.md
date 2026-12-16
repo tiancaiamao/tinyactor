@@ -134,6 +134,7 @@ $ ./tinyactor run lib/serve.ta 8080 /path/to/www
 - [Generic ADT design](docs/generic-adt-design.md)
 - [Design decisions](docs/design-decisions.md)
 - [Writing C modules](docs/c-module.md)
+- [Debugging & observability — what works today](docs/debugging.md)
 - [Improvement plan](docs/improvement-plan.md)
 - [Typecheck performance analysis](docs/typecheck-performance.md)
 
