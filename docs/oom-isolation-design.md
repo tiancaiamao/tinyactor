@@ -52,9 +52,31 @@ arena 属主不是当前运行 proc 的语境：隔离 die 需要跨线程 / 半
 - callback chunk 分配失败：窗口在 C 栈上，收口点在 do_ccall 已覆盖
   正常路径；chunk0 属调用方帧。
 
+## 现场报告（autopsy）
+
+崩溃报告原来只答「谁炸了」（pid + 栈），不答「这个 actor 手里攥着
+什么」—— 而那才是 'oom 的成因。两处补上：
+
+- **arena walk**（`gc_heap_report`，`src/gc.c`）：`proc_oom_finish` 在
+  free 旧 arena 前线性扫一遍 `[0, heap_ptr)`，按 `HeapHeader->type`
+  给出「每种类型多少字节 / 多少对象」+ 最大的几个对象（尺寸 + 正文
+  前缀）。只读、不分配 —— 崩溃现场不能再分配，脚步进同 GC 扫描，任何
+  一步看着不对就停。
+- **邮箱记账**（`Proc.mbox_bytes`）：邮箱 fragment 是堆外 malloc，是
+  唯一不受 arena cap 约束的成长路径，不记账就永远看不见。'oom 统计行
+  现在带 `mailbox N msgs / M KiB`。
+
+不需要 Go 那种按分配点采样的 heap profile：arena 是每 actor 私有有
+cap 的连续块 + 每对象自带 header，「谁炸的」cap 已指名 pid，「攥着
+什么」全量扫一遍比采样准；按分配点标记要为每个对象多付一份成本，
+换不来新信息。事后想在 TA 里自己写 watchdog（`actor.stats(pid)` 之类）
+是另一个议题。
+
 ## 测试
 
 `test/crash/arena-exhausted.ta`（main 撑爆 → rc 1）、
 `arena-oversized.ta`（单对象超 cap，走收敛位点 → rc 1）、
 `actor-oom-isolation.ta`（子 actor 撑爆，main + survivor 存活收 DOWN →
-rc 0）。语义变化：前两者的期望从 abort(134) 改为 'oom crash。
+rc 0）、`oom-with-mailbox.ta`（邮箱塞满 200 条 1 KiB 再撑爆堆 →
+报告同时给邮箱字节与 arena 直方图 → rc 0）。语义变化：前两者的期望从
+abort(134) 改为 'oom crash。

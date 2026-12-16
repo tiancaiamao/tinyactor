@@ -251,3 +251,127 @@ static int gc_collect_internal(Proc *p, int extra_room, Val *extra_root) {
     trace_gc(p->pid, p->heap_ptr, trace_t0);
     return 0;
 }
+
+/* ================================================================
+ * OOM 现场报告 — 把 arena 里有什么数出来
+ *
+ * 为什么不是 Go 那种按分配点采样的 heap profile：arena 是每 actor 私有、
+ * 有 cap 的连续块，每个对象自带 HeapHeader —— 「谁炸的」cap 已经指名 pid，
+ * 「攥着什么」线性扫一遍 fromspace 就是全量答案（比采样准），不需要每对象
+ * 一份分配点标签。真缺口是崩溃报告答不了这个。
+ *
+ * 只读、不分配（崩溃现场不能再分配）：栈上数组 + fprintf。
+ * 步进纪律同 resource_release_space / gc_scan_tospace（8 对齐，尺寸唯一
+ * 来源 gc_obj_size）。任何一步看着不对就停 —— 诊断路径不能自己变成事故
+ * （读越界，或死循环）。
+ * ================================================================ */
+
+#define HEAP_REPORT_TOP 5      /* 单独列出来的最大对象个数 */
+#define HEAP_REPORT_PREVIEW 44 /* 最大对象可读正文的前缀长度 */
+
+static const char *heap_type_name(int type) {
+    switch (type) {
+    case HEAP_PAIR:
+        return "pair";
+    case HEAP_CLOS:
+        return "clos";
+    case HEAP_STRING:
+        return "string";
+    case HEAP_BYTES:
+        return "bytes";
+    case HEAP_RESOURCE:
+        return "resource";
+    case HEAP_TUPLE:
+        return "tuple";
+    default:
+        return "?";
+    }
+}
+
+/* 字节数写法：小于 1 KiB 就老实报 B，别把 16 B 说成 "0 KiB"。 */
+static void heap_size_str(char *out, int bytes) {
+    if (bytes < 1024)
+        snprintf(out, 16, "%d B", bytes);
+    else
+        snprintf(out, 16, "%d.%d KiB", bytes / 1024, (bytes % 1024) * 10 / 1024);
+}
+
+/* 正文预览：只留可打印 ASCII，其余压成 '.'（一行一条诊断，别被换行拆了）。 */
+static void heap_preview(char *out, const char *data, int len) {
+    int n = len < HEAP_REPORT_PREVIEW ? len : HEAP_REPORT_PREVIEW;
+    for (int i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)data[i];
+        out[i] = (c >= 0x20 && c < 0x7f) ? (char)c : '.';
+    }
+    out[n] = '\0';
+}
+
+void gc_heap_report(Proc *p) {
+    /* 直方图下标 = HeapHeader->type - 1（HEAP_PAIR..HEAP_TUPLE） */
+    int bytes[HEAP_TUPLE] = {0}, objs[HEAP_TUPLE] = {0};
+    int top_sz[HEAP_REPORT_TOP] = {0}, top_off[HEAP_REPORT_TOP] = {0};
+    int total_bytes = 0, total_objs = 0;
+    int off = 0;
+
+    if (p->mem == NULL || p->heap_ptr <= 0)
+        return;
+    while (off < p->heap_ptr) {
+        HeapHeader *h = (HeapHeader *)(p->mem + off);
+        if (h->type < HEAP_PAIR || h->type > HEAP_TUPLE)
+            break; /* 不是完整对象（堆已乱）：停，报已数到的部分 */
+        int sz = gc_obj_size(h);
+        if (sz <= 0 || off + sz > p->heap_ptr)
+            break;
+        int k = h->type - 1;
+        bytes[k] += sz;
+        objs[k]++;
+        total_bytes += sz;
+        total_objs++;
+        if (sz > top_sz[HEAP_REPORT_TOP - 1]) { /* 插入 top-N（降序） */
+            int i = HEAP_REPORT_TOP - 1;
+            while (i > 0 && top_sz[i - 1] < sz) {
+                top_sz[i] = top_sz[i - 1];
+                top_off[i] = top_off[i - 1];
+                i--;
+            }
+            top_sz[i] = sz;
+            top_off[i] = off;
+        }
+        off += sz;
+    }
+
+    char size[16];
+    heap_size_str(size, total_bytes);
+    fprintf(stderr, "tavm:   arena walk: %s in %d objects (heap since the last GC):\n", size,
+            total_objs);
+    /* 按字节降序，每种类型一行（选择排序足够，6 种） */
+    for (int row = 0; row < HEAP_TUPLE; row++) {
+        int pick = -1;
+        for (int i = 0; i < HEAP_TUPLE; i++)
+            if (bytes[i] > 0 && (pick < 0 || bytes[i] > bytes[pick]))
+                pick = i;
+        if (pick < 0)
+            break;
+        heap_size_str(size, bytes[pick]);
+        fprintf(stderr, "tavm:     %-8s %10s %8d objs  avg %d B\n", heap_type_name(pick + 1), size,
+                objs[pick], bytes[pick] / objs[pick]);
+        bytes[pick] = 0; /* 已报，抹掉让下一轮选下一个 */
+    }
+    /* 最大的几个对象：尺寸 + 类型 + 正文开头 —— 「a big string」与「那 24KB
+     * 的工具输出 JSON」之间的差别就是这一行的全部价值。 */
+    for (int i = 0, prev_sz = -1; i < HEAP_REPORT_TOP && top_sz[i] > 0; i++) {
+        if (top_sz[i] == prev_sz)
+            continue; /* 同尺寸重复：一条就够（2722 个 24 B 的 pair 不是 5 条信息） */
+        prev_sz = top_sz[i];
+        HeapHeader *h = (HeapHeader *)(p->mem + top_off[i]);
+        char preview[HEAP_REPORT_PREVIEW + 1];
+        preview[0] = '\0';
+        if (h->type == HEAP_STRING)
+            heap_preview(preview, ((HeapString *)h)->data, ((HeapString *)h)->len);
+        else if (h->type == HEAP_BYTES)
+            heap_preview(preview, (const char *)((HeapBytes *)h)->data, ((HeapBytes *)h)->len);
+        fprintf(stderr, "tavm:     largest: %-8s %7d B%s%s%s\n", heap_type_name(h->type), top_sz[i],
+                preview[0] ? " \"" : "", preview, preview[0] ? "\"" : "");
+    }
+    fflush(stderr);
+}

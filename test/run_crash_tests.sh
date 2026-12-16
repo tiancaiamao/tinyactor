@@ -269,10 +269,11 @@ run_crash_tests() {
   #     rather than 64 MiB.
   # ---------------------------------------------------------------
   run_crash_case "arena-exhausted" "$crash_dir/arena-exhausted.ta" 1 "TA_ACTOR_HEAP=65536"
-  if assert_exit && assert_stderr_has "actor heap arena exhausted" "'oom" "at build"; then
+  if assert_exit && assert_stderr_has "actor heap arena exhausted" "'oom" "at build" \
+     "arena walk:" "largest: pair"; then
     crash_ok
   else
-    crash_fail "expected rc=1 and an 'oom crash report with arena stats"
+    crash_fail "expected rc=1 and an 'oom crash report with arena stats + autopsy"
   fi
 
   # ---------------------------------------------------------------
@@ -280,7 +281,8 @@ run_crash_tests() {
   #     the allocation itself rather than by a stack/heap collision.
   # ---------------------------------------------------------------
   run_crash_case "arena-oversized" "$crash_dir/arena-oversized.ta" 1 "TA_ACTOR_HEAP=64K"
-  if assert_exit && assert_stderr_has "actor heap arena exhausted" "does not fit" "'oom"; then
+  if assert_exit && assert_stderr_has "actor heap arena exhausted" "does not fit" "'oom" \
+     "arena walk:" "largest: string"; then
     crash_ok
   else
     crash_fail "expected rc=1 and an 'oom crash report naming the oversized alloc"
@@ -298,6 +300,21 @@ run_crash_tests() {
     crash_ok
   else
     crash_fail "expected rc=0, survivor/main alive on stdout, 'oom crash + DOWN on stderr"
+  fi
+
+  # ---------------------------------------------------------------
+  # (f3) OOM autopsy: the 'oom report says what the dying actor held —
+  #      the mailbox (off-heap fragments, the one thing the arena cap does
+  #      not bound) and the arena walk (per-type bytes + the largest
+  #      objects). 200 queued 1 KiB messages + a list of pairs.
+  # ---------------------------------------------------------------
+  run_crash_case "oom-with-mailbox" "$crash_dir/oom-with-mailbox.ta" 0 "TA_ACTOR_HEAP=65536"
+  if assert_exit && assert_stderr_has "actor heap arena exhausted" "'oom" \
+     "mailbox 200 msgs / " "arena walk:" "largest: pair" && \
+     grep -qF "oom isolated" "$CRASH_OUTLOG"; then
+    crash_ok
+  else
+    crash_fail "expected rc=0 plus a 'oom report with mailbox bytes and an arena walk"
   fi
 
   # ---------------------------------------------------------------

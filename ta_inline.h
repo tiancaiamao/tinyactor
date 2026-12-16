@@ -339,11 +339,14 @@ static inline int ta_arena_cap_env(void) {
 static inline void ta_arena_fatal(Proc *p, const char *what) {
     fprintf(stderr,
             "tavm: fatal: actor heap arena exhausted (%s) — pid %d: "
-            "arena %d KiB, heap %d KiB, stack %d B, cap %d KiB. "
+            "arena %d KiB, heap %d KiB, stack %d B, mailbox %d msgs / %lld KiB, cap %d KiB. "
             "Raise TA_ACTOR_HEAP (bytes) to give each actor a bigger arena.\n",
             what, p->pid, p->mem_size / 1024, p->heap_ptr / 1024, -p->sp * (int)sizeof(Val),
+            p->mbox_count,
+            (long long)(atomic_load_explicit(&p->mbox_bytes, memory_order_relaxed) / 1024),
             ta_arena_cap_env() / 1024);
     fflush(stderr);
+    gc_heap_report(p); /* 现场还没动：arena 里攥着什么都数出来（只读） */
     abort();
 }
 
@@ -361,9 +364,11 @@ static inline void proc_oom_mark(Proc *p, const char *what) {
     p->oom_dying = 1;
     fprintf(stderr,
             "tavm: actor heap arena exhausted (%s) — pid %d: "
-            "arena %d KiB, heap %d KiB, stack %d B, cap %d KiB. "
+            "arena %d KiB, heap %d KiB, stack %d B, mailbox %d msgs / %lld KiB, cap %d KiB. "
             "Raise TA_ACTOR_HEAP (bytes) to give each actor a bigger arena.\n",
             what, p->pid, p->mem_size / 1024, p->heap_ptr / 1024, -p->sp * (int)sizeof(Val),
+            p->mbox_count,
+            (long long)(atomic_load_explicit(&p->mbox_bytes, memory_order_relaxed) / 1024),
             ta_arena_cap_env() / 1024);
     fflush(stderr);
 }
