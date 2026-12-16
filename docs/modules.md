@@ -294,7 +294,9 @@ error: no vendor/ directory above /tmp/x.ta
    下——**fixture 是数据，不是 vendor 产物**。
 9. **项目自己的模块要能被自己 import，就写一行自指**：`myproj  .`。
    `tinyactor init` 只替你把工具链那一行写进新描述文件（项目的树名工具链猜不
-   出来），其余的行是作者的事。
+   出来），其余的行是作者的事。它另外给**新**项目写一份 `.gitignore`
+   （`/vendor/`、`/.build/`、`*.tabc` —— 都是生成物）；已有 `.gitignore`
+   一个字都不改，只在这份文件没有提到 vendor 时打一行 `note:`。
 10. **工具链本身也是一棵 vendor 树**（issue #573）：tinyactor 的分发单位是
     **安装根**——`tavm` + `tinyactor` 脚本 + 同 ABI 的 dylib + `lib/*.ta` +
     `bootstrap.tabc` 必须同树配套（脚本按 `SCRIPT_DIR` 找 tavm，dylib 按宿主

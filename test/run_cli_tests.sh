@@ -1219,6 +1219,38 @@ echo "ok vendor-less project rejected with an init hint"
 }
 echo "ok tinyactor init scaffolds tinyactor.deps + vendor/ (idempotent)"
 
+# init 顺带写一份 .gitignore：vendor/（生成物，且可能是一整份工具链 clone）、
+# .build/（sig cache）、*.tabc（镜像）都不该入 git。已有的 .gitignore 一个字
+# 都不动 —— 那是用户的文件；只在 note: 里指名 vendor/ 没被忽略。
+grep -qx '/vendor/' "$NOVENDOR/.gitignore" || {
+  echo "CLI TEST FAIL: tinyactor init did not ignore /vendor/ in .gitignore" >&2
+  exit 1
+}
+grep -qx '/.build/' "$NOVENDOR/.gitignore" \
+  && grep -qx '\*.tabc' "$NOVENDOR/.gitignore" || {
+  echo "CLI TEST FAIL: tinyactor init left .build/ or *.tabc out of .gitignore" >&2
+  exit 1
+}
+GIPROJ="$WORK/gi-proj"
+mkdir -p "$GIPROJ"
+printf 'target/\n' > "$GIPROJ/.gitignore"
+(cd "$GIPROJ" && "$TINYACTOR" init) >"$GIPROJ/init.out" 2>&1 || {
+  echo "CLI TEST FAIL: tinyactor init failed next to a pre-existing .gitignore" >&2
+  cat "$GIPROJ/init.out" >&2
+  exit 1
+}
+[ "$(cat "$GIPROJ/.gitignore")" = 'target/' ] || {
+  echo "CLI TEST FAIL: tinyactor init rewrote an existing .gitignore" >&2
+  cat "$GIPROJ/.gitignore" >&2
+  exit 1
+}
+grep -Fq 'note: .gitignore 没有忽略 vendor/' "$GIPROJ/init.out" || {
+  echo "CLI TEST FAIL: init kept quiet about an un-ignored vendor/" >&2
+  cat "$GIPROJ/init.out" >&2
+  exit 1
+}
+echo "ok tinyactor init writes .gitignore (create-only, notes an existing one)"
+
 # ---------- tinyactor vendor：tinyactor.deps → vendor/ ----------
 # 入 git 的只有描述文件，vendor/ 是生成物（docs/modules.md §10）。这里验：
 #   (a) 两列到底 —— 自指树与本地树各一条链接，且解析真能跑通
