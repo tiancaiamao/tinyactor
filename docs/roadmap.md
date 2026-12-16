@@ -14,7 +14,7 @@ supervisor 监控每个子进程，DOWN 后只重启这一个（one_for_one）�
 
 还缺：
 
-- 重启类型 permanent / transient / temporary（现在一律重启）
+- 重启类型 permanent / temporary（transient 已有：正常退出不重启、异常退出按强度重启）
 - one_for_all / rest_for_one 策略
 - shutdown 策略（brutal_kill / timeout）
 

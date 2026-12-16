@@ -1,13 +1,15 @@
-// Test: supervisor-lib — one_for_one restarts + intensity cap
-//          (lib/supervisor.ta)
+// Test: supervisor-lib — one_for_one restarts, intensity cap, and the
+//          reason-aware (transient) policy (lib/supervisor.ta)
 //
-// Scenario 1: a child that crashes on demand is restarted max_restarts
-// times, then the supervisor terminates itself (gave-up visible as its
-// own DOWN — main monitors it). Scenario 2: one_for_one — crashing
-// child A restarts while child B keeps serving pings, untouched.
+// Scenario 1: a child that exits NORMALLY is not restarted — transient
+// keeps it dead (recv_after sees no second birth, no DOWN from the
+// supervisor). Scenario 2: a child that crashes on demand is restarted
+// max_restarts times, then the supervisor terminates itself (gave-up
+// visible as its own DOWN — main monitors it). Scenario 3: one_for_one —
+// crashing child A restarts while child B keeps serving pings, untouched.
 //
 // Expected: "ok - <label>" for every check, then PASS (same contract as
-// csv-lib.ta: the ok flag is really accumulated across both scenarios;
+// csv-lib.ta: the ok flag is really accumulated across the scenarios;
 // any failure prints FAIL and crashes with 1 / 0).
 // expect: PASS
 
@@ -28,6 +30,15 @@ type Ready {
 
 type Ping {
   Ping(from)
+}
+
+// oneshot_loop: announce itself, then exit NORMALLY on demand (the body
+// returns — that is a normal process exit, DOWN reason down.Normal).
+fn oneshot_loop(boss : Pid) {
+  send(boss, Born(self()))
+  receive {
+    'bye -> 'done
+  }
 }
 
 // flaky_loop: announce itself to boss, then die on demand. One
@@ -51,14 +62,36 @@ fn pinger_loop(boss : Pid) {
   }
 }
 
-// scenario 1: crash on every birth; count births; the supervisor's DOWN
+// scenario 1: the child exits normally; transient must NOT restart it.
+// The bounded wait is the assertion: nothing at all may arrive (no second
+// Born from a restart, no DOWN from the supervisor, which main monitors
+// for exactly that reason). Returns the accumulated ok count.
+fn s1_loop(ok : Int) -> Int {
+  receive {
+    Born(p) -> {
+      send(p, 'bye)
+      match recv_after(300) {
+        nil -> {
+          print("ok - normal exit is not restarted (no second birth, no DOWN)")
+          ok + 1
+        }
+        _ -> {
+          print("FAIL - a normally-exiting child was restarted")
+          ok
+        }
+      }
+    }
+  }
+}
+
+// scenario 2: crash on every birth; count births; the supervisor's DOWN
 // after max_restarts restarts means it gave up. 3 births = initial + 2
 // restarts (max_restarts = 2). Returns the accumulated ok count.
-fn s1_loop(ok : Int, n : Int, sup : Pid) -> Int {
+fn s2_loop(ok : Int, n : Int, sup : Pid) -> Int {
   receive {
     Born(p) -> {
       send(p, 'crash)
-      s1_loop(ok, n + 1, sup)
+      s2_loop(ok, n + 1, sup)
     }
     down.Down(r, dead, reason) -> {
       let ok2 = if n == 3 {
@@ -79,23 +112,23 @@ fn s1_loop(ok : Int, n : Int, sup : Pid) -> Int {
   }
 }
 
-// scenario 2: drain messages until the crashed child has been restarted
+// scenario 3: drain messages until the crashed child has been restarted
 // exactly once (2 births), keeping the pinger's pid, then check the
 // survivor still answers and report the aggregate.
-fn s2_loop(ok : Int, borns : Int, pg, me : Pid) {
+fn s3_loop(ok : Int, borns : Int, pg, me : Pid) {
   receive {
     Born(p) -> {
       if borns == 0 {
         send(p, 'crash)
       }
-      s2_step(ok, borns + 1, pg, me)
+      s3_step(ok, borns + 1, pg, me)
     }
-    Ready(q) -> s2_step(ok, borns, q, me)
-    _ -> s2_loop(ok, borns, pg, me)
+    Ready(q) -> s3_step(ok, borns, q, me)
+    _ -> s3_loop(ok, borns, pg, me)
   }
 }
 
-fn s2_step(ok : Int, borns : Int, pg, me : Pid) {
+fn s3_step(ok : Int, borns : Int, pg, me : Pid) {
   if borns == 2 && pg != nil {
     send(pg, Ping(me))
     receive {
@@ -111,15 +144,15 @@ fn s2_step(ok : Int, borns : Int, pg, me : Pid) {
       }
     }
   } else {
-    s2_loop(ok, borns, pg, me)
+    s3_loop(ok, borns, pg, me)
   }
 }
 
 fn report(ok : Int) {
-  if ok == 4 {
+  if ok == 5 {
     print("PASS")
   } else {
-    print(str.concat("FAIL - ", str.concat(str.from_int(4 - ok), " of 4 checks failed")))
+    print(str.concat("FAIL - ", str.concat(str.from_int(5 - ok), " of 5 checks failed")))
     1 / 0
   }
 }
@@ -127,17 +160,24 @@ fn report(ok : Int) {
 fn main() {
   let me = self()
 
-  // scenario 1: intensity cap. main monitors the supervisor itself: the
-  // give-up surfaces as the supervisor's own DOWN (normal exit).
-  let sup1 = supervisor.start(2, cons(fn { spawn(fn { flaky_loop(me) }) }, nil))
-  monitor(sup1)
-  let ok0 = s1_loop(0, 0, sup1)
+  // scenario 1: transient — a child that returns from its body is dead by
+  // design and stays dead. main monitors the supervisor so a (bug) DOWN
+  // would show up inside the same bounded wait.
+  let sup0 = supervisor.start(2, cons(fn { oneshot_loop(me) }, nil))
+  monitor(sup0)
+  let ok = s1_loop(0)
 
-  // scenario 2: one_for_one isolation
+  // scenario 2: intensity cap. main monitors the supervisor itself: the
+  // give-up surfaces as the supervisor's own DOWN (normal exit).
+  let sup1 = supervisor.start(2, cons(fn { flaky_loop(me) }, nil))
+  monitor(sup1)
+  let ok2 = s2_loop(ok, 0, sup1)
+
+  // scenario 3: one_for_one isolation
   supervisor.start(
     5,
-    cons(fn { spawn(fn { flaky_loop(me) }) },
-      cons(fn { spawn(fn { pinger_loop(me) }) }, nil)),
+    cons(fn { flaky_loop(me) },
+      cons(fn { pinger_loop(me) }, nil)),
   )
-  s2_loop(ok0, 0, nil, me)
+  s3_loop(ok2, 0, nil, me)
 }
