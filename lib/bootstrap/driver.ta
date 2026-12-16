@@ -431,15 +431,42 @@ fn scan_tokens(toks, src, paren, brack, brace) {
 // 错误走 result.Result(t, String)，可能没有走 option.Option(t)，字段各有名字。
 
 // Unit — 一个被 import 的单元：写出的名字、源码文本（签名哈希要用）、
-// 已限定名的 ownforms。name 是 import 行写出的字符串（它同时是 sig cache
-// 的键、unit_prefix 的输入、hitnames 的比较对象，故保持 String）。
+// 源文件路径（诊断要用）以及一份**轻量索引**（依赖名 / external 声明 / 导出名）。
+// 这里刻意不存 ownforms：源文件就是 form 树的唯一事实来源，谁要 forms 谁
+// 现场 parse + qualify 一份、用完即弃（#511：整程序 form 树不再是驻留物）。
+// name 是 import 行写出的字符串（sig cache 键、unit_prefix 输入、hitnames
+// 比较对象，故保持 String）。
 type Unit {
-  Unit(name : String, source : String, own : List(form.Form))
+  Unit(name : String, source : String, path : String, cov : Int,
+  deps : List(String), members, pubnames)
 }
 
-fn unit_name(u : Unit) -> String { match u { Unit(n, _, _) -> n } }
-fn unit_source(u : Unit) -> String { match u { Unit(_, s, _) -> s } }
-fn unit_own(u : Unit) -> List(form.Form) { match u { Unit(_, _, o) -> o } }
+fn unit_name(u : Unit) -> String { match u { Unit(n, _, _, _, _, _, _) -> n } }
+fn unit_source(u : Unit) -> String { match u { Unit(_, s, _, _, _, _, _) -> s } }
+fn unit_path(u : Unit) -> String { match u { Unit(_, _, p, _, _, _, _) -> p } }
+fn unit_cov(u : Unit) -> Int { match u { Unit(_, _, _, c, _, _, _) -> c } }
+fn unit_deps(u : Unit) -> List(String) { match u { Unit(_, _, _, _, d, _, _) -> d } }
+fn unit_members(u : Unit) { match u { Unit(_, _, _, _, _, m, _) -> m } }
+fn unit_pubnames(u : Unit) { match u { Unit(_, _, _, _, _, _, p) -> p } }
+
+// load_unit — 从 Unit 的源文本现造该单元的限定名 forms（用完即可丢弃）。
+// ensure_unit 已验证过 parse / alias / qualify 成功，这里失败只可能是 IO
+// 竞态；保持全函数形状，错误响亮拒绝。
+fn load_unit(u : Unit, extmap) -> List(form.Form) {
+  match parse_module_content(unit_source(u), unit_path(u), unit_cov(u)) {
+    ParseBad(msg) -> { die(msg); nil }
+    ParseOk(forms) -> match rewrite_unit_aliases(forms) {
+      result.Err(msg) -> { die(msg); nil }
+      result.Ok(uforms) -> {
+        let defs = scan_unit_defs(uforms, nil, nil, nil)
+        let pubs = list.append(defs_pubs(defs), unit_type_members(uforms, nil))
+        let named = qualify_unit_forms(uforms, unit_prefix(unit_name(u)),
+        pubs, defs_privs(defs), defs_consts(defs))
+        if null?(extmap) { named } else { ext_ref_walk_forms(named, extmap) }
+      }
+    }
+  }
+}
 
 // Splice — splice 序列的一项：主文件的一个 form，或一个单元条目。
 type Splice {
@@ -481,14 +508,15 @@ fn load_entry(r : LoadResult) -> option.Option(Unit) { match r { LoadResult(e, _
 fn load_deps(r : LoadResult) -> List(Splice) { match r { LoadResult(_, d, _) -> d } }
 fn load_visited(r : LoadResult) -> List(LoadedPath) { match r { LoadResult(_, _, v) -> v } }
 
-// Imports — resolve_imports 的结果：forms 是历史 splice 顺序的扁平 form 表
-// （编译器输入，顺序敏感），seq 是同一个 splice 的分组形态。
+// Imports — resolve_imports 的结果：seq 是 splice 分组形态（拓扑序），
+// extmap 是 external 声明索引。forms 不再在这里：模块 forms 由 seq 里的
+// Unit 现场重建，整程序 form 树不再驻留（#511）。
 type Imports {
-  Imports(forms : List(form.Form), seq : List(Splice))
+  Imports(seq : List(Splice), extmap)
 }
 
-fn imports_forms(i : Imports) -> List(form.Form) { match i { Imports(fs, _) -> fs } }
-fn imports_seq(i : Imports) -> List(Splice) { match i { Imports(_, s) -> s } }
+fn imports_seq(i : Imports) -> List(Splice) { match i { Imports(s, _) -> s } }
+fn imports_extmap(i : Imports) { match i { Imports(_, e) -> e } }
 
 // assoc_by(key_of, want, lst) — 每种 record 查询表共用的一个查找：
 // key_of 取键，找不到就是 None。表是 List(record)，不再有点对 alist。
@@ -520,26 +548,10 @@ pub fn resolve_imports(forms : List(form.Form), root, with_cov) -> result.Result
         let seq2 = if null?(extmap) {
           seq
         } else {
-          ext_refs_seq(seq, extmap)
+          ext_refs_main(seq, extmap)
         }
-        result.Ok(Imports(seq_forms(seq2, nil), seq2))
+        result.Ok(Imports(seq2, extmap))
       }
-    }
-  }
-}
-
-// seq_forms(seq, acc) — flatten the splice sequence back to the flat form
-// list (acc threaded in reverse). The flat order is exactly the historical
-// splice: a unit's transitive dependencies first, the unit's own forms,
-// then the import marker; only the inert position of import markers can
-// differ from the old flat list (they are skipped by every pass).
-fn seq_forms(seq : List(Splice), acc : List(form.Form)) -> List(form.Form) {
-  if null?(seq) {
-    reverse(acc)
-  } else {
-    match car(seq) {
-      SpliceU(u) -> seq_forms(cdr(seq), rev_app(unit_own(u), acc))
-      SpliceF(f) -> seq_forms(cdr(seq), cons(f, acc))
     }
   }
 }
@@ -583,6 +595,18 @@ visited : List(LoadedPath), seq : List(Splice), with_cov) -> result.Result(SeqSt
 // FORWARD-ordered splice of the unit's own transitive dependency entries
 // (each dep after its own deps — topo order); entry = None for an
 // already-loaded diamond dependency.
+// UnitMeta — 一个单元解析后的轻量索引：依赖名、external 表、导出名、按
+// 出现序的全部 import。forms 在 unit_meta 返回时就弃掉，递归解析依赖时不
+// 留在调用栈上（#511：否则整条 import 链的 form 树同时驻留）。
+type UnitMeta {
+  UnitMeta(deps, members, pubnames, imports)
+}
+
+fn unitmeta_deps(m : UnitMeta) { match m { UnitMeta(d, _, _, _) -> d } }
+fn unitmeta_members(m : UnitMeta) { match m { UnitMeta(_, x, _, _) -> x } }
+fn unitmeta_pubnames(m : UnitMeta) { match m { UnitMeta(_, _, p, _) -> p } }
+fn unitmeta_imports(m : UnitMeta) { match m { UnitMeta(_, _, _, i) -> i } }
+
 fn ensure_unit(name, root, stack : List(LoadedPath), visited : List(LoadedPath),
 with_cov) -> result.Result(LoadResult, String) {
   match find_module_path(name, root) {
@@ -596,29 +620,17 @@ with_cov) -> result.Result(LoadResult, String) {
           // Diamond dependency: already in the program, nothing to splice.
           result.Ok(LoadResult(option.None, nil, visited))
         } else {
-          match parse_module_content(file_source(m), path, with_cov) {
-            ParseBad(err) -> result.Err(err)
-            ParseOk(forms) -> match rewrite_unit_aliases(forms) {
-              result.Err(aerr) -> result.Err(str.concat(path, str.concat(": ", aerr)))
-              result.Ok(uforms) -> {
-                let defs = scan_unit_defs(uforms, nil, nil, nil)
-                // 类型名与构造器和 pub fn 同一 mangle（issue #462）：并进 pubs，
-                // 于是 qualify_expr / qualify_pat 对它们的处理与 pub 成员一致。
-                let pubs = list.append(defs_pubs(defs), unit_type_members(uforms, nil))
-                // unit 键 = 写出的名字（唯一形态 ⇒ 唯一拼写）；限定前缀 =
-                // 内部名（unit_prefix）。名字就是身份，没有"规范名"。
-                let named = qualify_unit_forms(uforms, unit_prefix(name),
-                pubs, defs_privs(defs), defs_consts(defs))
-                match unit_seq_loop(named, root, cons(LoadedPath(path, name), stack),
-                visited, nil, with_cov) {
-                  result.Err(err) -> result.Err(err)
-                  result.Ok(ds) -> {
-                    // record this unit as loaded so later imports of the same
-                    // resolved path deduplicate (diamond dependencies)
-                    result.Ok(LoadResult(option.Some(Unit(name, file_source(m), named)),
-                    dep_deps(ds), cons(LoadedPath(path, name), dep_visited(ds))))
-                  }
-                }
+          match unit_meta(file_source(m), path, name, with_cov) {
+            result.Err(err) -> result.Err(err)
+            result.Ok(meta) -> match dep_import_loop(unitmeta_imports(meta), root,
+            cons(LoadedPath(path, name), stack), visited, nil, with_cov) {
+              result.Err(err) -> result.Err(err)
+              result.Ok(ds) -> {
+                // 只把轻量索引留在 seq 里；forms 每次现造现弃（#511）。
+                let u = Unit(name, file_source(m), path, with_cov,
+                unitmeta_deps(meta), unitmeta_members(meta), unitmeta_pubnames(meta))
+                result.Ok(LoadResult(option.Some(u),
+                dep_deps(ds), cons(LoadedPath(path, name), dep_visited(ds))))
               }
             }
           }
@@ -719,12 +731,12 @@ fn ext_map_units(seq : List(Splice), acc : List(ExtUnit)) -> List(ExtUnit) {
     match car(seq) {
       SpliceF(_) -> ext_map_units(cdr(seq), acc)
       SpliceU(u) -> {
-        let members = unit_ext_members(unit_own(u), nil)
+        let members = unit_members(u)
         if null?(members) {
           ext_map_units(cdr(seq), acc)
         } else {
           ext_map_units(cdr(seq), cons(ExtUnit(str.to_sym(unit_prefix(unit_name(u))),
-          members, unit_pub_names(unit_own(u), nil)), acc))
+          members, unit_pubnames(u)), acc))
         }
       }
     }
@@ -774,16 +786,16 @@ fn ext_ref_walk_forms(forms : List(form.Form), extmap : List(ExtUnit)) -> List(f
   }
 }
 
-// ext_refs_seq(seq, extmap) -> seq — 对 seq 里每个单元的 forms 和程序自身
-// 的每个 form 做一遍 external 引用返工。
-fn ext_refs_seq(seq : List(Splice), extmap : List(ExtUnit)) -> List(Splice) {
+// ext_refs_main(seq, extmap) -> seq — 单元的 forms 在 load_unit 里按同一张
+// 表返工；这里只需处理主文件自己的 form（import 标记也在其中，无碍）。
+fn ext_refs_main(seq : List(Splice), extmap : List(ExtUnit)) -> List(Splice) {
   if null?(seq) {
     nil
   } else {
     match car(seq) {
-      SpliceU(u) -> cons(SpliceU(Unit(unit_name(u), unit_source(u),
-      ext_ref_walk_forms(unit_own(u), extmap))), ext_refs_seq(cdr(seq), extmap))
-      SpliceF(f) -> cons(SpliceF(ext_ref_walk(f, extmap)), ext_refs_seq(cdr(seq), extmap))
+      SpliceU(u) -> cons(SpliceU(u), ext_refs_main(cdr(seq), extmap))
+      SpliceF(f) -> cons(SpliceF(ext_ref_walk(f, extmap)),
+      ext_refs_main(cdr(seq), extmap))
     }
   }
 }
@@ -796,27 +808,65 @@ fn ext_refs_seq(seq : List(Splice), extmap : List(ExtUnit)) -> List(Splice) {
 // the unit's own entry, spliced after depseq by the caller. The units'
 // internal import forms stay inside each unit's ownforms (they are inert:
 // typecheck skips them, lower-ast drops them at lowering).
-fn unit_seq_loop(forms : List(form.Form), root, stack : List(LoadedPath),
-visited : List(LoadedPath), acc : List(Splice), with_cov) -> result.Result(DepSeq, String) {
+// unit_meta — 解析一个单元并只返回轻量索引（含全部 import 名）。forms 在
+// 本函数返回时弃掉，递归解析依赖的 ensure_unit 帧里不再驻留整条 import
+// 链的 form 树（#511）。重解析由 ta_next 在逐块 typecheck/编译时各做一次。
+fn unit_meta(src, path, name, with_cov) -> result.Result(UnitMeta, String) {
+  match parse_module_content(src, path, with_cov) {
+    ParseBad(err) -> result.Err(err)
+    ParseOk(forms) -> match rewrite_unit_aliases(forms) {
+      result.Err(aerr) -> result.Err(str.concat(path, str.concat(": ", aerr)))
+      result.Ok(uforms) -> {
+        let defs = scan_unit_defs(uforms, nil, nil, nil)
+        // 类型名与构造器和 pub fn 同一 mangle（issue #462）：并进 pubs，
+        // 于是 qualify_expr / qualify_pat 对它们的处理与 pub 成员一致。
+        let pubs = list.append(defs_pubs(defs), unit_type_members(uforms, nil))
+        // unit 键 = 写出的名字（唯一形态 ⇒ 唯一拼写）；限定前缀 =
+        // 内部名（unit_prefix）。名字就是身份，没有"规范名"。
+        let named = qualify_unit_forms(uforms, unit_prefix(name),
+        pubs, defs_privs(defs), defs_consts(defs))
+        result.Ok(UnitMeta(modsig.unit_dep_names(named, name, nil),
+        unit_ext_members(named, nil), unit_pub_names(named, nil),
+        unit_import_names(named, nil)))
+      }
+    }
+  }
+}
+
+// unit_import_names — 该单元全部 import 的模块名，按 form 序（不去重，
+// 与 dep_import_loop 的 ensure_unit 调用序逐条对应）。
+fn unit_import_names(forms : List(form.Form), acc : List(String)) -> List(String) {
   if null?(forms) {
-    result.Ok(DepSeq(acc, visited))
+    reverse(acc)
   } else {
     let f = car(forms)
-    if form.is_sym(form.nth(form.items(f), 0), 'import) {
-      match ensure_unit(imp_name(f), root, stack, visited, with_cov) {
-        result.Err(err) -> result.Err(err)
-        result.Ok(lr) -> {
-          let acc2 = match load_entry(lr) {
-            // diamond dep: its entry is already elsewhere in the program
-            option.None -> acc
-            option.Some(u) -> list.append(list.append(acc, load_deps(lr)),
-            cons(SpliceU(u), nil))
-          }
-          unit_seq_loop(cdr(forms), root, stack, load_visited(lr), acc2, with_cov)
-        }
-      }
+    let acc2 = if form.is_sym(form.nth(form.items(f), 0), 'import) {
+      cons(imp_name(f), acc)
     } else {
-      unit_seq_loop(cdr(forms), root, stack, visited, acc, with_cov)
+      acc
+    }
+    unit_import_names(cdr(forms), acc2)
+  }
+}
+
+// dep_import_loop — 按 import 出现序递归装载依赖，拼出该单元的 depseq。
+// 与原 unit_seq_loop 共用同一套环检测 / 菱形去重 / acc 拼接规则。
+fn dep_import_loop(names : List(String), root, stack : List(LoadedPath),
+visited : List(LoadedPath), acc : List(Splice), with_cov) -> result.Result(DepSeq, String) {
+  if null?(names) {
+    result.Ok(DepSeq(acc, visited))
+  } else {
+    match ensure_unit(car(names), root, stack, visited, with_cov) {
+      result.Err(err) -> result.Err(err)
+      result.Ok(lr) -> {
+        let acc2 = match load_entry(lr) {
+          // diamond dep: its entry is already elsewhere in the program
+          option.None -> acc
+          option.Some(u) -> list.append(list.append(acc, load_deps(lr)),
+          cons(SpliceU(u), nil))
+        }
+        dep_import_loop(cdr(names), root, stack, load_visited(lr), acc2, with_cov)
+      }
     }
   }
 }
@@ -2696,38 +2746,141 @@ fn count_newlines(src, i, limit) {
 // else — parse, compile, form order, error behavior — is untouched.
 // ============================================================
 
-// typecheck_cached(forms, seq, cache_dir, verbose) -> tc result
-pub fn typecheck_cached(forms : List(form.Form), seq, cache_dir, verbose) {
-  if str.length(cache_dir) == 0 {
-    typecheck.infer_program(forms)
-  } else {
-    let plan = plan_cache(seq_units(seq, nil), cache_dir, nil, nil,
-    nil, nil, nil, nil, verbose)
-    let tc_forms = tc_filter_seq(seq, plan_skipnames(plan), nil)
-    let t0 = vm.time_ms()
-    let tc0 = typecheck.infer_program_seeded(tc_forms, plan_seed(plan))
-    let dt = vm.time_ms() - t0
-    if verbose == 1 {
-      print(str.concat("[sig] typecheck ", str.concat(str.from_int(dt),
-      str.concat("ms (", str.concat(str.from_int(count_strs(plan_hitnames(plan))),
-      str.concat(" hit, ", str.concat(str.from_int(list.length(plan_misses(plan))), " miss)")))))))
+// typecheck_cached — 逐块（通常一个模块）推断，块间只传声明 seed、诊断、
+// 位置化槽位表与声明表。**没有整程序 form 树**：每块的 forms 由 ChunkStream
+// 现造，用完即弃；全局累积的只有 env/const/ctor 表与字节码。
+// 缓存命中模块的声明来自 .sig（plan_cache），未命中模块才推断自身定义。
+pub fn typecheck_cached(stream : ChunkStream, extmap, cache_dir, verbose) -> Frontend {
+  front_loop(stream, 0, extmap, cache_dir, verbose,
+  FrontAcc(CachePlan(nil, nil, nil, nil, nil, nil), nil, nil, nil, nil, 0, vm.time_ms(), nil))
+}
 
+// Frontend — typecheck 的累积产出：tc（诊断 + env + 槽位）、ctor 标签表、
+// const 声明表（后者小，按 form 序累积，建表时整表一次解析跨模块引用）。
+type Frontend {
+  Frontend(tc : typecheck.Prog, tables : List(typecheck.VariantTable),
+  consts : List(form.Form))
+}
+
+fn front_tc(f : Frontend) -> typecheck.Prog { match f { Frontend(t, _, _) -> t } }
+fn front_tables(f : Frontend) -> List(typecheck.VariantTable) { match f { Frontend(_, t, _) -> t } }
+fn front_consts(f : Frontend) -> List(form.Form) { match f { Frontend(_, _, c) -> c } }
+
+type ModSlots {
+  ModSlots(name : Symbol, slots : List(typecheck.FSlot))
+}
+
+fn modslots_name(m : ModSlots) -> Symbol { match m { ModSlots(n, _) -> n } }
+fn modslots_slots(m : ModSlots) -> List(typecheck.FSlot) { match m { ModSlots(_, s) -> s } }
+
+// FrontAcc — plan 沿用 CachePlan（sighash/seed/hit/skip/miss/fslots），其余是
+// 跨块诊断、槽位表、ctor/const 表、是否推断过、起始时间。modslots 记每个
+// miss 模块**自己那趟推断**的槽位：q.y 这类局部名字在不同模块指向不同
+// 类型，落 .sig 时不能从整程序表里按名字先到先取（#511）。
+type FrontAcc {
+  FrontAcc(plan : CachePlan, errors : List(typecheck.TcError),
+  slots : List(typecheck.FSlot), tables : List(typecheck.VariantTable),
+  consts : List(form.Form), inferred : Int, t0 : Int,
+  modslots : List(ModSlots))
+}
+
+fn front_plan(a : FrontAcc) -> CachePlan { match a { FrontAcc(p, _, _, _, _, _, _, _) -> p } }
+fn front_errors(a : FrontAcc) -> List(typecheck.TcError) { match a { FrontAcc(_, e, _, _, _, _, _, _) -> e } }
+fn front_slots(a : FrontAcc) -> List(typecheck.FSlot) { match a { FrontAcc(_, _, s, _, _, _, _, _) -> s } }
+fn frontacc_tables(a : FrontAcc) -> List(typecheck.VariantTable) { match a { FrontAcc(_, _, _, t, _, _, _, _) -> t } }
+fn frontacc_consts(a : FrontAcc) -> List(form.Form) { match a { FrontAcc(_, _, _, _, c, _, _, _) -> c } }
+fn front_modslots(a : FrontAcc) -> List(ModSlots) { match a { FrontAcc(_, _, _, _, _, _, _, m) -> m } }
+
+fn merge_slots(a : List(typecheck.FSlot), b : List(typecheck.FSlot)) -> List(typecheck.FSlot) {
+  match typecheck.merge_fslots(a, b) {
+    option.Some(s) -> s
+    option.None -> {
+      die("field slot clash across modules")
+      a
     }
-    // 命中单元不推断：它们的槽位表从条目里来（plan_fslots），与本轮推断
-    // 记录的合并。唯一合并失败是同名不同槽 —— 无缓存世界里这是整轮推断的
-    // TcFieldClash（E0007），这里退回全量重查，错误路径保持一致。
-    let tc = match typecheck.merge_fslots(plan_fslots(plan), typecheck.prog_fslots(tc0)) {
-      option.Some(slots) -> typecheck.with_fslots(tc0, slots)
-      option.None -> typecheck.infer_program(forms)
-    }
-    // 只有整轮 typecheck 通过才允许落盘：错误单元若留下 .sig，下次
-    // warm run 会跳过它的定义，把 E0006 之类的错误一起跳掉。
-    if typecheck.count_errors(tc) == 0 {
-      store_misses(reverse(plan_misses(plan)), cache_dir, plan_sighashes(plan), typecheck.prog_env(tc), typecheck.prog_fslots(tc))
-    }
-    tc
   }
 }
+
+fn front_loop(stream : ChunkStream, state : Int, extmap, cache_dir, verbose,
+acc : FrontAcc) -> Frontend {
+  match chunk_stream_next(stream, state) {
+    ChunkEnd -> {
+      let plan = front_plan(acc)
+      // env 取 seed（含所有模块的声明）+ builtins：无论最后一块是推断还是
+      // 缓存命中，位置化通道看到的声明集合都与整程序一次推断相同。
+      let tc = typecheck.with_errors(typecheck.with_fslots(
+      typecheck.infer_program_seeded(nil, plan_seed(plan)), front_slots(acc)),
+      front_errors(acc))
+      if verbose == 1 {
+        print(str.concat("[sig] typecheck ", str.concat(str.from_int(vm.time_ms() - front_t0(acc)),
+        str.concat("ms (", str.concat(str.from_int(count_strs(plan_hitnames(plan))),
+        str.concat(" hit, ", str.concat(str.from_int(list.length(plan_misses(plan))), " miss)")))))))
+      }
+      // 只有整轮 typecheck 通过才允许落盘：错误单元若留下 .sig，下次
+      // warm run 会跳过它的定义，把 E0006 之类的错误一起跳掉。
+      if typecheck.count_errors(tc) == 0 && str.length(cache_dir) != 0 {
+        store_misses(reverse(plan_misses(plan)), cache_dir, plan_sighashes(plan),
+        typecheck.prog_env(tc), front_modslots(acc), extmap)
+      }
+      Frontend(tc, frontacc_tables(acc), frontacc_consts(acc))
+    }
+    ChunkNext(c, st) -> {
+      let fs = reverse(chunk_forms(c))
+      let tables2 = list.append(typecheck.ctor_label_tables(fs), frontacc_tables(acc))
+      let consts2 = list.append(lower-ast.const_forms(fs), frontacc_consts(acc))
+      let plan = front_plan(acc)
+      match chunk_unit(c) {
+        // 主文件块：不在 sig cache 计划里，但自身 form 仍要按当前 seed 推断。
+        option.None -> {
+          let p = typecheck.infer_program_seeded(fs, plan_seed(plan))
+          let acc2 = FrontAcc(plan, list.append(typecheck.get_errors(p), front_errors(acc)),
+          merge_slots(front_slots(acc), typecheck.prog_fslots(p)), tables2, consts2, 1,
+          front_t0(acc), front_modslots(acc))
+          front_loop(stream, st, extmap, cache_dir, verbose, acc2)
+        }
+        option.Some(u) -> if str.length(cache_dir) == 0 {
+          let p = typecheck.infer_program_seeded(fs, plan_seed(plan))
+          let bindings = modsig.unit_bindings(fs, unit_prefix(unit_name(u)),
+          typecheck.prog_env(p), nil)
+          let plan2 = CachePlan(plan_sighashes(plan), list.append(bindings, plan_seed(plan)),
+          plan_hitnames(plan), plan_skipnames(plan), plan_misses(plan), plan_fslots(plan))
+          let acc2 = FrontAcc(plan2, list.append(typecheck.get_errors(p), front_errors(acc)),
+          merge_slots(front_slots(acc), typecheck.prog_fslots(p)), tables2, consts2, 1,
+          front_t0(acc), front_modslots(acc))
+          front_loop(stream, st, extmap, cache_dir, verbose, acc2)
+        } else {
+          let plan2 = plan_cache(cons(u, nil), cache_dir, plan_sighashes(plan),
+          plan_seed(plan), plan_hitnames(plan), plan_skipnames(plan),
+          plan_misses(plan), plan_fslots(plan), extmap, verbose)
+          if str_in_strs(unit_name(u), plan_skipnames(plan2)) {
+            // 命中：定义不推断，声明与槽位表都来自 .sig 条目。
+            let acc2 = FrontAcc(plan2, front_errors(acc),
+            merge_slots(front_slots(acc), plan_fslots(plan2)), tables2, consts2, 0,
+            front_t0(acc), front_modslots(acc))
+            front_loop(stream, st, extmap, cache_dir, verbose, acc2)
+          } else {
+            let p = typecheck.infer_program_seeded(fs, plan_seed(plan2))
+            // 逐模块推断：miss 模块的声明也要立刻进 seed，否则下游模块
+            // 引用它时报 has no export（整程序一次推断时天然可见）。
+            let bindings = modsig.unit_bindings(fs, unit_prefix(unit_name(u)),
+            typecheck.prog_env(p), nil)
+            let plan3 = CachePlan(plan_sighashes(plan2),
+            list.append(bindings, plan_seed(plan2)), plan_hitnames(plan2),
+            plan_skipnames(plan2), plan_misses(plan2), plan_fslots(plan2))
+            let modslots2 = cons(ModSlots(str.to_sym(unit_name(u)),
+            typecheck.prog_fslots(p)), front_modslots(acc))
+            let acc2 = FrontAcc(plan3, list.append(typecheck.get_errors(p), front_errors(acc)),
+            merge_slots(merge_slots(front_slots(acc), plan_fslots(plan2)),
+            typecheck.prog_fslots(p)), tables2, consts2, 1, front_t0(acc), modslots2)
+            front_loop(stream, st, extmap, cache_dir, verbose, acc2)
+          }
+        }
+      }
+    }
+  }
+}
+
+fn front_t0(a : FrontAcc) -> Int { match a { FrontAcc(_, _, _, _, _, _, t, _) -> t } }
 
 // seq_units(seq, acc) — the unit entries of the splice sequence, in splice
 // order (= topo order, dependencies first).
@@ -2784,21 +2937,21 @@ fn plan_misses(p : CachePlan) -> List(Unit) { match p { CachePlan(_, _, _, _, m,
 fn plan_fslots(p : CachePlan) -> List(typecheck.FSlot) { match p { CachePlan(_, _, _, _, _, fs) -> fs } }
 
 // plan_cache(units, cachedir, sighashes, seed, hitnames, skipnames,
-//             misses, verbose) -> CachePlan
+//             misses, fslots, extmap, verbose) -> CachePlan
 // A source miss is checked immediately in isolation. If its exports remain
 // unchanged, its new signature is available to later dependents, which may
 // then hit despite this module being rechecked.
 fn plan_cache(units : List(Unit), cachedir, sighashes : List(SigHash), seed,
 hitnames : List(String), skipnames : List(String), misses : List(Unit),
-fslots : List(typecheck.FSlot), verbose) -> CachePlan {
+fslots : List(typecheck.FSlot), extmap, verbose) -> CachePlan {
   if null?(units) {
     CachePlan(sighashes, seed, hitnames, skipnames, misses, fslots)
   } else {
     let u = car(units)
     let name = unit_name(u)
     let source = unit_source(u)
-    let ownforms = unit_own(u)
-    let deps = modsig.unit_dep_names(ownforms, name, nil)
+    let ownforms = load_unit(u, extmap)
+    let deps = unit_deps(u)
     let dpr = dep_pairs(deps, sighashes)
     let t0 = vm.time_ms()
     if pairs_ok(dpr) == 0 {
@@ -2806,7 +2959,7 @@ fslots : List(typecheck.FSlot), verbose) -> CachePlan {
         print(str.concat("[sig] miss ", str.concat(name, " (dependency rechecking)")))
       }
       plan_cache(cdr(units), cachedir, sighashes, seed, hitnames,
-      skipnames, cons(u, misses), fslots, verbose)
+      skipnames, cons(u, misses), fslots, extmap, verbose)
     } else {
       let key = sig_key(source, pairs_list(dpr))
       let text = file.read(modsig.sig_path(cachedir, name, key))
@@ -2822,7 +2975,7 @@ fslots : List(typecheck.FSlot), verbose) -> CachePlan {
         let pre_errors = typecheck.get_errors(pre)
         if null?(pre_errors) {
           let bindings = modsig.unit_bindings(ownforms, unit_prefix(name), typecheck.prog_env(pre), nil)
-          let etext = modsig.entry_text(bindings, unit_fslots(ownforms, typecheck.prog_fslots(pre)))
+          let etext = modsig.entry_text(bindings, typecheck.prog_fslots(pre))
           let sh = modsig.str_hash(etext)
           let seed2 = list.append(seed, bindings)
           if verbose == 1 {
@@ -2830,24 +2983,28 @@ fslots : List(typecheck.FSlot), verbose) -> CachePlan {
           }
           plan_cache(cdr(units), cachedir,
           cons(SigHash(str.to_sym(name), sh), sighashes), seed2,
-          hitnames, skipnames, cons(u, misses), fslots, verbose)
+          hitnames, skipnames, cons(u, misses), fslots, extmap, verbose)
 
         } else {
           if verbose == 1 { print(str.concat("[sig] miss ", name)) }
           plan_cache(cdr(units), cachedir, sighashes, seed,
-          hitnames, skipnames, cons(u, misses), fslots, verbose)
+          hitnames, skipnames, cons(u, misses), fslots, extmap, verbose)
         }
       } else {
         // 命中单元的槽位表随条目走，但它存的是上一轮推断的产物：传递依赖
         // 深处改了记录布局而直接依赖的签名没动时 key 不变、表会过期。对着
         // 当前 seed 里的声明逐条核，任何一条对不上就整体退回 miss。
         let eslots = modsig.entry_fslots(entry)
-        if typecheck.validate_fslots(eslots, seed) == 0 {
+        // 本模块自己的 TypeDecl 也在条目里：fslot 指向自身记录类型时，
+        // seed 里只有依赖的声明（模块还没推断），不把它并进来会把每个
+        // 带记录的模块误判成 stale，warm 路永远全量重查（#511）。
+        let venv = list.append(seed, modsig.entry_bindings(entry))
+        if typecheck.validate_fslots(eslots, venv) == 0 {
           if verbose == 1 {
             print(str.concat("[sig] miss ", str.concat(name, " (stale field layout)")))
           }
           plan_cache(cdr(units), cachedir, sighashes, seed, hitnames,
-          skipnames, cons(u, misses), fslots, verbose)
+          skipnames, cons(u, misses), fslots, extmap, verbose)
         } else {
           let dt = vm.time_ms() - t0
           if verbose == 1 {
@@ -2857,7 +3014,7 @@ fslots : List(typecheck.FSlot), verbose) -> CachePlan {
           plan_cache(cdr(units), cachedir,
           cons(SigHash(str.to_sym(name), modsig.entry_sighash(entry)), sighashes),
           list.append(seed, modsig.entry_bindings(entry)), cons(name, hitnames),
-          cons(name, skipnames), misses, list.append(eslots, fslots), verbose)
+          cons(name, skipnames), misses, list.append(eslots, fslots), extmap, verbose)
         }
       }
     }
@@ -2882,72 +3039,9 @@ fn dep_pairs_loop(deps, sighashes : List(SigHash), acc : List(DepPair)) -> DepPa
   }
 }
 
-// unit_dotted_syms(forms) — 收集单元树里「值位置点分原子」的名字（form 序，
-// 可有重复）。签名缓存的落盘侧用它对齐本轮推断的槽位表（unit_fslots）：
-// 只扫 define/const 的值槽（nth 2）——external_fn / define 的名字槽、type
-// 声明、import 行都可能出现点分名字（str.split 这类外签名），但那些不是
-// 表达式，按值位置误收会把外签名混进槽位表。与 expand_field_read 同一种
-// 走法：跳过调用头与 quote 载荷。模式绑定是裸名，天然无点分。
-fn unit_dotted_syms(forms : List(form.Form)) -> List(Symbol) {
-  if null?(forms) {
-    nil
-  } else {
-    let items = form.items(car(forms))
-    let head = form.nth(items, 0)
-    let rest = unit_dotted_syms(cdr(forms))
-    if form.is_sym(head, 'define) || form.is_sym(head, 'define_pub) || form.is_sym(head, 'const) {
-      dotted_syms_in(form.nth(items, 2), rest)
-    } else {
-      rest
-    }
-  }
-}
-
-fn dotted_syms_in(e : form.Form, acc : List(Symbol)) -> List(Symbol) {
-  match e {
-    form.FAtom(ast.CSym(s)) -> if is_dotted_sym(s) == 1 { cons(s, acc) } else { acc }
-    form.FAtom(_) -> acc
-    form.FList(items) -> {
-      if form.is_sym(form.nth(items, 0), 'quote) {
-        acc
-      } else {
-        dotted_syms_in_list(cdr(items), acc)
-      }
-    }
-  }
-}
-
-fn dotted_syms_in_list(forms : List(form.Form), acc : List(Symbol)) -> List(Symbol) {
-  if null?(forms) {
-    acc
-  } else {
-    dotted_syms_in_list(cdr(forms), dotted_syms_in(car(forms), acc))
-  }
-}
-
-fn is_dotted_sym(s : Symbol) -> Int {
-  if str.index_of(str.sym_to_str(s), ".") >= 0 { 1 } else { 0 }
-}
-
-// unit_fslots(ownforms, slots) — 单元的槽位记录：值位置的点分名在本轮推断
-// 槽位表里的对应条目（顺序 = form 序）。签名缓存条目存的就是这份——命中
-// 单元不推断，位置化通道的表由条目补齐。同名重复出现给重复条目（同槽无碍，
-// expand/merge 都按先到的取）。
-fn unit_fslots(ownforms : List(form.Form), slots : List(typecheck.FSlot)) -> List(typecheck.FSlot) {
-  syms_fslots(unit_dotted_syms(ownforms), slots)
-}
-
-fn syms_fslots(names : List(Symbol), slots : List(typecheck.FSlot)) -> List(typecheck.FSlot) {
-  match names {
-    nil -> nil
-    cons(nm, rest) -> {
-      match assoc_by(typecheck.fslot_name, nm, slots) {
-        option.None -> syms_fslots(rest, slots)
-        option.Some(fs) -> cons(fs, syms_fslots(rest, slots))
-      }
-    }
-  }
-}
+// 签名条目的槽位表 = 该模块自己那趟推断记下的 prog_fslots：逐模块推断后
+// 它天然只有本模块的记录（局部名 p.x 在别模块指向别类型，不能跨模块按名字
+// 取）；整程序表里先到先取的老做法会让 .sig 存进别模块的槽（#511）。
 
 // sig_key(source, pairs) — cache key：自身源码 + 每个直接依赖的签名哈希，
 // 上游任何签名变化都会改下游的 key。与 modsig.eff_key 逐字节同式
@@ -2966,74 +3060,28 @@ fn dep_key_text(pairs : List(DepPair)) -> String {
   }
 }
 
-// tc_filter_seq(seq, hitnames, acc) — the typechecked form list. Hit units
-// contribute only their type / external_fn / import forms, so ctor and
-// C-signature registration happens in the same order as a whole-program
-// pass (their fn/const bindings come from the cache seed instead); miss
-// units and all loose forms contribute everything.
-fn tc_filter_seq(seq : List(Splice), hitnames : List(String), acc : List(form.Form))
--> List(form.Form) {
-  if null?(seq) {
-    reverse(acc)
-  } else {
-    match car(seq) {
-      SpliceU(u) -> {
-        let ownforms = unit_own(u)
-        let acc2 = if str_in_strs(unit_name(u), hitnames) {
-          rev_app(keep_cached_forms(ownforms, nil), acc)
-        } else {
-          rev_app(ownforms, acc)
-        }
-        tc_filter_seq(cdr(seq), hitnames, acc2)
-      }
-      SpliceF(f) -> tc_filter_seq(cdr(seq), hitnames, cons(f, acc))
-    }
-  }
-}
-
-// Cached units keep only order-relevant declarations: type forms register
-// constructors (the ctor schemes are also in the signature so dependents
-// still invalidate), external_fn forms keep C-module call sites checked
-// strictly, import forms are inert. define/define_pub/const/type-sig are
-// covered by the seeded bindings (a type-sig's raw annotated arrow would
-// shadow the fully generalized cached scheme — wrong, so it is dropped).
-fn keep_cached_forms(forms : List(form.Form), acc) -> List(form.Form) {
-  if null?(forms) {
-    acc
-  } else {
-    let f = car(forms)
-    let head = form.nth(form.items(f), 0)
-    let acc2 = if form.is_sym(head, 'type) {
-      cons(f, acc)
-    } else {
-      if form.is_sym(head, 'external_fn) {
-        cons(f, acc)
-      } else {
-        if form.is_sym(head, 'import) { cons(f, acc) } else { acc }
-      }
-    }
-    keep_cached_forms(cdr(forms), acc2)
-  }
-}
-
-// store_misses(misses, cachedir, sighashes, env) — write fresh entries for
-// every rechecked module, in topo order: by the time a module is stored,
-// its dependencies' new signature hashes are already in sighashes, so the
+// store_misses(misses, cachedir, sighashes, env, modslots, extmap) — write fresh
+// entries for every rechecked module, in topo order: by the time a module is
+// stored, its dependencies' new signature hashes are already in sighashes, so the
 // key written here matches the key the next cold lookup will compute.
 fn store_misses(misses : List(Unit), cachedir, sighashes : List(SigHash), env,
-prog_slots : List(typecheck.FSlot)) -> List(SigHash) {
+modslots : List(ModSlots), extmap) -> List(SigHash) {
   if null?(misses) {
     sighashes
   } else {
     let u = car(misses)
     let name = unit_name(u)
     let source = unit_source(u)
-    let ownforms = unit_own(u)
-    let deps = modsig.unit_dep_names(ownforms, name, nil)
+    let ownforms = load_unit(u, extmap)
+    let deps = unit_deps(u)
     let dpr = dep_pairs(deps, sighashes)
     if pairs_ok(dpr) == 1 {
       let bindings = modsig.unit_bindings(ownforms, unit_prefix(name), env, nil)
-      let etext = modsig.entry_text(bindings, unit_fslots(ownforms, prog_slots))
+      let slots = match assoc_by(modslots_name, str.to_sym(name), modslots) {
+        option.Some(m) -> modslots_slots(m)
+        option.None -> nil
+      }
+      let etext = modsig.entry_text(bindings, slots)
       let sh = modsig.str_hash(etext)
       let key = sig_key(source, pairs_list(dpr))
       let rc = modsig.sig_store(cachedir, name, key, source, etext, sh)
@@ -3041,10 +3089,10 @@ prog_slots : List(typecheck.FSlot)) -> List(SigHash) {
         die_msg(str.concat("lisp-backend: sig cache write failed: ",
         str.concat(modsig.sig_path(cachedir, name, key), "\n")))
       }
-      store_misses(cdr(misses), cachedir, cons(SigHash(str.to_sym(name), sh), sighashes), env, prog_slots)
+      store_misses(cdr(misses), cachedir, cons(SigHash(str.to_sym(name), sh), sighashes), env, modslots, extmap)
     } else {
       // unreachable in topo order — skip rather than write a bad key
-      store_misses(cdr(misses), cachedir, sighashes, env, prog_slots)
+      store_misses(cdr(misses), cachedir, sighashes, env, modslots, extmap)
     }
   }
 }
@@ -3210,13 +3258,21 @@ fn compile_ta(src, out, cache_dir, emit_kl, emit_kl_dir, with_cov, verbose) {
     result.Err(msg) -> die(str.concat("module: ", msg))
     result.Ok(ri) -> ri
   }
-  let forms = imports_forms(resolved)
   let seq = imports_seq(resolved)
+  let extmap = imports_extmap(resolved)
+  // 块流按需从 Unit 源文本重建 forms；typecheck 与两遍编译尾段各走一遍，
+  // 同一份块内容、同一套编号规则（#511）。两者的**块序不同**：typecheck
+  // 必须按依赖拓扑序（声明先于引用），尾段必须保持历史 flat 序（编号/
+  // emit-kl 文件形状逐字节不变）。
+  let tac = ta_chunks(seq, extmap)
+  let tc_stream = tc_chunks(seq, extmap)
+  let stream = ta_stream_chunks(tac)
   // sig cache：argv[2] 传 cache_dir（run_tavm 传项目级 .build/modules），
   // 缺省/空串关闭。没有 cache 时每次 run 都全量 typecheck 全部依赖模块
   // ——corpus/make test 逐文件调用会被放大成几十分钟（CI 实测）。
   let cd = if null?(cache_dir) { "" } else { cache_dir }
-  let tc = typecheck_cached(forms, seq, cd, verbose)
+  let front = typecheck_cached(tc_stream, extmap, cd, verbose)
+  let tc = front_tc(front)
   if typecheck.count_errors(tc) > 0 {
     // 富报告（pub）：首行 "typecheck: N type error(s) found" +
     // [E00xx] 明细（含 E0005 non-exhaustive——负例 expect 的文案只在
@@ -3224,35 +3280,35 @@ fn compile_ta(src, out, cache_dir, emit_kl, emit_kl_dir, with_cov, verbose) {
     // 单次写 stderr（die_msg 的约束）：拆开写会把报告从合并捕获里抹掉。
     die_msg(str.concat(typecheck_report(tc, text, disp_with_aliases(disp_names(seq, nil), collect_aliases(parsed, nil)), root), "lisp-backend: typecheck\n"))
   }
-  // 记录构造/更新：标签 -> 槽位表（从声明里扫出来），在 typecheck 之后、
-  // lower 之前把 ('ctor.labels …) 位置化成和位置构造一样的 tuple。
-  let tables = typecheck.ctor_label_tables(forms)
-  // 字段读位置化（issue #527）：`p.x` 原子 -> (tuple-ref p slot)。env 区分
-  // 引用与字段读，槽位表来自 typecheck 的记录。
+  // 记录构造/更新、字段读位置化需要的表都在 typecheck 那一趟里按模块收好：
+  // 只有声明与 const 头（小）跨块留下，函数体 forms 已弃。
+  let tables = front_tables(front)
   let fctx = FieldCtx(typecheck.prog_env(tc), typecheck.prog_fslots(tc))
-  let expanded = expand_records_forms(expand_field_reads(forms, fctx), tables)
-  // --cov 插桩：标记（begin (cov.line f l) s）是 parser 插的，typecheck 靠
-  // builtin env 里的一条 cov.line 承诺认它（不再有「宿主模块豁免」）。变换
-  // 落在 typecheck 之后、lower 之前 —— 类型检查看到的是未插桩的 form 树
-  // （签名缓存照旧），产物带 (cov.hit k) 计数器，k -> file:line 侧表写到
-  // <out>.covmap。
-  // 下游全部吃 form.Form：covinst 插桩与 lower-ast 降级都直接接这棵树，
-  // 源树侧不再有 Form → 未类型化的转换（只剩 C 边界那一处 from_untyped）。
-  let wrapped = if with_cov == 1 {
-    let ir = covinst.instrument(expanded)
+  // const 内联表是唯一必须整程序先建的东西：const 声明是程序级的，引用
+  // 可以跨模块（`log.DEBUG`），而 lower 只在给定 form 表里找 const。
+  // 尾段按 64 form 切批，故两路都必须共用这张表（否则引用与声明落在不同
+  // 批时，未内联的常量名会被当成普通符号编进词流）。
+  let ctab = lower-ast.const_table(expanded_forms(front_consts(front), tables, fctx))
+  // --cov 插桩：计数号 k 是**整程序**编号，分块会让每块从 0 重数 ——
+  // 故 --cov 唯一一处显式重建整棵 form 树（collect_forms），当作单块交给
+  // 同一个尾段。普通路不付这份驻留。
+  if with_cov == 1 {
+    let forms = collect_forms(stream, 0, nil)
+    let ir = covinst.instrument(expanded_forms(forms, tables, fctx))
     covinst.write_covmap(str.concat(out, ".covmap"), covinst.inst_rows(ir))
-    covinst.inst_forms(ir)
+    compile_chunks(once_stream(reverse(covinst.inst_forms(ir))), "",
+    fn(fs : List(form.Form)) { lower-ast.lower_program_nomain(fs, ctab) }, out, nil, nil, 1)
   } else {
-    expanded
+    compile_chunks(stream, ta_manifest(tac),
+    fn(fs : List(form.Form)) { ta_prep(fs, tables, fctx, ctab) }, out, emit_kl, emit_kl_dir, 1)
   }
-  let tops = lower-ast.lower_program(wrapped)
-  if null?(emit_kl) == false {
-    file.write(emit_kl, kl.write_program(form.encode_program(tops)))
-  }
-  if null?(emit_kl_dir) == false {
-    emit_kl_chunks(emit_kl_dir, seq, tables, fctx)
-  }
-  compile_low(tops, out)
+}
+
+// once_stream — 单块流（仅 --cov 用：插桩要求整程序编号）。
+fn once_stream(fs : List(form.Form)) -> ChunkStream {
+  ChunkStream(fn(i : Int) {
+    if i == 0 { ChunkNext(Chunk("", fs, option.None), 1) } else { ChunkEnd }
+  })
 }
 
 // ----------------------------------------------------------------
@@ -3453,81 +3509,157 @@ fn assign_value(assigns : List(form.Form), labels, slot) -> option.Option(form.F
 // const（TA const 不出口，跨块引用会被 typecheck 拒绝）和 main 调用
 // （归主文件块）；任何一边被破坏，门先红。
 
-// emit_kl_chunks — dir 下写逐模块 .kl + manifest。dir 必须已存在（调用方
-// 建目录；driver 不做 mkdir）。tables 是全局的标签->槽位表：声明可能落在
-// 别的块里，所以每次写块都用同一份（不是从块内 forms 重算）。
-fn emit_kl_chunks(dir, seq : List(Splice), tables, fctx : FieldCtx) {
-  let grouped = group_chunks(seq_tagged(seq, nil), nil, nil)
-  write_chunks(dir, dedupe_last(chunked_order(grouped), nil), chunked_chunks(grouped),
-  0, "", tables, fctx)
+// Chunk — 一块 form（反向累积；取用时 reverse）+ 归属名 + 可选 Unit。
+// unit = None 是主文件块；有 Unit 的块在每次消费时从源码现造 forms。
+type Chunk {
+  Chunk(name : String, forms : List(form.Form), unit : option.Option(Unit))
 }
 
-// Tagged — flat 顺序里的一个 form 连同它的归属单元名。
-type Tagged {
-  Tagged(node : form.Form, tag : String)
+fn chunk_name(c : Chunk) -> String { match c { Chunk(n, _, _) -> n } }
+fn chunk_forms(c : Chunk) -> List(form.Form) { match c { Chunk(_, f, _) -> f } }
+fn chunk_unit(c : Chunk) -> option.Option(Unit) { match c { Chunk(_, _, u) -> u } }
+
+// ChunkStep / ChunkStream — 两遍尾段共用的**按需块流**。state 是 Int：
+// .ta 路是描述符下标，--from-kl 路是文本偏移。每遍从 0 重新走，块内 forms
+// 只在 next 时造出来，消费完即弃；这是 #511 流式驻留的接缝。
+type ChunkStep {
+  ChunkEnd
+  ChunkNext(chunk : Chunk, state : Int)
 }
 
-fn tagged_node(t : Tagged) -> form.Form { match t { Tagged(n, _) -> n } }
-fn tagged_tag(t : Tagged) -> String { match t { Tagged(_, g) -> g } }
+type ChunkStream {
+  ChunkStream(next : fn(Int) -> ChunkStep)
+}
 
-// seq_tagged — seq_forms 的 tagged 版：重放 flat 顺序（单元 ownforms
-// 在同一位置按原序展开），每个 form 配上归属，返回 Tagged 表。
-// 归属标签是单元的**内部名**（unit_prefix）：mangled 后不含 '/'，才能
-// 直接充当 emit-kl-dir 的文件名（'00-<name>.kl'，manifest 同名）；显示名
-// 可能是带斜杠的 import 路径（docs/modules.md 显示名/内部名边界）。
-fn seq_tagged(seq : List(Splice), acc_rev : List(Tagged)) -> List(Tagged) {
-  if null?(seq) {
-    reverse(acc_rev)
+fn chunk_stream_next(s : ChunkStream, state : Int) -> ChunkStep {
+  match s { ChunkStream(f) -> f(state) }
+}
+
+// ChunkDesc — 块描述符：归属名 + 可选 Unit + 主文件 forms（正序）。
+type ChunkDesc {
+  ChunkDesc(name : String, unit : option.Option(Unit), forms : List(form.Form))
+}
+
+fn chunk_desc_name(d : ChunkDesc) -> String { match d { ChunkDesc(n, _, _) -> n } }
+fn chunk_desc_unit(d : ChunkDesc) -> option.Option(Unit) { match d { ChunkDesc(_, u, _) -> u } }
+fn chunk_desc_forms(d : ChunkDesc) -> List(form.Form) { match d { ChunkDesc(_, _, f) -> f } }
+
+// TaChunks — .ta 路的块流 + manifest 文本（后者只按描述符生成，不加载 forms）。
+type TaChunks {
+  TaChunks(stream : ChunkStream, manifest : String)
+}
+
+fn ta_stream_chunks(t : TaChunks) -> ChunkStream { match t { TaChunks(s, _) -> s } }
+fn ta_manifest(t : TaChunks) -> String { match t { TaChunks(_, m) -> m } }
+
+// tc_chunks — typecheck 专用块流：seq_units 的依赖拓扑序，每单元只推断一次。
+// 尾段另走 ta_chunks 的历史 flat 序；两路共用 load_unit 和 compile_chunks。
+// 拓扑序是逐模块 seeded 推断的前提：声明必须早于引用它的模块。
+fn tc_chunks(seq : List(Splice), extmap) -> ChunkStream {
+  let units = dedupe_first_units(seq_units(seq, nil), nil)
+  let descs = tc_descs(units, main_forms(seq, nil), nil)
+  ChunkStream(fn(i : Int) { ta_next(descs, extmap, i) })
+}
+
+fn dedupe_first_units(units : List(Unit), acc : List(Unit)) -> List(Unit) {
+  if null?(units) {
+    reverse(acc)
   } else {
-    match car(seq) {
-      SpliceU(u) -> seq_tagged(cdr(seq),
-      rev_app_tagged(unit_own(u), unit_prefix(unit_name(u)), acc_rev))
-      SpliceF(f) -> seq_tagged(cdr(seq), cons(Tagged(f, "main"), acc_rev))
+    let u = car(units)
+    let nm = unit_name(u)
+    if in_list(nm, unit_names(acc, nil)) {
+      dedupe_first_units(cdr(units), acc)
+    } else {
+      dedupe_first_units(cdr(units), cons(u, acc))
     }
   }
 }
 
-fn rev_app_tagged(lst : List(form.Form), tag : String, acc : List(Tagged)) -> List(Tagged) {
-  if null?(lst) { acc }
-  else { rev_app_tagged(cdr(lst), tag, cons(Tagged(car(lst), tag), acc)) }
+fn unit_names(units : List(Unit), acc : List(String)) -> List(String) {
+  if null?(units) { acc } else { unit_names(cdr(units), cons(unit_name(car(units)), acc)) }
 }
 
-// Chunk — 一个块：归属单元名 + 它的 form（反向累积，取用时 reverse）。
-type Chunk {
-  Chunk(name : String, forms : List(form.Form))
-}
-
-fn chunk_name(c : Chunk) -> String { match c { Chunk(n, _) -> n } }
-fn chunk_forms(c : Chunk) -> List(form.Form) { match c { Chunk(_, f) -> f } }
-
-// Chunked — group_chunks 的结果：块名表（每次出现都记，含重复，反向累积）
-// + 块表。
-type Chunked {
-  Chunked(order : List(String), chunks : List(Chunk))
-}
-
-fn chunked_order(g : Chunked) -> List(String) { match g { Chunked(o, _) -> o } }
-fn chunked_chunks(g : Chunked) -> List(Chunk) { match g { Chunked(_, c) -> c } }
-
-// group_chunks — tagged flat forms -> Chunked。块序取**末次出现**
-// （emit_kl_chunks 里 dedupe_last）：单元的 ownforms 在 flat 里连续，首末
-// 一致；主文件的 import 标记（inert，不产代码）会把 "main" 提前到头部，
-// 而主文件真实 forms 在 flat 末尾（imports 全在顶部时），逐字节门要求主
-// 文件块排在最后。块表是 name -> forms 的 assoc，同块 form 反向累积，
-// 重复键取最新（assoc_by 取第一个命中）。
-fn group_chunks(tagged : List(Tagged), order_rev : List(String), chunks : List(Chunk)) -> Chunked {
-  if null?(tagged) {
-    Chunked(reverse(order_rev), chunks)
+fn tc_descs(units : List(Unit), ms : List(form.Form), acc : List(ChunkDesc)) -> List(ChunkDesc) {
+  if null?(units) {
+    reverse(cons(ChunkDesc("main", option.None, ms), acc))
   } else {
-    let p = car(tagged)
-    let name = tagged_tag(p)
-    let node = tagged_node(p)
-    let new_chunks = match assoc_by(chunk_name, name, chunks) {
-      // 新块：块表顺序里排到最前，块内 form 反向累积
-      option.None -> cons(Chunk(name, cons(node, nil)), chunks)
-      option.Some(c) -> cons(Chunk(name, cons(node, chunk_forms(c))), chunks)
+    let u = car(units)
+    tc_descs(cdr(units), ms, cons(ChunkDesc(unit_prefix(unit_name(u)), option.Some(u), nil), acc))
+  }
+}
+
+// ta_chunks — seq -> 按需块流。块序仍取 flat 序的末次出现（主文件块最后），
+// emit-kl-dir 的 <NN>-<name>.kl + manifest 与旧实现同序同字节。
+fn ta_chunks(seq : List(Splice), extmap) -> TaChunks {
+  let descs = chunk_descs(dedupe_last(seq_tags(seq, nil), nil),
+  seq_units(seq, nil), main_forms(seq, nil), nil)
+  TaChunks(ChunkStream(fn(i : Int) { ta_next(descs, extmap, i) }),
+  manifest_descs(descs, 0, ""))
+}
+
+// seq_tags — flat 序里每项的归属名（单元内部名 / "main"）。
+fn seq_tags(seq : List(Splice), acc : List(String)) -> List(String) {
+  if null?(seq) {
+    reverse(acc)
+  } else {
+    match car(seq) {
+      SpliceU(u) -> seq_tags(cdr(seq), cons(unit_prefix(unit_name(u)), acc))
+      SpliceF(_) -> seq_tags(cdr(seq), cons("main", acc))
     }
-    group_chunks(cdr(tagged), cons(name, order_rev), new_chunks)
+  }
+}
+
+// main_forms — 主文件自己的 form（正序，含 import 标记）。只有一份模块，
+// 留着它不构成整程序驻留。
+fn main_forms(seq : List(Splice), acc_rev : List(form.Form)) -> List(form.Form) {
+  if null?(seq) {
+    reverse(acc_rev)
+  } else {
+    match car(seq) {
+      SpliceU(_) -> main_forms(cdr(seq), acc_rev)
+      SpliceF(f) -> main_forms(cdr(seq), cons(f, acc_rev))
+    }
+  }
+}
+
+fn chunk_descs(order : List(String), units : List(Unit),
+ms : List(form.Form), acc : List(ChunkDesc)) -> List(ChunkDesc) {
+  if null?(order) {
+    reverse(acc)
+  } else {
+    let nm = car(order)
+    let d = if nm == "main" {
+      ChunkDesc(nm, option.None, ms)
+    } else {
+      ChunkDesc(nm, option.Some(find_unit(nm, units)), nil)
+    }
+    chunk_descs(cdr(order), units, ms, cons(d, acc))
+  }
+}
+
+// find_unit — 内部名 -> seq 里的 Unit（名字唯一）。
+fn find_unit(nm : String, units : List(Unit)) -> Unit {
+  match units {
+    nil -> die(str.concat("internal: no unit for chunk ", nm))
+    cons(u, rest) -> if unit_prefix(unit_name(u)) == nm {
+      u
+    } else {
+      find_unit(nm, rest)
+    }
+  }
+}
+
+fn ta_next(descs : List(ChunkDesc), extmap, i : Int) -> ChunkStep {
+  if i >= list.length(descs) {
+    ChunkEnd
+  } else {
+    let d = list.nth(descs, i)
+    let u = chunk_desc_unit(d)
+    let fs = match u {
+      option.None -> chunk_desc_forms(d)
+      option.Some(x) -> load_unit(x, extmap)
+    }
+    ChunkNext(Chunk(chunk_desc_name(d), reverse(fs), u), i + 1)
   }
 }
 
@@ -3545,29 +3677,23 @@ fn in_list(x, lst) {
   if null?(lst) { false } else { if car(lst) == x { true } else { in_list(x, cdr(lst)) } }
 }
 
-fn write_chunks(dir, order : List(String), chunks : List(Chunk), i, manifest, tables, fctx : FieldCtx) {
-  if null?(order) {
-    file.write(str.concat(dir, "/manifest"), str.concat(manifest, "\n"))
+fn manifest_descs(descs : List(ChunkDesc), i : Int, acc : String) -> String {
+  if null?(descs) {
+    acc
   } else {
-    let name = car(order)
-    let forms = expand_records_forms(expand_field_reads(reverse(chunk_forms_of(name, chunks)), fctx), tables)
-    let tops = lower-ast.lower_program(forms)
-    let fname = str.concat(pad2(i), str.concat("-", str.concat(name, ".kl")))
-    file.write(str.concat(dir, str.concat("/", fname)), kl.write_program(form.encode_program(tops)))
-    let next_manifest = if manifest == "" { fname } else { str.concat(manifest, str.concat("\n", fname)) }
-    write_chunks(dir, cdr(order), chunks, i + 1, next_manifest, tables, fctx)
+    manifest_descs(cdr(descs), i + 1,
+    str.concat(acc, str.concat(kl_name(i, chunk_desc_name(car(descs))), "\n")))
   }
 }
 
-// chunk_forms_of(name, chunks) — 某块的 form（反向累积的原样返回，取用方
-// reverse）。不在表里 = 空块。
-fn chunk_forms_of(name : String, chunks : List(Chunk)) -> List(form.Form) {
-  match assoc_by(chunk_name, name, chunks) {
-    option.None -> nil
-    option.Some(c) -> chunk_forms(c)
+// collect_forms — 仅 --cov 需要整程序 form 树（插桩按整程序行号编号）。
+// 普通路不调用；这里显式重建整棵树，让"不驻留"的例外只有一个入口。
+fn collect_forms(stream : ChunkStream, state : Int, acc : List(form.Form)) -> List(form.Form) {
+  match chunk_stream_next(stream, state) {
+    ChunkEnd -> reverse(acc)
+    ChunkNext(c, st) -> collect_forms(stream, st, rev_app(reverse(chunk_forms(c)), acc))
   }
 }
-
 fn pad2(i) {
   if i < 10 { str.concat("0", str.from_int(i)) } else { str.from_int(i) }
 }
@@ -3613,20 +3739,37 @@ fn link_kl_read(out, i, acc) {
 //     的用户入口；手写 `.kl` 绕过全部静态检查是结构性事实，不是漏洞；
 //   * 不要试图给 `.kl` 补一层 typechecker —— 那要把 lower 丢掉的东西重新背
 //     回格式里，等于把已经移除的缺陷再加回来。
+// 流式批次大小（form 数，两条路共用一个粒度）：一批 lower/encode 出来的树
+// 用完即弃，所以批大则一块的树驻留大、批小则块数多，与产物无关。
+const CHUNK_FORMS = 64
+
 fn compile_kl(kl_path, out) {
   let text = file.read(kl_path)
   if null?(text) {
     die(str.concat("cannot read .kl file: ", kl_path))
   }
-  match kl.read_program(text) {
-    result.Err(msg) -> die(str.concat(".kl parse: ", msg))
-    result.Ok(forms) -> {
-      // .kl 读回的 form 表在**同一条** form → Top 边界上收敛（与 .ta 路在
-      // compile_low 汇合）。手写 .kl 可以写词表外的形状，故 None 是输入问题。
-      let tops = tops_or_die(form.parse_program(forms), "kl: form outside the .kl word list")
-      compile_low(tops, out)
+  // 读入也是流式的：每次最多 kl.read_batch(CHUNK_FORMS) 个 form，解析出的
+  // forms 交给尾段用完即弃；不再把整份 .kl form 树建在内存里（#511）。
+  let stream = ChunkStream(fn(pos : Int) {
+    if pos >= str.length(text) {
+      ChunkEnd
+    } else {
+      match kl.read_batch(text, pos, CHUNK_FORMS) {
+        result.Err(msg) -> { die(str.concat(".kl parse: ", msg)); ChunkEnd }
+        result.Ok(b) -> ChunkNext(Chunk("", reverse(kl.batch_forms(b)),
+        option.None), kl.batch_pos(b))
+      }
     }
-  }
+  })
+  compile_chunks(stream, "", fn(fs : List(form.Form)) { kl_tops(fs) }, out, nil, nil, 0)
+}
+
+// kl_tops — 一批 .kl form → tops。`.kl` 是 lower 的**产物**格式，故这里直接
+// 跨 form → Top 边界（不再 lower）：它与 .ta 路就在这个 Top 类型上汇合。
+// 手写 .kl 可以写词表外的形状，故 None 是输入问题（all_shaped 是逐 form 的，
+// 分批与整份读等价）。
+fn kl_tops(fs : List(form.Form)) -> List(ast.Top) {
+  tops_or_die(form.parse_program(fs), "kl: form outside the .kl word list")
 }
 
 // tops_or_die — Option(List(Top)) → List(Top)，None 就带着 stage 硬停。
@@ -3641,18 +3784,220 @@ fn tops_or_die(opt, stage) {
   }
 }
 
-// compile_low — 编译半程尾段：kl AST（List(Top)）→ .tabc。编译器的入参就是
-// Top 树（ast.ta），尾段自然从 Top 起；.ta 路与 .kl 路共用，所以「两条路同
-// 产物」不靠人工保持同步，而是结构上没有第二个尾段。
-fn compile_low(tops : List(ast.Top), out) {
-  // lib_src 是文本，AST 管线里读回 form 表、再跨过 form → Top 边界前置（同旧
-  // prelude 语义）。这份文本就是 `.kl` 词表里的东西，所以用同一个 reader（kl）
-  // 读——编译路径对 lib/sexp.dylib 的调用到此为止（C3）。
-  let prelude = tops_or_die(form.parse_program(prelude_forms()), "prelude: form outside the .kl word list")
-  match compile.compile(list.append(prelude, tops)) {
-    compile.Fail(msg) -> die(str.concat("reject: ", msg))
-    compile.Out(fns, consts) -> bytecode.write_bc(out, fns, consts)
+// =====================================================================
+// 流式编译尾段（#511）：块表 → .tabc
+// =====================================================================
+// 唯一尾段：`.ta` 路与 `--from-kl` 路都走 compile_chunks，差别只在入参的
+// 块表与每块的 form → Top 准备。整程序只存在两份累积结果（常量池 + 已展平
+// 字节码），不再建整程序 lower 树、整程序 FnRec 表。
+//
+// 两遍过同一个块流（compile.ta 的五个函数）：
+//   块 0 = prelude（lib_src 文本）—— 旧 `list.append(prelude, tops)` 的首部；
+//   块 1..n = 调用方给的块，顺序 = 整程序 flat 序（常量池/标签号/fid 编号
+//   逐块接着数，与整程序一次过完全同序）。
+// 每遍现取一块的 tops（lower 一次、用完即弃），所以 lower 树峰值 = 最大块。
+
+// Pass1 — 第一遍跨块累积的产物：scan 状态 + --emit-kl 的文本累加串 + 尾调用块的 manifest 行。
+type Pass1 { Pass1(st : compile.ScanSt, kl : String, tail : String) }
+
+fn compile_chunks(stream : ChunkStream, manifest : String,
+prep : fn(List(form.Form)) -> List(ast.Top), out, emit_kl, emit_kl_dir, add_main : Int) {
+  let p0 = prelude_tops()
+  let st0 = scan_or_die(p0, compile.scan_new())
+  match scan_stream(stream, 0, prep, st0, 0, "", emit_kl, emit_kl_dir, add_main, false) {
+    Pass1(st1, kltext, tail) -> {
+      // .kl 写在这里（第二遍之前）：与旧行为一致 —— 编译拒绝不影响 .kl 落盘。
+      if null?(emit_kl) == false {
+        file.write(emit_kl, kltext)
+      }
+      if null?(emit_kl_dir) == false {
+        file.write(str.concat(emit_kl_dir, "/manifest"), str.concat(manifest, tail))
+      }
+      let s0 = encode_or_die(p0, compile.entry_plan(st1))
+      match compile.finish(encode_stream(stream, 0, prep, s0, add_main, false)) {
+        compile.Fail(msg) -> die(str.concat("reject: ", msg))
+        compile.Out(fns, consts) -> bytecode.write_bc(out, fns, consts)
+      }
+    }
   }
+}
+
+// 第一遍：逐块 scan（收全局 + 折骨架），顺手写 .kl（enable 时）。
+// 块由 stream 的 Int state 按需给出；两遍各自从 0 开始，块序一致。
+fn scan_stream(stream : ChunkStream, state : Int,
+prep : fn(List(form.Form)) -> List(ast.Top), st : compile.ScanSt,
+i : Int, kltxt : String, emit_kl, emit_kl_dir, add_main : Int, saw_main : Bool) -> Pass1 {
+  match chunk_stream_next(stream, state) {
+    ChunkEnd -> if add_main == 1 && saw_main {
+      // main 调用补在**整程序末尾**，与整程序一次 lower 同位置；批次边界
+      // 不得把它挪到程序中间（.kl/.tabc 逐字节）。
+      let tops = lower-ast.main_call_tops()
+      let text = if kl_want(emit_kl, emit_kl_dir) {
+        kl.write_program(form.encode_program(tops))
+      } else { "" }
+      // 逐模块发射时尾调用单独成一个末块，manifest 也要带上它——否则
+      // link-kl 拼回的程序缺最后这个 form（G-E 先红）。
+      if null?(emit_kl_dir) == false {
+        write_kl_chunk(emit_kl_dir, i, "main-call", text)
+      }
+      let tail = if null?(emit_kl_dir) == false {
+        str.concat(kl_name(i, "main-call"), "\n")
+      } else { "" }
+      Pass1(scan_or_die(tops, st), kl_join(kltxt, text), tail)
+    } else {
+      Pass1(st, kltxt, "")
+    }
+    ChunkNext(c, st2) -> {
+      let want = kl_want(emit_kl, emit_kl_dir)
+      let saw2 = saw_main || forms_define_main(reverse(chunk_forms(c)))
+      match scan_batches(reverse(chunk_forms(c)), prep, st, "", want) {
+        // 块的 .kl 文本按**块**拼一次写/合（与分块前逐字节一致）：批只是
+        // 驻留粒度，不该泄漏进文件形状。
+        BatchDone(st3, modtxt) -> {
+          if null?(emit_kl_dir) == false {
+            write_kl_chunk(emit_kl_dir, i, chunk_name(c), modtxt)
+          }
+          let kltxt2 = if null?(emit_kl) == false { kl_join(kltxt, modtxt) } else { kltxt }
+          scan_stream(stream, st2, prep, st3, i + 1, kltxt2, emit_kl, emit_kl_dir, add_main, saw2)
+        }
+      }
+    }
+  }
+}
+
+// 第二遍：逐块真编（check_names + codegen + 展平）。
+fn encode_stream(stream : ChunkStream, state : Int,
+prep : fn(List(form.Form)) -> List(ast.Top), st : compile.Stream,
+add_main : Int, saw_main : Bool) -> compile.Stream {
+  match chunk_stream_next(stream, state) {
+    ChunkEnd -> if add_main == 1 && saw_main {
+      encode_or_die(lower-ast.main_call_tops(), st)
+    } else { st }
+    ChunkNext(c, st2) ->
+    encode_stream(stream, st2, prep,
+    encode_batches(reverse(chunk_forms(c)), prep, st),
+    add_main, saw_main || forms_define_main(reverse(chunk_forms(c))))
+  }
+}
+
+// kl_want — 本轮是否需要 .kl 文本（整 .kl 或逐模块 .kl 任一开着）。
+fn kl_want(emit_kl, emit_kl_dir) -> Bool {
+  if null?(emit_kl) == false { true } else { null?(emit_kl_dir) == false }
+}
+
+// forms_define_main — 本块是否定义了入口 main（lower_program_with 补调用
+// 的判据；流式路把它推迟到整程序末尾，见 scan_stream）。
+fn forms_define_main(forms : List(form.Form)) -> Bool {
+  if null?(forms) {
+    false
+  } else {
+    let items = form.items(car(forms))
+    let head = form.nth(items, 0)
+    if(form.is_sym(head, 'define) || form.is_sym(head, 'define_pub)) &&
+    sig_name(car(forms)) == 'main {
+      true
+    } else {
+      forms_define_main(cdr(forms))
+    }
+  }
+}
+
+// Rev — 批（反向累积，与 Chunk 约定一致）+ 剩下的 form 表。
+type Rev { Rev(batch : List(form.Form), rest : List(form.Form)) }
+
+// take_forms — 表头取至多 k 个（反向累积）。
+fn take_forms(forms : List(form.Form), k : Int, acc : List(form.Form)) -> Rev {
+  if k == 0 {
+    Rev(acc, forms)
+  } else {
+    match forms {
+      nil -> Rev(acc, nil)
+      [h | rest] -> take_forms(rest, k - 1, cons(h, acc))
+    }
+  }
+}
+
+// BatchDone — 一个块扫完：新状态 + 块 .kl 文本（want 时）。
+type BatchDone { BatchDone(st : compile.ScanSt, txt : String) }
+
+// scan_batches — 块的 form（正序）按 CHUNK_FORMS 切批，逐批 lower + scan，
+// tops 用完即弃 —— 块内不再整块驻留（#511）。want 时顺手把各批的 .kl 文本
+// 按 kl_join 拼成块文本（批文本本身已含 write_program 的换行形状）。
+fn scan_batches(fwd : List(form.Form), prep : fn(List(form.Form)) -> List(ast.Top), st : compile.ScanSt,
+txt : String, want : Bool) -> BatchDone {
+  if null?(fwd) {
+    BatchDone(st, txt)
+  } else {
+    match take_forms(fwd, CHUNK_FORMS, nil) {
+      Rev(br, rest) -> {
+        let tops = prep(reverse(br))
+        let text = if want { kl.write_program(form.encode_program(tops)) } else { "" }
+        scan_batches(rest, prep, scan_or_die(tops, st), kl_join(txt, text), want)
+      }
+    }
+  }
+}
+
+// encode_batches — 同上，真编：一批 tops 编完即弃（驻留边界就在这里）。
+fn encode_batches(fwd : List(form.Form), prep : fn(List(form.Form)) -> List(ast.Top), st : compile.Stream) -> compile.Stream {
+  if null?(fwd) {
+    st
+  } else {
+    match take_forms(fwd, CHUNK_FORMS, nil) {
+      Rev(br, rest) -> encode_batches(rest, prep, encode_or_die(prep(reverse(br)), st))
+    }
+  }
+}
+
+// ta_prep — .ta 路的块级 form 后处理 + lower。两个位置化（字段读 #527 / 记录
+// 构造）都是逐 form 纯映射，分块做与整程序一次做逐字节等价；tables 是全局
+// 标签表（声明可能落在别的块），所以每块用同一份。const 表是唯一不逐块的
+// 输入：它从整程序建一次，逐块共用（ctab）。
+fn ta_prep(fs : List(form.Form), tables, fctx : FieldCtx, ctab : List(form.Form)) -> List(ast.Top) {
+  lower-ast.lower_program_nomain(expanded_forms(fs, tables, fctx), ctab)
+}
+
+// expanded_forms — typecheck 后的两个位置化（字段读 → (tuple-ref p slot)、
+// 记录构造 → tuple）。纯 form → form 映射，只重建被改写的节点。
+fn expanded_forms(fs : List(form.Form), tables, fctx : FieldCtx) -> List(form.Form) {
+  expand_records_forms(expand_field_reads(fs, fctx), tables)
+}
+
+fn scan_or_die(tops : List(ast.Top), st : compile.ScanSt) -> compile.ScanSt {
+  match compile.scan_chunk(tops, st) {
+    compile.ScanDup(msg) -> die(str.concat("reject: ", msg))
+    compile.ScanOk(s2) -> s2
+  }
+}
+
+fn encode_or_die(tops : List(ast.Top), st : compile.Stream) -> compile.Stream {
+  match compile.encode_chunk(tops, st) {
+    compile.EncFail(msg) -> die(str.concat("reject: ", msg))
+    compile.EncOk(s2) -> s2
+  }
+}
+
+// kl_join — 批 / 块 / 尾调用的文本都按同一条规则拼：每段是 write_program
+// 的结果（零 form 为空串、首 form 裸出、段尾自带 "\n"），所以段间只补一个
+// "\n" 就得到与整程序一次 write_program 逐字节相同的形状。
+fn kl_join(acc : String, text : String) -> String {
+  if text == "" { acc } else if acc == "" { text } else { str.concat(acc, str.concat("\n", text)) }
+}
+
+fn kl_name(i : Int, name : String) -> String {
+  str.concat(pad2(i), str.concat("-", str.concat(name, ".kl")))
+}
+
+// write_kl_chunk — 写一块的 .kl 文本（dir 必须已存在：调用方建目录，driver
+// 不做 mkdir）。
+fn write_kl_chunk(dir, i : Int, name : String, text : String) {
+  file.write(str.concat(dir, str.concat("/", kl_name(i, name))), text)
+}
+
+// prelude_tops — lib_src（lisp 语法文本）→ form 表 → tops。它是文本，用 .kl
+// reader 读（编译路径对 lib/sexp.dylib 的调用到此为止，C3）。
+fn prelude_tops() -> List(ast.Top) {
+  tops_or_die(form.parse_program(prelude_forms()), "prelude: form outside the .kl word list")
 }
 
 // prelude_forms — bytecode.lib_src()（lisp 语法文本）→ form 表，.kl reader 读。
