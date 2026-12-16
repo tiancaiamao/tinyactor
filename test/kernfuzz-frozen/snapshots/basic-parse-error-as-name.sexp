@@ -1,1 +1,1 @@
-((define (f parse_error) parse_error) (define (parse_error a) (+ a 1)) (define (use_shadowed) (let parse_error 3 (+ parse_error 1))) (define (main) (begin (print (f 42)) (print (parse_error 7)) (print (use_shadowed)) (print "PASS"))))
+((define (f parse_error) parse_error) (type-sig parse_error (String Int) Int) (define (parse_error msg n) n) (define (use_shadowed) (let parse_error 3 (+ parse_error 1))) (define (main) (begin (print (f 42)) (print (parse_error "x" 5)) (print (use_shadowed)) (print "PASS"))))

@@ -98,16 +98,27 @@ fn const_entry(f : form.Form) -> form.Form {
   form.lst([form.nth(items, 1), form.nth(items, 2)])
 }
 
-fn collect_consts(forms : List(form.Form), acc : List(form.Form)) -> List(form.Form) {
+// collect_const_decls(forms, acc) — 挑出 `(const NAME value)` form 本身（倒序）。
+// 内联只用到它们的名字与值（const_entry 抽成二元对），但分块前的 const 表也
+// 需要声明本身：两张位置化表是逐 form 纯映射，只喂 const 声明就够（const_forms）。
+fn collect_const_decls(forms : List(form.Form), acc : List(form.Form)) -> List(form.Form) {
   if null?(forms) {
     acc
   } else {
     let f = car(forms)
     if form.is_sym(form.nth(form.items(f), 0), 'const) {
-      collect_consts(cdr(forms), cons(const_entry(f), acc))
+      collect_const_decls(cdr(forms), cons(f, acc))
     } else {
-      collect_consts(cdr(forms), acc)
+      collect_const_decls(cdr(forms), acc)
     }
+  }
+}
+
+fn const_entries(decls : List(form.Form)) -> List(form.Form) {
+  if null?(decls) {
+    nil
+  } else {
+    cons(const_entry(car(decls)), const_entries(cdr(decls)))
   }
 }
 
@@ -309,11 +320,27 @@ fn filter_const_forms(forms : List(form.Form), acc : List(form.Form)) -> List(fo
 // Resolve compile-time constants: inline (const NAME expr) values into the
 // AST and drop the const forms. Scope-aware: lambda params, let bindings and
 // match/receive pattern vars shadow const names in their bodies.
-fn resolve_const_forms(forms : List(form.Form)) -> List(form.Form) {
-  let consts = collect_consts(forms, nil)
-  let resolved_consts = resolve_const_values(consts, consts)
-  let clean_forms = filter_const_forms(forms, nil)
-  resolve_forms(clean_forms, resolved_consts, nil)
+fn resolve_const_forms(forms : List(form.Form), consts : List(form.Form)) -> List(form.Form) {
+  resolve_forms(filter_const_forms(forms, nil), consts, nil)
+}
+
+// const_table(forms) — 整程序的 const 内联表（`(const NAME value)` → `(NAME value)`）。
+// 逐块 lower 的接缝（#511）：const 是**程序级**声明，引用可以跨模块（`log.DEBUG`），
+// 而 `lower_program` 只在给定 form 表里找 const —— 所以块界会把它切掉。
+// 调用方先用整程序建一次这张表，再拿它逐块调 lower_program_with。
+// 表本身只与 const 声明有关（数量级：十位），与程序规模无关。
+pub fn const_table(forms : List(form.Form)) -> List(form.Form) {
+  let consts = const_entries(const_forms(forms))
+  resolve_const_values(consts, consts)
+}
+
+// const_forms(forms) — 只挑出 `(const NAME value)` 那些 form（`const_table`
+// 的输入面）。整程序里只有它们需要先过位置化（记录构造 / 字段读）再进表：
+// 两张位置化表都是**逐 form 纯映射**，所以「整程序展开后取 const」与「只
+// 展开 const」逐字节相同，而后者不必把整棵展开树建出来（#511：那棵整程序
+// 展开树曾是 .ta 路的驻留峰值）。
+pub fn const_forms(forms : List(form.Form)) -> List(form.Form) {
+  collect_const_decls(forms, nil)
 }
 
 // ---------- 顶层：降级整个 program，出口就是 kl 的 AST ----------
@@ -323,14 +350,30 @@ fn resolve_const_forms(forms : List(form.Form)) -> List(form.Form) {
 // 没有错误通道：本层造的就是 Top 本身，形状由类型穷尽 match 钉住；「降不
 // 了」这种中间状态不存在，也不需要 `None` 当「下游可能不收」的告示。
 pub fn lower_program(forms : List(form.Form)) -> List(ast.Top) {
-  // const 内联见上文「const 内联」一节（本文件自带，scope-aware：lambda/let/
-  // match 变量 shadow const 名）——lisp compile 只认识「无 const 的 ast」，
-  // 对接层负责在 lowering 前把它变出来，编译器层不动。
-  let resolved = resolve_const_forms(forms)
-  let lowered = lower_forms(resolved)
-  // 补的调用包成单元素表：list.append 拼的是**元素**。
-  if defines_main(lowered) { list.append(lowered, cons(main_top(), nil)) } else { lowered }
+  lower_program_with(forms, const_table(forms))
 }
+
+// lower_program_with(forms, consts) — 用给定的 const 内联表降一份 form 表。
+// 整程序 = lower_program（表从自己建）；**逐块** = 表从整程序建一次、各块
+// 复用它（见 const_table）—— 两条路的 const 内联结果逐字节相同，差别只是
+// 前者一次降全部、后者一次降一块。
+// const 内联见上文「const 内联」一节（本文件自带，scope-aware：lambda/let/
+// match 变量 shadow const 名）——lisp compile 只认识「无 const 的 ast」，
+// 对接层负责在 lowering 前把它变出来，编译器层不动。
+pub fn lower_program_with(forms : List(form.Form), consts : List(form.Form)) -> List(ast.Top) {
+  let lowered = lower_program_nomain(forms, consts)
+  // 补的调用包成单元素表：list.append 拼的是**元素**。
+  if defines_main(lowered) { list.append(lowered, main_call_tops()) } else { lowered }
+}
+
+// lower_program_nomain / main_call_tops — 流式尾段的接缝（#511）：逐块 lower
+// 不补 main 调用，由 driver 在整个块流走完后补一次，位置与整程序一次降相同
+// （最后），避免批次边界把 (begin (main) nil) 挪到程序中间。
+pub fn lower_program_nomain(forms : List(form.Form), consts : List(form.Form)) -> List(ast.Top) {
+  lower_forms(resolve_const_forms(forms, consts))
+}
+
+pub fn main_call_tops() -> List(ast.Top) { cons(main_top(), nil) }
 
 // 补的调用是 (begin (main) nil)，不是裸 (main)。
 //

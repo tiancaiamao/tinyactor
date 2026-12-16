@@ -2,7 +2,7 @@
 //
 // C implementation: src/api.c — registered eagerly at VM startup
 // (vm_register_vm_module), unlike the lazy dylibs (str/file/os/net/timer).
-// This file only declares the eleven primitives, so `import "…:lib/vm"` is a
+// This file only declares the primitives, so `import "…:lib/vm"` is a
 // real file import: the compiler's own internals (lib/bootstrap/*.ta) and
 // the tests that drive them get their call sites typechecked instead of
 // relying on an implicit "this dotted name exists at runtime" assumption.
@@ -46,6 +46,12 @@
 
 external fn vm.time_ms() -> Int
 external fn vm.time_us() -> Int
+// backtrace() -> String: the calling process's TA call stack, leaf..root, one
+// "at <fn>\n" per frame (cap 64). Empty when the image has no walker (v1) or no
+// frames. Unlike the CRASH report it returns the stack as a value, so callers
+// can attach it to a returned error. Capture at the *source* of the error — an
+// actor that sends the error on carries only the snapshot it took here.
+external fn vm.backtrace() -> String
 external fn vm.get_arg(idx : Int) -> String
 external fn vm.cfunc_index(name : String) -> Int
 external fn vm.is_builtin_module(name : String) -> Bool

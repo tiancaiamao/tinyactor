@@ -183,6 +183,13 @@ static int do_ccall(VM *vm, Proc *p, long cf, long n, long base, long pc, long c
     uint64_t cc_t0 = 0;
     if (prof_enabled(vm))
         cc_t0 = prof_now_ns();
+    /* 发布调用点现场（同 TICK）：cfunc 里可能调 vm_walk_stack（vm.backtrace，
+     * 把栈作为值返回给调用者挂到 error 上）。p->pc/p->base 平时稀疏发布，
+     * cfunc 不经过 TICK；这里补上，walker 才能从调用点回溯整条 TA 调用链。
+     * p->sp 已由调用方 PUB_REGS 发布（入口栈深），无需再动。 */
+    p->pc = (int)pc;
+    p->base = base;
+    p->cbase = (int)cbase;
     Val r = vm->cfuncs[cf].fn(vm, p, cargv, (int)(n - 1));
     if (prof_enabled(vm)) {
         uint64_t t1 = prof_now_ns();
