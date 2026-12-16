@@ -161,31 +161,49 @@ Val cfunc_recv_commit(VM *vm, Proc *p, Val *a, int n) {
  * monitor — 目标死亡时投递 DOWN，返回 ref
  * ================================================================ */
 /* 挂 watcher：cfunc_monitor 与 cfunc_spawn_monitor 共用，调用方必须持
- * procs_lock —— proc_die 的 watcher 遍历同锁（issue #123 的约定）。 */
-static void watcher_add(Proc *t, int watcher_pid, Val ref) {
+ * procs_lock —— proc_die 的 watcher 遍历同锁（issue #123 的约定）。
+ * 返回 0 = 已挂上；-1 = 扩容失败（内存不足）。失败时 entry 不写、count 不动，
+ * 由调用方按既有约定 resource_die(p) 隔离本 actor —— 不留半挂的监视。 */
+static int watcher_add(Proc *t, int watcher_pid, Val ref) {
     if (t->watcher_count >= t->watcher_cap) {
-        t->watcher_cap = t->watcher_cap ? t->watcher_cap * 2 : 4;
-        t->watchers = realloc(t->watchers, t->watcher_cap * sizeof(int));
-        t->watcher_refs = realloc(t->watcher_refs, t->watcher_cap * sizeof(Val));
+        int cap = t->watcher_cap ? t->watcher_cap * 2 : 4;
+        /* 先扩 int 数组，再扩 Val 数组；watcher_cap 只在两段都成功后才推进，
+         * 所以 count 永远落在两个数组都真实拥有的容量内：第一段成功、第二段
+         * 失败时 watchers 只是比 cap 多留了空位（realloc 原地/搬家都保内容），
+         * 两个数组不会出现容量/计数错配，也不会有 NULL 指针落到 entry 写。 */
+        int *watchers = realloc(t->watchers, cap * sizeof(int));
+        if (!watchers)
+            return -1;
+        t->watchers = watchers;
+        Val *refs = realloc(t->watcher_refs, cap * sizeof(Val));
+        if (!refs)
+            return -1;
+        t->watcher_refs = refs;
+        t->watcher_cap = cap;
     }
     t->watchers[t->watcher_count] = watcher_pid;
     t->watcher_refs[t->watcher_count] = ref;
     t->watcher_count++;
+    return 0;
 }
 
 Val cfunc_monitor(VM *vm, Proc *p, Val *a, int n) {
     (void)n;
     uint32_t tpid = val_get_pid(a[0]);
     int ref = atomic_fetch_add(&vm->next_ref, 1) + 1;
-    int alive = 0;
+    int alive = 0, oom = 0;
     /* procs_lock 同时护住 watcher 数组与 proc_die 的 PROC_DEAD 发布。 */
     pthread_mutex_lock(&vm->procs_lock);
     Proc *t = (tpid < (uint32_t)vm->procs_cap) ? vm->procs[tpid] : NULL;
     if (t && atomic_load(&t->state) != PROC_DEAD) {
-        watcher_add(t, p->pid, val_int(ref));
-        alive = 1;
+        if (watcher_add(t, p->pid, val_int(ref)) != 0)
+            oom = 1; /* 目标还活着，不能走下面的 noproc 分支 */
+        else
+            alive = 1;
     }
     pthread_mutex_unlock(&vm->procs_lock);
+    if (oom)
+        return resource_die(p);
     if (!alive) {
         /* 目标已死：只给这个 ref 补一条 DOWN。arena 已关门，DOWN 的节点
          * 落在 chunk 上；消息经 frag_copy 序列化入队，之后 arena 丢弃即可。 */
@@ -213,8 +231,15 @@ Val cfunc_spawn_monitor(VM *vm, Proc *p, Val *a, int n) {
     /* procs_lock：与 cfunc_monitor / proc_die 的 watcher 约定同锁。子进程
      * 此刻未入队、pid 未发布，锁只是维持约定，不是在挡真实并发。 */
     pthread_mutex_lock(&vm->procs_lock);
-    watcher_add(np, p->pid, val_int(ref));
+    int added = watcher_add(np, p->pid, val_int(ref));
     pthread_mutex_unlock(&vm->procs_lock);
+    if (added != 0) {
+        /* 扩不出 watcher 位：子未建帧、未入队，按 proc_spawn_begin 的同款
+         * 收场静默丢掉它（否则它既不跑也不回收，active_procs 永不归零），
+         * 本 actor 走 resource_die 隔离死。 */
+        proc_die(vm, np, val_nil());
+        return resource_die(p);
+    }
     proc_frame_init(vm, np, fid, owned); /* 建帧即压闭包入 fn 槽成根 */
     runq_enqueue(vm, np->pid);
     trace_spawn(p->pid, np->pid);
