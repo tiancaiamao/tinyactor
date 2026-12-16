@@ -66,8 +66,11 @@ Commands:
                                + TA_ABI_VERSION / TA_BC_VERSION (same line
                                as `tavm --version`; the install root is
                                versioned as one unit, not per binary)
-  init                         Scaffold ./tinyactor.deps with this
-                               installation as a tree (then run `vendor`)
+    init                         Scaffold ./tinyactor.deps with this
+                               installation as a tree (then run `vendor`);
+                               writes .gitignore for a new project (vendor/,
+                               .build/, *.tabc are generated), leaving an
+                               existing one alone
   help                         Show this help
 
 Module resolution: an import name is written "<tree>:<path>" and resolves
@@ -76,7 +79,8 @@ first ancestor directory of the entry source that contains a vendor/
 directory. One root per build, one candidate per name: no bare names, no
 relative paths, no search, no stdlib fallback. Computed from the entry
 file, never from $PWD. Run `tinyactor init` once in a new project (it writes
-tinyactor.deps); `tinyactor vendor` re-materialises ./vendor/ from that file.
+tinyactor.deps and .gitignore); `tinyactor vendor` re-materialises ./vendor/
+from that file.
 EOF
             exit 1
 }
@@ -764,11 +768,17 @@ cmd_vendor() {
     fi
 }
 
-# cmd_init：给当前目录写一份 tinyactor.deps（没有则新建、有则补工具链那一行）
-# 并生成 vendor/。只补工具链那一行 —— 项目自己的树名工具链猜不出来
+# cmd_init：给当前目录写一份 tinyactor.deps（没有则新建、有则补工具链那一行）、
+# 生成 vendor/、并给新项目一份 .gitignore（vendor/ 、.build/ 、*.tabc 都是
+# 生成物，不入 git）。只补工具链那一行 —— 项目自己的树名工具链猜不出来
 # （arch/OS 恒定的发行树名是能猜的，`myproj  .` 这行得作者自己写）。
+#
+# .gitignore 是**只建不改**：没有就写一份，有就一个字都不碰（那是用户的文件，
+# 追加一行"vendor/"到别人的策略里比少一条忽略更糟）。不忽略的后果留在
+# note: 里 —— 第一脚 `git add .` 会把 vendor/ 提交进去，而那棵树可能是整份
+# 工具链 clone，且绕开 lock 的可复现语义（docs/modules.md §10）。
 cmd_init() {
-    local deps="$CALLER_DIR/tinyactor.deps" target
+    local deps="$CALLER_DIR/tinyactor.deps" gi="$CALLER_DIR/.gitignore" target
     target="$(relpath "$CALLER_DIR" "$SCRIPT_DIR")" || return 1
     if [ ! -f "$deps" ]; then
         {
@@ -781,8 +791,20 @@ cmd_init() {
         printf '%s\t%s\n' "$SELF_TREE" "$target" >> "$deps" || return 1
         echo "appended tinyactor.deps: $SELF_TREE"
     fi
+    if [ ! -f "$gi" ]; then
+        {
+            printf '# 生成物，不入 git：vendor/ 由 `tinyactor vendor` 从 tinyactor.deps 重建。\n'
+            printf '/vendor/\n'
+            printf '/.build/\n'
+            printf '*.tabc\n'
+        } > "$gi" || return 1
+        echo "created .gitignore"
+    elif ! grep -q 'vendor' "$gi"; then
+        echo "note: .gitignore 没有忽略 vendor/ —— 它是生成物，不入 git" >&2
+    fi
     cmd_vendor
 }
+
 
 
 # require_tavm — tavm 可执行探测（ensure_tavm_driver 与 run_image 共享：

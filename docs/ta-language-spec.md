@@ -910,7 +910,9 @@ import "tinyactor:lib/json" as j
 - 解析是一次机械拼接：`<根>/vendor/<树名>/<树内路径>.ta`。根 = 入口源文件
   向上第一个含 `vendor/` 的祖先目录。`tinyactor init` 在根目录建两样东西：
     `vendor/tinyactor -> <安装根>` 符号链接（工具链标准库树）+
-  `tinyactor.deps`（树清单）；第三方树照此加链接即可，没有别的隐藏文件
+  `tinyactor.deps`（树清单）；第三方树照此加链接即可，没有别的隐藏文件。
+  它另外给新项目写一份 `.gitignore`（`/vendor/`、`/.build/`、`*.tabc`），
+  已有则不动 —— 这些都是生成物，不入 git
 - **手建 `vendor/<树名>/` 目录就能 import**——不需要 `tinyactor.deps`
   登记、不需要符号链接（deps 只是 `tinyactor init` 的记录文件）
 - **卫生规则**：作用域内有与 import 别名同拼写的绑定时，`别名.成员` 这
