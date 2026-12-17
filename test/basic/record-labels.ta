@@ -4,6 +4,7 @@
 // 一条判据：一次调用要么全位置、要么全 label，不混（混用是 parse error）。
 type Rational { R(num : Int, den : Int) }
 type Point { Point(x : Int, y : Int) }
+type Box { Box(pt : Point, tag : Int) }
 
 fn mk(x : Int) -> Point { Point(x: x, y: 0) }
 
@@ -44,6 +45,17 @@ fn main() {
   let u = Point(..p, x: _r)
   match u {
     Point(a, b) -> print(a * 10 + b)
+  }
+
+  // 参数位置里嵌着更新：内层的 base 临时绑定不能遮住外层的（曾共用固定名
+  // `#r`，`Box(..bx, pt: Point(..p, y: 4))` 读不到 bx 的 tag —— 值错或崩
+  // `tuple-ref: index N out of range`）。
+  let bx = Box(pt: p, tag: 7)
+  let b2 = Box(..bx, pt: Point(..p, y: 4))
+  match b2 {
+    Box(pt, tag) -> match pt {
+      Point(a, b) -> print(a * 100 + b * 10 + tag)
+    }
   }
   print("PASS")
 }
