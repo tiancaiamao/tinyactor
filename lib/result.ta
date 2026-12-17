@@ -49,6 +49,14 @@ pub fn bind(f : fn(a) -> Result(b, e), r : Result(a, e)) -> Result(b, e) {
   }
 }
 
+// then: binder wrapper for the `use` syntax, the same shape as mpc.then.
+// `use x <- then(r); rest` desugars to the plain call then(r)(lambda(x) rest),
+// and then(r) consumes the continuation by delegating to bind — so `then` is
+// bind with its two arguments flipped, no new semantics.
+pub fn then(r : Result(a, e)) -> fn(fn(a) -> Result(b, e)) -> Result(b, e) {
+  fn(k) { bind(k, r) }
+}
+
 // try: Gleam's monadic chain. Same shape as bind — an Err short-circuits
 // untouched; the Ok value feeds the result-returning f.
 pub fn try(f : fn(a) -> Result(b, e), res : Result(a, e)) -> Result(b, e) {

@@ -468,6 +468,18 @@ fn parse_two() {
 }
 ```
 
+标准库里同形状的另一个消费者是 `result.then`（= 参数翻转的 `result.bind`），
+它让 `use` 也能串 Result，Err 短路、延续不被调用：
+
+```ta
+import "tinyactor:lib/result"
+
+fn add1(r : result.Result(Int, String)) -> result.Result(Int, String) {
+  use x <- result.then(r)
+  result.Ok(x + 1)   // 块尾必须是 Result：裸 print(...) 返回自由类型变量，不报错
+}
+```
+
 - `<-` 由 `<` `-` 两个 token 组成：`use < -x` 与 `use <-x` 无法区分，一律按绑定解析
 
 ### 5.5 控制流

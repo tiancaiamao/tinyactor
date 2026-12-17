@@ -1,6 +1,7 @@
 // test/basic/result-lib.ta — Exercise the result standard library
-// (lib/result.ta): map, map_err, bind, try, is_ok, is_err, or, unwrap,
-// unwrap_or. Both the Ok and the Err branch of every function is covered.
+// (lib/result.ta): map, map_err, bind, then, try, is_ok, is_err, or,
+// unwrap, unwrap_or. Both the Ok and the Err branch of every function is
+// covered.
 // Expected output:
 //   4
 //   0
@@ -23,9 +24,57 @@
 //   7
 //   7
 //   0
+//   2
+//   0
+//   CONT
+//   5
+//   bye
+//   3
+//   0
+//   0
+//   7
+//   0
+//   12
 //   PASS
 
 import "tinyactor:lib/result"
+
+// then: the `use` binder for Result. `use x <- then(r); rest` desugars to
+// then(r)(lambda(x) rest), so the Ok value flows into the continuation and
+// the block tail must be an explicit Result — a bare print(...) would typecheck
+// (its result is a free type var) but return whatever print returns.
+fn then_add1(r : result.Result(Int, String)) -> result.Result(Int, String) {
+  use x <- result.then(r)
+  result.Ok(x + 1)
+}
+
+// then on Err: the continuation never runs, so CONT is not printed and the
+// Err passes through untouched.
+fn then_short(r : result.Result(Int, String)) -> result.Result(Int, String) {
+  use x <- result.then(r)
+  print("CONT")
+  result.Ok(x)
+}
+
+// then chained: each use feeds the next; an Err at any link short-circuits.
+fn then_chain(a : result.Result(Int, String), b : result.Result(Int, String)) -> result.Result(Int, String) {
+  use x <- result.then(a)
+  use y <- result.then(b)
+  result.Ok(x + y)
+}
+
+// then discard form: `use <-` drops the Ok value, the continuation still runs.
+fn then_discard(r : result.Result(Int, String)) -> result.Result(Int, String) {
+  use <- result.then(r)
+  result.Ok(7)
+}
+
+// use after let: `use` may follow let bindings in the same block.
+fn then_after_let(r : result.Result(Int, String)) -> result.Result(Int, String) {
+  let base = 10
+  use x <- result.then(r)
+  result.Ok(base + x)
+}
 
 fn main() {
   // map: Ok value transformed, Err untouched
@@ -75,6 +124,29 @@ fn main() {
   // unwrap_or: value or default
   print(result.unwrap_or(0, result.Ok(7)))    // 7
   print(result.unwrap_or(0, result.Err("e"))) // 0
+
+  // then: `use` consumes a Result; an Ok feeds the continuation
+  print(result.unwrap_or(0, then_add1(result.Ok(1)))) // 2
+
+  // then: Err short-circuits — no CONT, and the Err value stays as it was
+  print(result.unwrap_or(0, then_short(result.Err("e")))) // 0
+  print(result.unwrap_or(0, then_short(result.Ok(5))))    // CONT then 5
+  match then_short(result.Err("bye")) {
+    result.Ok(v) -> print(str.from_int(v))
+    result.Err(e) -> print(e) // bye
+  }
+
+  // then: two `use` in a row; an Err at either link short-circuits
+  print(result.unwrap_or(0, then_chain(result.Ok(1), result.Ok(2))))           // 3
+  print(result.unwrap_or(0, then_chain(result.Ok(1), result.Err("e"))))       // 0
+  print(result.unwrap_or(0, then_chain(result.Err("e"), result.Ok(2))))       // 0
+
+  // then: discard form `use <-` throws the Ok value away
+  print(result.unwrap_or(0, then_discard(result.Ok(1))))    // 7
+  print(result.unwrap_or(0, then_discard(result.Err("e")))) // 0
+
+  // then: `use` after a let binding
+  print(result.unwrap_or(0, then_after_let(result.Ok(2)))) // 12
 
   print("PASS")
 }
