@@ -3326,11 +3326,12 @@ fn once_stream(fs : List(form.Form)) -> ChunkStream {
 // 再改这几格」。槽位表来自**声明**（typecheck.ctor_label_tables 扫 forms 里
 // 的 type），不是推断的副产物：签名缓存跳过的模块体只有声明可依，而声明本
 // 来就躺在 forms 里。
-fn expand_records_forms(forms : List(form.Form), tables) -> List(form.Form) {
+fn expand_records_forms(forms : List(form.Form), tables, depth : Int) -> List(form.Form) {
   if null?(forms) {
     nil
   } else {
-    cons(expand_records(car(forms), tables), expand_records_forms(cdr(forms), tables))
+    cons(expand_records(car(forms), tables, depth),
+    expand_records_forms(cdr(forms), tables, depth))
   }
 }
 
@@ -3410,7 +3411,7 @@ fn expand_field_read(e : form.Form, fctx : FieldCtx) -> form.Form {
 
 // expand_records — 深走 form 树，把 ('ctor.labels …) 就地换成位置构造。quoted
 // 数据整棵跳过（构造器名/标签都是 (quote Name)，换掉就没法再对表）。
-fn expand_records(e : form.Form, tables) -> form.Form {
+fn expand_records(e : form.Form, tables, depth : Int) -> form.Form {
   match e {
     form.FAtom(_) -> e
     form.FList(items) -> {
@@ -3422,21 +3423,33 @@ fn expand_records(e : form.Form, tables) -> form.Form {
         // base 与字段值里还可能嵌着更新（R(..S(..r, a: 1), b: 2)）：先递归展开再
         // 拼 tuple。assigns 整棵走通用递归是安全的——元素是 (label expr)，label
         // 是符号，递归到它原样返回，只有 expr 会被改写。
+        // depth 只管 base 临时名的唯一性（见 record_temp），每下一层 +1。
         record_tuple(form.sym_at(form.nth(form.items(form.nth(rest, 0)), 1)),
-        expand_records(form.nth(rest, 1), tables),
-        expand_records(form.nth(rest, 2), tables), tables)
+        expand_records(form.nth(rest, 1), tables, depth + 1),
+        expand_records(form.nth(rest, 2), tables, depth + 1), tables, depth)
       } else {
-        form.lst(expand_records_forms(items, tables))
+        form.lst(expand_records_forms(items, tables, depth + 1))
       }
     }
   }
 }
 
-// 更新时的 base 临时名。词法器产不出含 `#` 的符号（tokenizer.is_ident_char），
-// 用户无从引用，所以不会被同名变量遮蔽。
+// 更新时的 base 临时名：`#r<depth>`。词法器产不出含 `#` 的符号
+// （tokenizer.is_ident_char），用户无从引用，所以不会被同名变量遮蔽。
+//
+// 名字必须随嵌套深度变化，不能是一个固定名：`let` 的绑定在本序列的**后续**
+// 表达式里仍然可见（见 compile.introduced），于是参数位置里的嵌套更新
+// `Box(..bx, pt: Point(..p, y: 4))` 会把它自己那句 `let #r` 泄漏给兄弟实参，
+// 外层随后读 `(tuple-ref #r k)` 读到的是内层 base —— 结果要么是错的槽位值，
+// 要么维数不够直接崩 `tuple-ref: index N out of range`。
 const RECORD_BASE = "#r"
 
-fn record_tuple(name : Symbol, base : form.Form, assigns : form.Form, tables) -> form.Form {
+fn record_temp(depth : Int) -> Symbol {
+  str.to_sym(str.concat(RECORD_BASE, str.from_int(depth)))
+}
+
+fn record_tuple(name : Symbol, base : form.Form, assigns : form.Form, tables,
+depth : Int) -> form.Form {
   let quoted = form.lst(cons(form.sym('quote), cons(form.sym(name), nil)))
   match typecheck.vt_find(name, tables) {
     // typecheck 认得这个构造器名，表里就一定有它（同一份 forms 扫出来的）。
@@ -3449,12 +3462,10 @@ fn record_tuple(name : Symbol, base : form.Form, assigns : form.Form, tables) ->
         form.lst(cons(form.sym('tuple),
         cons(quoted, slot_values(assigns, labels, 'nil, arity, 1, nil))))
       } else {
-        // base 只求值一次，未覆盖的槽位从这个 let 读。临时名带 `#`：词法器的
-        // is_ident_char 不含它，任何用户表达式（含 `_r` 这种下划线名）都指不到
-        // 它——换成一个合法标识符就会遮蔽用户作用域里的同名变量。
-        // 嵌套更新（R(..S(..r, a: 1), b: 2)）里内层 let 在外层 body 之内，
-        // 各自的 base 都在自己 let 的**值**位置求值，互不干涉。
-        let rec = str.to_sym(RECORD_BASE)
+        // base 只求值一次，未覆盖的槽位从这个 let 读。临时名带 `#` 且带嵌套
+        // 深度（record_temp）：合法的固定名会被用户作用域里同名变量遮住，
+        // 而不带深度的固定名会被参数位置里的嵌套更新遮住。
+        let rec = record_temp(depth)
         let vals = slot_values(assigns, labels, rec, arity, 1, nil)
         form.lst(cons(form.sym('let), cons(form.sym(rec), cons(base,
         cons(form.lst(cons(form.sym('tuple), cons(quoted, vals))), nil)))))
@@ -3960,7 +3971,7 @@ fn ta_prep(fs : List(form.Form), tables, fctx : FieldCtx, ctab : List(form.Form)
 // expanded_forms — typecheck 后的两个位置化（字段读 → (tuple-ref p slot)、
 // 记录构造 → tuple）。纯 form → form 映射，只重建被改写的节点。
 fn expanded_forms(fs : List(form.Form), tables, fctx : FieldCtx) -> List(form.Form) {
-  expand_records_forms(expand_field_reads(fs, fctx), tables)
+  expand_records_forms(expand_field_reads(fs, fctx), tables, 0)
 }
 
 fn scan_or_die(tops : List(ast.Top), st : compile.ScanSt) -> compile.ScanSt {
