@@ -583,6 +583,10 @@ struct VM {
     int *runq; /* ready queue (pid array, circular buffer) */
     int rq_head, rq_tail, rq_cap;
     atomic_int rq_count;
+    /* 停在 rq_cond 上的 worker 数（持 rq_lock 读写）。runq_enqueue 据此跳过
+     * 无人等的 signal —— 饱和时（worker 全在跑）没人等，那次 signal 在 macOS
+     * 上仍是一次 psynch 系统调用，每入队一次白花一次。 */
+    int rq_waiters;
 
     atomic_int next_pid;
     atomic_int next_ref; /* monitor ref counter */
