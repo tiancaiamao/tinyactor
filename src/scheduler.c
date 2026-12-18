@@ -314,7 +314,11 @@ void runq_enqueue(VM *vm, int pid) {
     vm->runq[vm->rq_tail % vm->rq_cap] = pid;
     vm->rq_tail++;
     atomic_fetch_add(&vm->rq_count, 1);
-    pthread_cond_signal(&vm->rq_cond);
+    /* 只唤醒确实停在 rq_cond 上的 worker：无人在等时 signal 是空转（macOS 上
+     * 仍是一次 psynch 系统调用）。rq_waiters 与等待侧同持 rq_lock 读写，
+     * 等待侧「++ 后即释放锁进等待」与这里「持锁读」原子相对，无漏唤醒。 */
+    if (vm->rq_waiters > 0)
+        pthread_cond_signal(&vm->rq_cond);
     pthread_mutex_unlock(&vm->rq_lock);
 }
 
@@ -1368,8 +1372,11 @@ static void worker_loop(VM *vm, int entry_pid, int ring_idx) {
             deadline.tv_nsec -= 1000 * 1000 * 1000;
         }
         pthread_mutex_lock(&vm->rq_lock);
-        if (atomic_load(&vm->rq_count) == 0 && !atomic_load(&vm->stop))
+        if (atomic_load(&vm->rq_count) == 0 && !atomic_load(&vm->stop)) {
+            vm->rq_waiters++;
             pthread_cond_timedwait(&vm->rq_cond, &vm->rq_lock, &deadline);
+            vm->rq_waiters--;
+        }
         pthread_mutex_unlock(&vm->rq_lock);
 
         /* 收场/终止决策可能在上一拍等待期间被发布：entry 正常返回不经过

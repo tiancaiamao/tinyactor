@@ -214,6 +214,7 @@ VM *vm_new(void) {
     vm->rq_head = 0;
     vm->rq_tail = 0;
     atomic_init(&vm->rq_count, 0);
+    vm->rq_waiters = 0;
     pthread_mutex_init(&vm->rq_lock, NULL);
     pthread_cond_init(&vm->rq_cond, NULL);
     pthread_mutex_init(&vm->procs_lock, NULL);
