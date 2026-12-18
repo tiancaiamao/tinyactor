@@ -1,0 +1,17 @@
+// inspect 模块：运行时内省服务的 TA 侧声明（lib/inspect.c 是懒 dylib 实现）。
+//
+// 入口三个原语：
+//   serve_unix(path) -> 0 | -1   在服务线程里 unlink/listen/accept（Unix socket）；
+//                                sun_path 超长、或已有服务 → -1
+//   serve(fd)        -> 0 | -1   接管一条已连接的 fd（改回阻塞；已有服务 → -1）
+//   stop()           -> 0        停服务线程、join、关 fd、删 socket、清 VM 钩子（幂等）
+//
+// serve / serve_unix 返回后服务线程独立运行（不是调度器池线程，不碰 Proc）；
+// 协议是 JSON-RPC 2.0 一行一条，第一个命令惯例是 `describe`（协议握手 +
+// 自描述方法表），错误码与拒绝语义见 docs/inspect-design.md §5.5。
+//
+// 装载路径：`import "tinyactor:lib/inspect"` 是普通声明文件 import；首次
+// inspect.* 引用时宿主按模块名懒 dlopen dylib（同 timer / net）。
+external fn inspect.serve(fd : Int) -> Int
+external fn inspect.serve_unix(path : String) -> Int
+external fn inspect.stop() -> Int

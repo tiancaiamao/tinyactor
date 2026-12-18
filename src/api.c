@@ -296,6 +296,10 @@ VM *vm_new(void) {
 void vm_free(VM *vm) {
     if (!vm)
         return;
+    /* 先停内省服务线程（会读 vm 字段），再拆 prof/trace；钩子幂等，
+     * CLI 路径已经调过的话这里是 no-op。 */
+    if (vm->inspect_stop_hook)
+        vm->inspect_stop_hook(vm);
     prof_finish(vm); /* safety net for embedders that skip the CLI path */
     trace_free(vm);  /* dump（未 dump 过时）+ 释放 ring */
 

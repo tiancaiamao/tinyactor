@@ -992,6 +992,10 @@ int main(int argc, char **argv) {
             fclose(df);
         }
     }
+    /* 收场钩子：内省服务线程要 join，不能放在 if (prof_out) 里（没带
+     * --profile 也要停）；钩子自己幂等，vm_free 还会兜一次。 */
+    if (g_vm->inspect_stop_hook)
+        g_vm->inspect_stop_hook(g_vm);
     if (prof_out)
         prof_finish(g_vm);
     if (!quiet) {

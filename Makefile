@@ -132,6 +132,7 @@ OS_LIB := lib/os$(MOD_SUFFIX).$(HTTP_EXT)
 NET_LIB := lib/net$(MOD_SUFFIX).$(HTTP_EXT)
 IO_LIB := lib/io$(MOD_SUFFIX).$(HTTP_EXT)
 TIMER_LIB := lib/timer$(MOD_SUFFIX).$(HTTP_EXT)
+INSPECT_LIB := lib/inspect$(MOD_SUFFIX).$(HTTP_EXT)
 COV_LIB := lib/cov$(MOD_SUFFIX).$(HTTP_EXT)
 INT_LIB := lib/int$(MOD_SUFFIX).$(HTTP_EXT)
 FLOAT_LIB := lib/float$(MOD_SUFFIX).$(HTTP_EXT)
@@ -252,6 +253,7 @@ OBJ     = $(SRC:src/%.c=$(OBJ_DIR)/%.o)
         test-bootstrap test-example test-cli test-gc-asan test-gc-tsan \
         test-asan test-tsan test-tsan-ci test-cov coverage test-1m-actor test-gc-long \
         test-unit-gate test-kl-link test-kl-sem \
+        test-inspect \
         bootstrap benchmark benchmark-regression \
                 benchmark-clean fmt fmt-version-check kernfuzz-fast \
         test-fmt-guard test-tour wasm install \
@@ -264,7 +266,7 @@ OBJ     = $(SRC:src/%.c=$(OBJ_DIR)/%.o)
 MOD_LIBS := $(DEMO_LIB) $(MATH_LIB) $(TIME_LIB) $(BUFFER_LIB) $(PROCESS_LIB) \
             $(SEXP_LIB) $(ENCODING_LIB) $(RANDOM_LIB) $(STR_LIB) $(TLS_LIB) \
             $(SHA256_LIB) $(FILE_LIB) $(OS_LIB) $(NET_LIB) $(IO_LIB) \
-            $(TIMER_LIB) $(COV_LIB) $(INT_LIB) $(FLOAT_LIB)
+            $(TIMER_LIB) $(INSPECT_LIB) $(COV_LIB) $(INT_LIB) $(FLOAT_LIB)
 all: tavm $(MOD_LIBS)
 
 # vendor/ 是生成物，tinyactor.deps 才是入 git 的那份（唯一真相）：
@@ -384,6 +386,9 @@ NET_MODS = lib/net.$(HTTP_EXT) lib/net_asan.$(HTTP_EXT) lib/net_tsan.$(HTTP_EXT)
 # 只进 TEST_DEPS；测试程序运行期的首次 io.* 调用走懒加载。
 IO_MODS = lib/io.$(HTTP_EXT) lib/io_asan.$(HTTP_EXT) lib/io_tsan.$(HTTP_EXT) lib/io_cov.$(HTTP_EXT)
 TIMER_MODS = lib/timer.$(HTTP_EXT) lib/timer_asan.$(HTTP_EXT) lib/timer_tsan.$(HTTP_EXT) lib/timer_cov.$(HTTP_EXT)
+# inspect 不进 DRIVER_DEPS（编译半程无 inspect.* 引用），只进 TEST_DEPS 与
+# `make all`——懒 dylib，运行期首次 inspect.* 引用才装载。
+INSPECT_MODS = lib/inspect.$(HTTP_EXT) lib/inspect_asan.$(HTTP_EXT) lib/inspect_tsan.$(HTTP_EXT) lib/inspect_cov.$(HTTP_EXT)
 COV_MODS = lib/cov.$(HTTP_EXT) lib/cov_asan.$(HTTP_EXT) lib/cov_tsan.$(HTTP_EXT) lib/cov_cov.$(HTTP_EXT)
 # int / float — 数值塔的跨界转换（int.to_float / float.to_int）。编译器自己
 # 不用它们，所以只进 TEST_DEPS；`make all` 也建，免得手跑脚本时缺库。
@@ -542,6 +547,15 @@ $(IO_MODS): lib/io.c lib/io_fd.h $(HDRS)
 $(TIMER_MODS): lib/timer.c $(HDRS)
 	$(CC) $(MOD_CFLAGS) -fPIC -shared $(UNDEF_OK) -o $@ $< $(MOD_LDLIBS)
 
+# inspect module — lazy dylib like net/timer; vm_load_self registers the 3
+# primitives AND installs VM.inspect_stop_hook on serve (the reverse edge
+# main.c / vm_free call at shutdown to join the service thread).
+# 版本串手工注入：MOD_CFLAGS 不带 TA_TOOLCHAIN_VERSION（只有 VM 的 CFLAGS
+# 有），describe 的 version 字段要和 `tavm --version` 同源；$(STAMP) 依赖让
+# 版本变化时四个变体一起重编。
+$(INSPECT_MODS): lib/inspect.c $(HDRS) $(STAMP)
+	$(CC) $(MOD_CFLAGS) -DTA_TOOLCHAIN_VERSION=\"$(TOOLCHAIN_VERSION)\" -fPIC -shared $(UNDEF_OK) -o $@ $< $(MOD_LDLIBS)
+
 # int / float — 数值塔的跨界转换，各一个函数。原先合住 src/num.c 静态注册，
 # 是「C 模块都在 lib/」唯一的例外；拆开之后布局只剩一条规则：一个模块名
 # 一个 lib/<名字>.c（懒加载器按首段推 dylib 名，没有例外可写）。
@@ -679,7 +693,7 @@ benchmark-clean:
 # 的第一个 sexp.* 调用就 fatal（`cannot load C module 'sexp' from
 # lib/sexp.so: <dlerror>`，见 main.c find_cfunc_autoload）——以前是静默压 nil，劣化成无限分配（arena exhausted abort）
 # 或符号表缺项（undefined: null?）。
-TEST_DEPS = tinyactor vendor $(TR_DECODE) $(DRIVER_DEPS) lib/bootstrap.tabc $(DEMO_MODS) $(MATH_MODS) $(TIME_MODS) $(BUFFER_MODS) $(PROCESS_MODS) $(ENCODING_MODS) $(RANDOM_MODS) $(TLS_MODS) $(SHA256_MODS) $(NET_MODS) $(IO_MODS) $(TIMER_MODS) $(COV_MODS) $(INT_MODS) $(FLOAT_MODS)
+TEST_DEPS = tinyactor vendor $(TR_DECODE) $(DRIVER_DEPS) lib/bootstrap.tabc $(DEMO_MODS) $(MATH_MODS) $(TIME_MODS) $(BUFFER_MODS) $(PROCESS_MODS) $(ENCODING_MODS) $(RANDOM_MODS) $(TLS_MODS) $(SHA256_MODS) $(NET_MODS) $(IO_MODS) $(TIMER_MODS) $(INSPECT_MODS) $(COV_MODS) $(INT_MODS) $(FLOAT_MODS)
 
 test-basic: $(TEST_DEPS)
 	@bash test/run_basic_tests.sh
@@ -741,6 +755,11 @@ test-kill-tree:
 test-signal: $(TEST_DEPS)
 	@bash test/run_signal_tests.sh
 
+# inspect 协议骨架门（P1-T1）：fixture 进程 serve_unix / serve(fd)，driver
+# 用 net + json 走真实 UDS 校验 describe、错误码、半包、stop/退出收场。
+test-inspect: $(TEST_DEPS)
+	@bash test/run_inspect_tests.sh
+
 test-1m-actor: $(TEST_DEPS)
 	@bash test/run_1m_actor.sh
 
@@ -778,7 +797,7 @@ wasm: $(TEST_DEPS)
 #                  默认核数封顶 8）。coverage-ta 这类在 recipe 里跑 test 的地方
 #                  就是这条路，别处也可以不用 -j。
 # TEST_JOBS=1 退回完全串行——定位单个用例或怀疑并发交互时用。
-test: test-basic test-gc test-actor test-module test-compiler test-example test-cli test-unit-gate test-opcode-mirror test-kl-link test-kl-sem test-kill-tree test-signal test-fmt-guard test-tour
+test: test-basic test-gc test-actor test-module test-compiler test-example test-cli test-unit-gate test-opcode-mirror test-kl-link test-kl-sem test-kill-tree test-signal test-inspect test-fmt-guard test-tour
 
 # ============================================================
 # Coverage targets

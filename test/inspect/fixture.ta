@@ -1,0 +1,109 @@
+// test/inspect/fixture.ta — P1-T1 内省服务（inspect 懒 dylib）服务端夹具。
+//
+// 用法: tavm -q fixture.tabc <serve|fd> <sockpath>
+//   serve: 先拿超长 sun_path 调 serve_unix（入口即拒 -> -1），再对同一路径
+//          调两次 serve_unix（0 / -1：已有服务不替换），打印
+//          `READY <rlong> <r1> <r2>`；
+//   fd:    net.listen_unix(sockpath <> ".listen") 打印 `READY <lfd>`，
+//          accept 到一条连接后交给 inspect.serve(fd) 接管（该 fd 是
+//          net.accept 给的非阻塞 fd，serve 必须改回阻塞），打印
+//          `SERVING <r>`。
+// 之后从 stdin 逐行收命令（driver 经 process.stdin_w 写）：
+//   stop -> inspect.stop() 打印 `STOPPED <r>` 后结束；
+//   exit -> 不调 stop 直接让 main 返回（验证 main.c 的收场钩子：服务线程
+//           join、socket 文件被清、进程退出码 0）。
+
+import "tinyactor:lib/inspect"
+import "tinyactor:lib/list"
+import "tinyactor:lib/net"
+import "tinyactor:lib/os"
+import "tinyactor:lib/str"
+import "tinyactor:lib/time"
+
+fn arg_at(args, i) {
+  match list.nth(args, i) {
+    s when string?(s) -> s
+    _ -> ""
+  }
+}
+
+fn repeat(s, n) {
+  if n <= 0 {
+    ""
+  } else {
+    s <> repeat(s, n - 1)
+  }
+}
+
+// 读一条 stdin 命令（到 '\n' 为止）；nil 是 actor 挂起信号，重试。
+fn read_line(acc) {
+  match os.stdin_read(64) {
+    s when string?(s) -> {
+      let next = acc <> s
+      if str.index_of(next, "\n") >= 0 { next } else { read_line(next) }
+    }
+    'eof -> acc
+    _ -> read_line(acc)
+  }
+}
+
+fn accept_retry(lfd, tries) {
+  if tries <= 0 {
+    -1
+  } else {
+    match net.accept(lfd) {
+      c when int?(c) && c >= 0 -> c
+      _ -> {
+        let _ = time.sleep(10)
+        accept_retry(lfd, tries - 1)
+      }
+    }
+  }
+}
+
+fn command_loop() {
+  let cmd = str.trim(read_line(""))
+  if cmd == "stop" {
+    let r = inspect.stop()
+    print("STOPPED " <> str.from_int(r))
+  } else if cmd == "exit" || cmd == "" {
+    0
+  } else {
+    command_loop()
+  }
+}
+
+fn run_serve(sock) {
+  let rlong = inspect.serve_unix(sock <> repeat("/x", 64))
+  let r1 = inspect.serve_unix(sock)
+  let r2 = inspect.serve_unix(sock)
+  print("READY " <> str.from_int(rlong) <> " " <> str.from_int(r1) <> " " <> str.from_int(r2))
+}
+
+fn run_fd(sock) {
+  let lpath = sock <> ".listen"
+  let lfd = match net.listen_unix(lpath) {
+    fd when int?(fd) && fd >= 0 -> fd
+    _ -> -1
+  }
+  print("READY " <> str.from_int(lfd))
+  if lfd >= 0 {
+    let c = accept_retry(lfd, 1000)
+    if c >= 0 {
+      let r = inspect.serve(c)
+      print("SERVING " <> str.from_int(r))
+    }
+  }
+}
+
+fn main() {
+  let args = os.args()
+  let mode = arg_at(args, 1)
+  let sock = arg_at(args, 2)
+  if mode == "fd" {
+    run_fd(sock)
+  } else {
+    run_serve(sock)
+  }
+  command_loop()
+}

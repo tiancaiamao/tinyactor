@@ -1,0 +1,1241 @@
+/*
+ * inspect — 运行时内省的懒 dylib 模块（JSON-RPC 2.0，一行一条）。
+ *
+ * 定位（docs/inspect-design.md §5.1.1）：VM 只出「拿得到数据」的函数与一个
+ * 收场钩子；线程、socket、协议、JSON 编解码、TA 值与全部命令都在本模块。
+ * 首次 inspect.* 引用时宿主 dlopen 并调 vm_load_self，注册三个 cfunc：
+ *   inspect.serve(fd)       接管已连接 fd（清 O_NONBLOCK），0 / -1
+ *   inspect.serve_unix(path) 起 Unix socket 服务，0 / -1
+ *   inspect.stop()           停服务线程并清理，永远 0（幂等）
+ * serve / serve_unix 成功时向 VM 登记收场钩子（ta.h 的 inspect_stop_hook）；
+ * 进程退出时 main.c 与 vm_free 各调一次，本模块的 stop 幂等所以安全。
+ *
+ * 线程模型：一条专用 pthread 负责 listen / accept / 读行 / 派发 / 写行。
+ * 它不是调度器池线程（tls_worker_slot == -1），进程退出漏斗不等它，所以
+ * join 必须由收场钩子保证。服务线程不碰 Proc、不分配 GC 堆，只读 VM 的
+ * 启动后不变字段（nworkers）与原子 stop。
+ *
+ * 协议（§5.5）：请求是一行 JSON-RPC 2.0 对象；`describe` 从方法表生成。
+ * 错误码：未知方法 -32601、参数非法 -32602、畸形请求 -32603、运行时拒绝
+ * -32000；VM 收场中（vm->stop != 0）拒绝表外的方法回 -32002，白名单当前
+ * 只有 describe。通知（无 id）不回包；id 原样回显（整数或字符串）。日志、
+ * trace、GC 记忆一律不碰（D9）。
+ *
+ * 状态只有一张按 VM* 查找的键表（照 lib/timer.c 的 g_timer_states 范式）：
+ * 每个 VM 至多一个 InspectState——已有服务再 serve / serve_unix 返回 -1，
+ * 不替换旧服务。
+ */
+
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
+
+#include "ta.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+/* 版本串与 `tavm --version` 同源：Makefile 的 inspect 规则从 TOOLCHAIN_VERSION
+ * 注入；没注入（例如手工编译）时兜底 unknown，describe 仍返回非空字符串。 */
+#ifndef TA_TOOLCHAIN_VERSION
+#define TA_TOOLCHAIN_VERSION "unknown"
+#endif
+
+/* 一行请求的上限（§5.5）：1 MiB 缓冲，超长且无换行回 -32603 并断连接。 */
+#define INSPECT_LINE_MAX (1024 * 1024)
+/* JSON 嵌套深度上限：防御病态输入把 C 栈打穿（解析与摘要都只读请求信封）。 */
+#define INSPECT_JSON_DEPTH_MAX 64
+
+/* ---------------------------------------------------------------- 字节缓冲 */
+
+/* 追加式输出缓冲。bad 一旦置位后续写入全是 no-op，调用方只在边界查一次。 */
+typedef struct {
+    char *data;
+    int len;
+    int cap;
+    int bad;
+} InspectBuf;
+
+static void ibuf_put(InspectBuf *b, const char *s, int n) {
+    if (b->bad || n <= 0)
+        return;
+    if (b->len + n + 1 > b->cap) {
+        int cap = b->cap ? b->cap : 256;
+        while (cap < b->len + n + 1)
+            cap *= 2;
+        char *nd = realloc(b->data, (size_t)cap);
+        if (!nd) {
+            b->bad = 1;
+            return;
+        }
+        b->data = nd;
+        b->cap = cap;
+    }
+    memcpy(b->data + b->len, s, (size_t)n);
+    b->len += n;
+    b->data[b->len] = '\0';
+}
+
+static void ibuf_puts(InspectBuf *b, const char *s) { ibuf_put(b, s, (int)strlen(s)); }
+
+static void ibuf_free(InspectBuf *b) {
+    free(b->data);
+    b->data = NULL;
+    b->len = 0;
+    b->cap = 0;
+    b->bad = 0;
+}
+
+/* 合法 UTF-8 序列长度（1..4），非法返回 0。用于输出端的「非法 UTF-8 换 ?」，
+ * 保证 JSON 永远不用把半截序列原样吐出去。 */
+static int utf8_seq_len(const unsigned char *s, int n) {
+    if (n <= 0)
+        return 0;
+    unsigned char c = s[0];
+    if (c < 0x80)
+        return 1;
+    int need;
+    unsigned char lo = 0x80, hi = 0xBF;
+    if (c >= 0xC2 && c <= 0xDF) {
+        need = 2;
+    } else if (c == 0xE0) {
+        need = 3;
+        lo = 0xA0;
+    } else if (c >= 0xE1 && c <= 0xEC) {
+        need = 3;
+    } else if (c == 0xED) {
+        need = 3;
+        hi = 0x9F;
+    } else if (c >= 0xEE && c <= 0xEF) {
+        need = 3;
+    } else if (c == 0xF0) {
+        need = 4;
+        lo = 0x90;
+    } else if (c >= 0xF1 && c <= 0xF3) {
+        need = 4;
+    } else if (c == 0xF4) {
+        need = 4;
+        hi = 0x8F;
+    } else {
+        return 0;
+    }
+    if (n < need)
+        return 0;
+    if (s[1] < lo || s[1] > hi)
+        return 0;
+    for (int i = 2; i < need; i++)
+        if (s[i] < 0x80 || s[i] > 0xBF)
+            return 0;
+    return need;
+}
+
+/* JSON 字符串转义（§5.5）：`"` `\` 与控制字符转义；< 0x20 出 `\uXXXX`；
+ * 坏 UTF-8 字节换成 `?`。summary 是中文，所以非 ASCII 合法序列原样透传。 */
+static void ibuf_json_string(InspectBuf *b, const char *s, int n) {
+    static const char hex[] = "0123456789abcdef";
+    ibuf_put(b, "\"", 1);
+    for (int i = 0; i < n && !b->bad; i++) {
+        unsigned char c = (unsigned char)s[i];
+        switch (c) {
+        case '"':
+            ibuf_put(b, "\\\"", 2);
+            break;
+        case '\\':
+            ibuf_put(b, "\\\\", 2);
+            break;
+        case '\n':
+            ibuf_put(b, "\\n", 2);
+            break;
+        case '\r':
+            ibuf_put(b, "\\r", 2);
+            break;
+        case '\t':
+            ibuf_put(b, "\\t", 2);
+            break;
+        case '\b':
+            ibuf_put(b, "\\b", 2);
+            break;
+        case '\f':
+            ibuf_put(b, "\\f", 2);
+            break;
+        default:
+            if (c < 0x20) {
+                char esc[6] = {'\\', 'u', '0', '0', 0, 0};
+                esc[4] = hex[(c >> 4) & 0xf];
+                esc[5] = hex[c & 0xf];
+                ibuf_put(b, esc, 6);
+            } else if (c < 0x80) {
+                ibuf_put(b, (const char *)&c, 1);
+            } else {
+                int k = utf8_seq_len((const unsigned char *)s + i, n - i);
+                if (k > 0) {
+                    ibuf_put(b, s + i, k);
+                    i += k - 1;
+                } else {
+                    ibuf_put(b, "?", 1);
+                }
+            }
+            break;
+        }
+    }
+    ibuf_put(b, "\"", 1);
+}
+
+/* ------------------------------------------------------------ JSON 请求扫描 */
+
+/* 只做「请求信封」这一侧的解码：完整扫描并校验 JSON 语法（字符串转义、
+ * 数字语法、UTF-8、嵌套深度），捕获顶层 id / method / params 的原文 span。
+ * params 的语义留给各方法 handler——P1-T1 只提前判它是不是对象（§5.5 边界）。 */
+typedef struct {
+    const char *s;
+    int n;
+    int pos;
+} JParser;
+
+static void jp_ws(JParser *p) {
+    while (p->pos < p->n) {
+        char c = p->s[p->pos];
+        if (c != ' ' && c != '\t' && c != '\n' && c != '\r')
+            break;
+        p->pos++;
+    }
+}
+
+static int jp_hex4(JParser *p, unsigned *out) {
+    if (p->pos + 4 > p->n)
+        return -1;
+    unsigned v = 0;
+    for (int i = 0; i < 4; i++) {
+        unsigned char c = (unsigned char)p->s[p->pos + i];
+        v <<= 4;
+        if (c >= '0' && c <= '9')
+            v |= (unsigned)(c - '0');
+        else if (c >= 'a' && c <= 'f')
+            v |= (unsigned)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F')
+            v |= (unsigned)(c - 'A' + 10);
+        else
+            return -1;
+    }
+    p->pos += 4;
+    *out = v;
+    return 0;
+}
+
+/* 校验一段原始字符串字面量（p->pos 指向开头引号），返回 1 表示成功（已含
+ * JSON 转义合法性、控制字符拒绝、UTF-8 合法性）。 */
+static int jp_scan_string(JParser *p) {
+    if (p->pos >= p->n || p->s[p->pos] != '"')
+        return -1;
+    p->pos++;
+    while (p->pos < p->n) {
+        unsigned char c = (unsigned char)p->s[p->pos];
+        if (c == '"') {
+            p->pos++;
+            return 0;
+        }
+        if (c < 0x20)
+            return -1; /* 裸控制字符非法 */
+        if (c == '\\') {
+            p->pos++;
+            if (p->pos >= p->n)
+                return -1;
+            char e = p->s[p->pos++];
+            switch (e) {
+            case '"':
+            case '\\':
+            case '/':
+            case 'b':
+            case 'f':
+            case 'n':
+            case 'r':
+            case 't':
+                break;
+            case 'u': {
+                unsigned u;
+                if (jp_hex4(p, &u) != 0)
+                    return -1;
+                /* 高代理必须成对；孤立代理在编码端才变 ?，但请求里拒绝更严 */
+                if (u >= 0xD800 && u <= 0xDBFF) {
+                    if (p->pos + 2 > p->n || p->s[p->pos] != '\\' || p->s[p->pos + 1] != 'u')
+                        return -1;
+                    p->pos += 2;
+                    unsigned lo;
+                    if (jp_hex4(p, &lo) != 0 || lo < 0xDC00 || lo > 0xDFFF)
+                        return -1;
+                } else if (u >= 0xDC00 && u <= 0xDFFF) {
+                    return -1;
+                }
+                break;
+            }
+            default:
+                return -1;
+            }
+        } else if (c < 0x80) {
+            p->pos++;
+        } else {
+            int k = utf8_seq_len((const unsigned char *)p->s + p->pos, p->n - p->pos);
+            if (k <= 0)
+                return -1;
+            p->pos += k;
+        }
+    }
+    return -1; /* 未闭合 */
+}
+
+static int jp_scan_number(JParser *p) {
+    int start = p->pos;
+    if (p->pos < p->n && p->s[p->pos] == '-')
+        p->pos++;
+    if (p->pos >= p->n)
+        return -1;
+    if (p->s[p->pos] == '0') {
+        p->pos++;
+    } else if (p->s[p->pos] >= '1' && p->s[p->pos] <= '9') {
+        while (p->pos < p->n && p->s[p->pos] >= '0' && p->s[p->pos] <= '9')
+            p->pos++;
+    } else {
+        return -1;
+    }
+    if (p->pos < p->n && p->s[p->pos] == '.') {
+        p->pos++;
+        if (p->pos >= p->n || p->s[p->pos] < '0' || p->s[p->pos] > '9')
+            return -1;
+        while (p->pos < p->n && p->s[p->pos] >= '0' && p->s[p->pos] <= '9')
+            p->pos++;
+    }
+    if (p->pos < p->n && (p->s[p->pos] == 'e' || p->s[p->pos] == 'E')) {
+        p->pos++;
+        if (p->pos < p->n && (p->s[p->pos] == '+' || p->s[p->pos] == '-'))
+            p->pos++;
+        if (p->pos >= p->n || p->s[p->pos] < '0' || p->s[p->pos] > '9')
+            return -1;
+        while (p->pos < p->n && p->s[p->pos] >= '0' && p->s[p->pos] <= '9')
+            p->pos++;
+    }
+    return p->pos > start ? 0 : -1;
+}
+
+static int jp_scan_literal(JParser *p, const char *lit) {
+    int n = (int)strlen(lit);
+    if (p->pos + n > p->n || memcmp(p->s + p->pos, lit, (size_t)n) != 0)
+        return -1;
+    p->pos += n;
+    return 0;
+}
+
+static int jp_scan_value(JParser *p, int depth) {
+    if (depth > INSPECT_JSON_DEPTH_MAX)
+        return -1;
+    jp_ws(p);
+    if (p->pos >= p->n)
+        return -1;
+    char c = p->s[p->pos];
+    if (c == '"')
+        return jp_scan_string(p);
+    if (c == '-' || (c >= '0' && c <= '9'))
+        return jp_scan_number(p);
+    if (c == 't')
+        return jp_scan_literal(p, "true");
+    if (c == 'f')
+        return jp_scan_literal(p, "false");
+    if (c == 'n')
+        return jp_scan_literal(p, "null");
+    if (c == '[') {
+        p->pos++;
+        jp_ws(p);
+        if (p->pos < p->n && p->s[p->pos] == ']') {
+            p->pos++;
+            return 0;
+        }
+        for (;;) {
+            if (jp_scan_value(p, depth + 1) != 0)
+                return -1;
+            jp_ws(p);
+            if (p->pos >= p->n)
+                return -1;
+            if (p->s[p->pos] == ',') {
+                p->pos++;
+                continue;
+            }
+            if (p->s[p->pos] == ']') {
+                p->pos++;
+                return 0;
+            }
+            return -1;
+        }
+    }
+    if (c == '{') {
+        p->pos++;
+        jp_ws(p);
+        if (p->pos < p->n && p->s[p->pos] == '}') {
+            p->pos++;
+            return 0;
+        }
+        for (;;) {
+            jp_ws(p);
+            if (jp_scan_string(p) != 0)
+                return -1;
+            jp_ws(p);
+            if (p->pos >= p->n || p->s[p->pos] != ':')
+                return -1;
+            p->pos++;
+            if (jp_scan_value(p, depth + 1) != 0)
+                return -1;
+            jp_ws(p);
+            if (p->pos >= p->n)
+                return -1;
+            if (p->s[p->pos] == ',') {
+                p->pos++;
+                continue;
+            }
+            if (p->s[p->pos] == '}') {
+                p->pos++;
+                return 0;
+            }
+            return -1;
+        }
+    }
+    return -1;
+}
+
+static int hex_digit(unsigned char c) {
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+
+/* 把一段已通过扫描的字符串字面量解码进 dst（容量 cap，调用方留 NUL 位）。
+ * 返回写入字节数（可能超过 cap 时返回 -1，表示「放不下」）；src[0] 是引号。
+ * `\uXXXX` 编码成 UTF-8，代理对合并；结果里可以包含 NUL（由长度定界）。 */
+static int json_decode_string(const char *src, int n, char *dst, int cap) {
+    if (n < 2 || src[0] != '"' || src[n - 1] != '"')
+        return -1;
+    int i = 1, end = n - 1, out = 0;
+    while (i < end) {
+        unsigned char c = (unsigned char)src[i];
+        unsigned unit = 0;
+        if (c != '\\') {
+            int k = utf8_seq_len((const unsigned char *)src + i, end - i);
+            if (k <= 0)
+                return -1;
+            for (int j = 0; j < k; j++) {
+                if (out >= cap)
+                    return -1;
+                dst[out++] = src[i + j];
+            }
+            i += k;
+            continue;
+        }
+        i++;
+        if (i >= end)
+            return -1;
+        char e = src[i++];
+        switch (e) {
+        case '"':
+            unit = '"';
+            break;
+        case '\\':
+            unit = '\\';
+            break;
+        case '/':
+            unit = '/';
+            break;
+        case 'b':
+            unit = '\b';
+            break;
+        case 'f':
+            unit = '\f';
+            break;
+        case 'n':
+            unit = '\n';
+            break;
+        case 'r':
+            unit = '\r';
+            break;
+        case 't':
+            unit = '\t';
+            break;
+        case 'u': {
+            if (i + 4 > end)
+                return -1;
+            unsigned u = 0;
+            for (int j = 0; j < 4; j++) {
+                int h = hex_digit((unsigned char)src[i + j]);
+                if (h < 0)
+                    return -1;
+                u = (u << 4) | (unsigned)h;
+            }
+            i += 4;
+            if (u >= 0xDC00 && u <= 0xDFFF) {
+                u = '?'; /* 孤立低代理：替换，不中断请求 */
+            } else if (u >= 0xD800 && u <= 0xDBFF) {
+                unsigned lo = 0;
+                if (i + 6 <= end && src[i] == '\\' && src[i + 1] == 'u') {
+                    for (int j = 0; j < 4; j++) {
+                        int h = hex_digit((unsigned char)src[i + 2 + j]);
+                        if (h < 0) {
+                            lo = 0;
+                            break;
+                        }
+                        lo = (lo << 4) | (unsigned)h;
+                    }
+                    if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                        i += 6;
+                        u = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00);
+                    } else {
+                        u = 0xFFFD;
+                    }
+                } else {
+                    u = 0xFFFD;
+                }
+            }
+            unit = u;
+            break;
+        }
+        default:
+            return -1;
+        }
+        if (e == 'u') {
+            /* 编码成 UTF-8 */
+            char enc[4];
+            int k;
+            if (unit >= 0xD800 && unit <= 0xDFFF) {
+                enc[0] = (char)0xEF;
+                enc[1] = (char)0xBF;
+                enc[2] = (char)0xBD;
+                k = 3;
+            } else if (unit < 0x80) {
+                enc[0] = (char)unit;
+                k = 1;
+            } else if (unit < 0x800) {
+                enc[0] = (char)(0xC0 | (unit >> 6));
+                enc[1] = (char)(0x80 | (unit & 0x3F));
+                k = 2;
+            } else if (unit < 0x10000) {
+                enc[0] = (char)(0xE0 | (unit >> 12));
+                enc[1] = (char)(0x80 | ((unit >> 6) & 0x3F));
+                enc[2] = (char)(0x80 | (unit & 0x3F));
+                k = 3;
+            } else {
+                enc[0] = (char)(0xF0 | (unit >> 18));
+                enc[1] = (char)(0x80 | ((unit >> 12) & 0x3F));
+                enc[2] = (char)(0x80 | ((unit >> 6) & 0x3F));
+                enc[3] = (char)(0x80 | (unit & 0x3F));
+                k = 4;
+            }
+            for (int j = 0; j < k; j++) {
+                if (out >= cap)
+                    return -1;
+                dst[out++] = enc[j];
+            }
+        } else {
+            if (out >= cap)
+                return -1;
+            dst[out++] = (char)unit;
+        }
+    }
+    if (out < cap)
+        dst[out] = '\0';
+    return out;
+}
+
+/* -------------------------------------------------------------- 请求信封 */
+
+typedef struct {
+    int has_id;
+    int id_bad;         /* id 存在但既不是整数也不是字符串 */
+    const char *id_ptr; /* 原文 span（含引号或数字原文）：回显用 */
+    int id_len;
+    int has_method;
+    int method_len; /* 解码后的名字长度；-1 = 缺字段/太长/解码失败（按未知方法） */
+    char method[64];
+    int has_params;
+    const char *params_ptr;
+    int params_len;
+    int params_is_obj;
+} InspectRequest;
+
+/* 解析一行顶层 JSON 对象为请求信封。成功返回 0；语法错误/非对象返回 -1。 */
+static int parse_request(const char *line, int n, InspectRequest *req) {
+    memset(req, 0, sizeof *req);
+    req->method_len = -1;
+    req->params_ptr = line;
+    JParser p = {line, n, 0};
+    jp_ws(&p);
+    if (p.pos >= p.n || p.s[p.pos] != '{')
+        return -1;
+    p.pos++;
+    jp_ws(&p);
+    if (p.pos < p.n && p.s[p.pos] == '}') {
+        p.pos++;
+    } else {
+        for (;;) {
+            jp_ws(&p);
+            int kstart = p.pos;
+            if (jp_scan_string(&p) != 0)
+                return -1;
+            int klen = p.pos - kstart;
+            char key[16];
+            int kl = json_decode_string(p.s + kstart, klen, key, (int)sizeof key - 1);
+            jp_ws(&p);
+            if (p.pos >= p.n || p.s[p.pos] != ':')
+                return -1;
+            p.pos++;
+            jp_ws(&p);
+            int vstart = p.pos;
+            if (jp_scan_value(&p, 1) != 0)
+                return -1;
+            int vlen = p.pos - vstart;
+            const char *v = p.s + vstart;
+            if (kl == 2 && memcmp(key, "id", 2) == 0) {
+                if (vlen >= 2 && v[0] == '"') {
+                    req->has_id = 1;
+                    req->id_bad = 0;
+                    req->id_ptr = v;
+                    req->id_len = vlen;
+                } else if (v[0] == '-' || (v[0] >= '0' && v[0] <= '9')) {
+                    int is_int = 1;
+                    for (int i = 0; i < vlen; i++)
+                        if (v[i] == '.' || v[i] == 'e' || v[i] == 'E')
+                            is_int = 0;
+                    if (is_int) {
+                        req->has_id = 1;
+                        req->id_bad = 0;
+                        req->id_ptr = v;
+                        req->id_len = vlen;
+                    } else {
+                        req->has_id = 1;
+                        req->id_bad = 1;
+                    }
+                } else {
+                    req->has_id = 1;
+                    req->id_bad = 1;
+                }
+            } else if (kl == 6 && memcmp(key, "method", 6) == 0) {
+                if (vlen >= 2 && v[0] == '"') {
+                    req->has_method = 1;
+                    int ml = json_decode_string(v, vlen, req->method, (int)sizeof req->method - 1);
+                    if (ml >= 0)
+                        req->method_len = ml;
+                }
+            } else if (kl == 6 && memcmp(key, "params", 6) == 0) {
+                req->has_params = 1;
+                req->params_ptr = v;
+                req->params_len = vlen;
+                req->params_is_obj = (v[0] == '{');
+            }
+            jp_ws(&p);
+            if (p.pos >= p.n)
+                return -1;
+            if (p.s[p.pos] == ',') {
+                p.pos++;
+                continue;
+            }
+            if (p.s[p.pos] == '}') {
+                p.pos++;
+                break;
+            }
+            return -1;
+        }
+    }
+    jp_ws(&p);
+    return p.pos == p.n ? 0 : -1;
+}
+
+static int json_object_is_empty(const char *s, int n) {
+    for (int i = 0; i < n; i++) {
+        char c = s[i];
+        if (c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != '{' && c != '}')
+            return 0;
+    }
+    return 1;
+}
+
+/* --------------------------------------------------------------- 方法表 */
+
+/* 方法描述表是数据表（§5.5）：describe 的结果从这张表生成，加命令只加一行；
+ * handler 负责方法本身的语义，信封/参数边界由派发层统一判。 */
+typedef struct {
+    const char *name;    /* JSON 里的方法名 */
+    const char *side;    /* readonly / mutating / debug */
+    const char *params;  /* 参数形状摘要（"{}" = 必须为空对象） */
+    const char *summary; /* 给模型看的一句话说明（中文） */
+    int (*handle)(VM *vm, const char *params, int params_len, InspectBuf *out, const char **err);
+} InspectMethod;
+
+static int inspect_method_describe(VM *vm, const char *params, int params_len, InspectBuf *out,
+                                   const char **err);
+
+static const InspectMethod inspect_methods[] = {
+    {"describe", "readonly", "{}", "命令表（协议握手 + 自描述）", inspect_method_describe},
+    {NULL, NULL, NULL, NULL, NULL},
+};
+
+static int inspect_method_describe(VM *vm, const char *params, int params_len, InspectBuf *out,
+                                   const char **err) {
+    (void)params;
+    (void)params_len;
+    ibuf_puts(out, "{\"protocol\":1,\"runtime\":\"tinyactor\",\"version\":");
+    ibuf_json_string(out, TA_TOOLCHAIN_VERSION, (int)strlen(TA_TOOLCHAIN_VERSION));
+    char head[96];
+    snprintf(head, sizeof head, ",\"pid\":%ld,\"workers\":%d,\"methods\":[", (long)getpid(),
+             vm->nworkers);
+    ibuf_puts(out, head);
+    for (const InspectMethod *m = inspect_methods; m->name; m++) {
+        if (m != inspect_methods)
+            ibuf_put(out, ",", 1);
+        ibuf_puts(out, "{\"name\":");
+        ibuf_json_string(out, m->name, (int)strlen(m->name));
+        ibuf_puts(out, ",\"side\":");
+        ibuf_json_string(out, m->side, (int)strlen(m->side));
+        ibuf_puts(out, ",\"params\":");
+        ibuf_puts(out, m->params);
+        ibuf_puts(out, ",\"summary\":");
+        ibuf_json_string(out, m->summary, (int)strlen(m->summary));
+        ibuf_put(out, "}", 1);
+    }
+    ibuf_puts(out, "]}");
+    if (out->bad) {
+        *err = "out of memory";
+        return -32603;
+    }
+    return 0;
+}
+
+static int request_method_is(const InspectRequest *req, const char *name) {
+    if (req->method_len < 0)
+        return 0;
+    return (int)strlen(name) == req->method_len &&
+           memcmp(req->method, name, (size_t)req->method_len) == 0;
+}
+
+static const InspectMethod *inspect_find_method(const InspectRequest *req) {
+    if (req->method_len < 0)
+        return NULL;
+    for (const InspectMethod *m = inspect_methods; m->name; m++) {
+        if ((int)strlen(m->name) == req->method_len &&
+            memcmp(m->name, req->method, (size_t)req->method_len) == 0)
+            return m;
+    }
+    return NULL;
+}
+
+/* ------------------------------------------------------------ 服务与连接 */
+
+typedef struct InspectState {
+    VM *vm;
+    pthread_mutex_t lock;
+    pthread_t thread;
+    int thread_started;
+    int stopping;
+    int listen_fd;   /* 服务线程建的监听 fd；-1 = 无 */
+    int conn_fd;     /* 当前连接 fd（accept 得到或 serve 接管）；-1 = 无 */
+    char *sock_path; /* serve_unix 的路径；NULL = serve(fd) */
+    struct InspectState *next;
+} InspectState;
+
+/* 全局只有这张按 VM* 查找的键表和它的锁（同 lib/timer.c 的 g_timer_states）。 */
+static InspectState *g_inspect_states = NULL;
+static pthread_mutex_t g_inspect_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void inspect_stop(VM *vm);
+static void *inspect_thread(void *arg);
+
+/* 一次连接的状态：连接 fd + 复用中的回包缓冲（一行一包，不跨线程共享）。 */
+typedef struct {
+    int fd;
+    InspectBuf resp;
+} Conn;
+
+static int write_all(int fd, const char *s, int n) {
+    int off = 0;
+    while (off < n) {
+        ssize_t w = write(fd, s + off, (size_t)(n - off));
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        if (w == 0)
+            return -1;
+        off += (int)w;
+    }
+    return 0;
+}
+
+/* 把 fd 置回阻塞。服务线程按「阻塞 read」写（§7-4）：net.* 交出的 fd 是
+ * O_NONBLOCK，不换回来的话 read 立刻 EAGAIN，连接会被当成错误断掉。 */
+static int fd_set_blocking(int fd) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0)
+        return -1;
+    if ((flags & O_NONBLOCK) && fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) != 0)
+        return -1;
+    return 0;
+}
+
+static int fd_set_nonblocking(int fd) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0)
+        return -1;
+    if (!(flags & O_NONBLOCK) && fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0)
+        return -1;
+    return 0;
+}
+
+/* 已有连接在服务时新 accept 到的连接：立刻回 -32000 并 close（§5.5 拒绝表）。
+ * 不先读请求：等对端发完一行再回会把「立即拒绝」变成「挂在 read 上」。 */
+static void inspect_reject_busy(int fd) {
+    static const char body[] = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32000,"
+                               "\"message\":\"busy: a connection is already being served\"}}\n";
+    if (fd_set_blocking(fd) == 0) {
+        (void)write_all(fd, body, (int)(sizeof body - 1));
+        shutdown(fd, SHUT_WR);
+    }
+    close(fd);
+}
+
+/* 监听 fd 上可能一次积了多条连接：全收下来逐条忙拒（监听 fd 是非阻塞的）。 */
+static void inspect_reject_pending(int lfd) {
+    for (;;) {
+        int fd = accept(lfd, NULL, NULL);
+        if (fd < 0)
+            return;
+        inspect_reject_busy(fd);
+    }
+}
+
+/* 回一条 JSON-RPC 错误行。返回 -1 = 写失败（对端已断）。 */
+static int inspect_send_error(Conn *c, const char *id, int id_len, int code, const char *message) {
+    InspectBuf *b = &c->resp;
+    b->len = 0;
+    b->bad = 0;
+    ibuf_puts(b, "{\"jsonrpc\":\"2.0\",\"id\":");
+    ibuf_put(b, id, id_len);
+    char head[64];
+    snprintf(head, sizeof head, ",\"error\":{\"code\":%d,\"message\":", code);
+    ibuf_puts(b, head);
+    ibuf_json_string(b, message, (int)strlen(message));
+    ibuf_puts(b, "}}\n");
+    if (b->bad)
+        return -1;
+    int rc = write_all(c->fd, b->data, b->len);
+    b->len = 0;
+    return rc;
+}
+
+/* 回一条 JSON-RPC 成功行。返回 -1 = 写失败（对端已断）。 */
+static int inspect_send_result(Conn *c, const char *id, int id_len, const InspectBuf *result) {
+    InspectBuf *b = &c->resp;
+    b->len = 0;
+    b->bad = 0;
+    ibuf_puts(b, "{\"jsonrpc\":\"2.0\",\"id\":");
+    ibuf_put(b, id, id_len);
+    ibuf_puts(b, ",\"result\":");
+    ibuf_put(b, result->data, result->len);
+    ibuf_puts(b, "}\n");
+    if (b->bad)
+        return -1;
+    int rc = write_all(c->fd, b->data, b->len);
+    b->len = 0;
+    return rc;
+}
+
+/* 处理一行请求。返回 0 = 连接可继续；-1 = 写失败/对端已断，调用方关连接。 */
+static int inspect_process_line(VM *vm, Conn *c, const char *line, int len) {
+    InspectRequest req;
+    if (parse_request(line, len, &req) != 0)
+        return inspect_send_error(c, "null", 4, -32603, "malformed request");
+    if (req.id_bad)
+        return inspect_send_error(c, "null", 4, -32603, "invalid id");
+    if (!req.has_id)
+        return 0; /* 通知：JSON-RPC 规定不回包 */
+    const char *id = req.id_ptr;
+    int id_len = req.id_len;
+    if (!req.has_method)
+        return inspect_send_error(c, id, id_len, -32602, "missing method");
+    /* 收场窗口（§5.6）：vm->stop != 0 时拒绝表外方法，白名单只有 describe。 */
+    if (!request_method_is(&req, "describe") && atomic_load(&vm->stop) != 0)
+        return inspect_send_error(c, id, id_len, -32002, "vm is stopping");
+    const InspectMethod *m = inspect_find_method(&req);
+    if (!m)
+        return inspect_send_error(c, id, id_len, -32601, "method not found");
+    if (req.has_params) {
+        if (!req.params_is_obj)
+            return inspect_send_error(c, id, id_len, -32602, "params must be an object");
+        if (strcmp(m->params, "{}") == 0 && !json_object_is_empty(req.params_ptr, req.params_len))
+            return inspect_send_error(c, id, id_len, -32602, "params must be empty");
+    }
+    InspectBuf result = {0};
+    const char *err = NULL;
+    int rc = m->handle(vm, req.params_ptr, req.params_len, &result, &err);
+    if (rc != 0) {
+        ibuf_free(&result);
+        return inspect_send_error(c, id, id_len, rc, err ? err : "internal error");
+    }
+    rc = inspect_send_result(c, id, id_len, &result);
+    ibuf_free(&result);
+    return rc;
+}
+
+/* 服务一条连接：读行、派发、写回，直到对端关闭/写失败/stop。
+ * 缓冲 1 MiB + 1 字节：攒到没有换行且超限就回 -32603 并断开（§5.5）。
+ * lfd >= 0（serve_unix）时同一个 poll 还盯监听 fd：服务期间新连上来的
+ * 连接立刻 -32000 + close，不许堵在 backlog 里等第一条结束。 */
+static void inspect_serve_conn(VM *vm, InspectState *st, int fd, int lfd) {
+    char *buf = malloc(INSPECT_LINE_MAX + 1);
+    if (!buf)
+        return;
+    Conn c;
+    memset(&c, 0, sizeof c);
+    c.fd = fd;
+    int len = 0;
+    for (;;) {
+        int start = 0;
+        int closed = 0;
+        while (start < len) {
+            char *nl = memchr(buf + start, '\n', (size_t)(len - start));
+            if (!nl)
+                break;
+            int line_len = (int)(nl - (buf + start));
+            if (inspect_process_line(vm, &c, buf + start, line_len) != 0) {
+                closed = 1;
+                break;
+            }
+            start += line_len + 1;
+        }
+        if (closed)
+            break;
+        if (start > 0) {
+            memmove(buf, buf + start, (size_t)(len - start));
+            len -= start;
+        }
+        if (len > INSPECT_LINE_MAX) {
+            inspect_send_error(&c, "null", 4, -32603, "line too long");
+            break;
+        }
+        int stopping;
+        pthread_mutex_lock(&st->lock);
+        stopping = st->stopping;
+        pthread_mutex_unlock(&st->lock);
+        if (stopping)
+            break;
+        struct pollfd pfds[2];
+        pfds[0].fd = fd;
+        pfds[0].events = POLLIN;
+        pfds[0].revents = 0;
+        int nfds = 1;
+        if (lfd >= 0) {
+            pfds[1].fd = lfd;
+            pfds[1].events = POLLIN;
+            pfds[1].revents = 0;
+            nfds = 2;
+        }
+        int pr = poll(pfds, (nfds_t)nfds, -1);
+        if (pr < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        /* 先处理已有连接再拒绝新连接：第一条刚断（read 回 0）时不误拒已经
+         * 排进 backlog 的下一条。 */
+        if (pfds[0].revents != 0) {
+            ssize_t n = read(fd, buf + len, (size_t)(INSPECT_LINE_MAX + 1 - len));
+            if (n < 0) {
+                if (errno == EINTR)
+                    continue;
+                break;
+            }
+            if (n == 0)
+                break;
+            len += (int)n;
+        }
+        if (nfds == 2 && (pfds[1].revents & (POLLIN | POLLERR | POLLHUP)))
+            inspect_reject_pending(lfd);
+    }
+    ibuf_free(&c.resp);
+    free(buf);
+}
+
+/* 服务线程主体：
+ * - serve_unix 模式：socket/unlink/bind/listen/accept 全在线程里（§7-5 的
+ *   第一原则——调用它的 worker 绝不能停在 accept 上，否则 busy_workers
+ *   失准、单 worker 整机假活）；同时只服务一条连接，服务期间新连接立刻
+ *   回 -32000 并 close（§5.5 拒绝表），第一条不受影响。
+ * - serve(fd) 模式：接管调用方交来的已连接 fd，服务完这条连接即退出。 */
+static void *inspect_thread(void *arg) {
+    InspectState *st = (InspectState *)arg;
+    VM *vm = st->vm;
+    /* 对端消失时 write() 会触发 SIGPIPE（默认终止宿主进程）。只在本线程
+     * 屏蔽，不改进程级 disposition——其它模块/宿主可能自管 SIGPIPE。 */
+    sigset_t pipe_set;
+    sigemptyset(&pipe_set);
+    sigaddset(&pipe_set, SIGPIPE);
+    pthread_sigmask(SIG_BLOCK, &pipe_set, NULL);
+
+    pthread_mutex_lock(&st->lock);
+    int take_fd = st->conn_fd;
+    pthread_mutex_unlock(&st->lock);
+    if (take_fd >= 0) {
+        inspect_serve_conn(vm, st, take_fd, -1);
+        pthread_mutex_lock(&st->lock);
+        if (st->conn_fd == take_fd)
+            st->conn_fd = -1;
+        pthread_mutex_unlock(&st->lock);
+        close(take_fd);
+        return NULL;
+    }
+
+    int lfd = -1;
+    if (st->sock_path) {
+        struct sockaddr_un addr;
+        memset(&addr, 0, sizeof addr);
+        addr.sun_family = AF_UNIX;
+        size_t plen = strlen(st->sock_path);
+        if (plen < sizeof(addr.sun_path)) {
+            memcpy(addr.sun_path, st->sock_path, plen + 1);
+            lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+            if (lfd >= 0) {
+                unlink(st->sock_path); /* 上一个进程残留的陈旧 socket 文件 */
+                if (bind(lfd, (struct sockaddr *)&addr, (socklen_t)sizeof addr) != 0 ||
+                    listen(lfd, 16) != 0) {
+                    close(lfd);
+                    lfd = -1;
+                }
+            }
+        }
+    }
+    if (lfd < 0)
+        return NULL;
+
+    pthread_mutex_lock(&st->lock);
+    if (st->stopping) {
+        pthread_mutex_unlock(&st->lock);
+        close(lfd);
+        return NULL;
+    }
+    st->listen_fd = lfd;
+    pthread_mutex_unlock(&st->lock);
+
+    /* 监听 fd 走非阻塞 + 短超时 poll，不进阻塞 accept：macOS 上对监听
+     * socket 的 shutdown() 直接 ENOTCONN、叫不醒阻塞的 accept()，join 会
+     * 永远挂在收场里（Linux 的 shutdown 能叫醒，但为跨平台只用一种路径）。
+     * 50ms 是收场延迟上限，正常服务期每轮 poll 不占 CPU。 */
+    fd_set_nonblocking(lfd);
+    for (;;) {
+        pthread_mutex_lock(&st->lock);
+        int stopping = st->stopping;
+        pthread_mutex_unlock(&st->lock);
+        if (stopping)
+            break;
+        struct pollfd pfd;
+        pfd.fd = lfd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, 50);
+        if (pr < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (pr == 0)
+            continue;
+        int fd = accept(lfd, NULL, NULL);
+        if (fd < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+                continue;
+            break;
+        }
+        /* accept 不继承 O_NONBLOCK 是平台约定但不保证；显式置回阻塞，
+         * 让下面 inspect_serve_conn 的阻塞 read 行为确定。 */
+        if (fd_set_blocking(fd) != 0) {
+            close(fd);
+            continue;
+        }
+        pthread_mutex_lock(&st->lock);
+        stopping = st->stopping;
+        if (!stopping)
+            st->conn_fd = fd;
+        pthread_mutex_unlock(&st->lock);
+        if (stopping) {
+            close(fd);
+            break;
+        }
+        inspect_serve_conn(vm, st, fd, lfd);
+        pthread_mutex_lock(&st->lock);
+        if (st->conn_fd == fd)
+            st->conn_fd = -1;
+        pthread_mutex_unlock(&st->lock);
+        close(fd);
+    }
+
+    pthread_mutex_lock(&st->lock);
+    if (st->listen_fd == lfd)
+        st->listen_fd = -1;
+    pthread_mutex_unlock(&st->lock);
+    close(lfd);
+    return NULL;
+}
+
+/* 建 per-VM 状态并起服务线程；该 VM 已有服务时返回 -1（不替换旧服务）。
+ * take_fd >= 0 = serve(fd) 接管；sock_path != NULL = serve_unix 模式。 */
+static int inspect_state_start(VM *vm, const char *sock_path, int take_fd) {
+    InspectState *st = calloc(1, sizeof *st);
+    if (!st)
+        return -1;
+    st->vm = vm;
+    st->listen_fd = -1;
+    st->conn_fd = take_fd;
+    pthread_mutex_init(&st->lock, NULL);
+    if (sock_path) {
+        st->sock_path = strdup(sock_path);
+        if (!st->sock_path) {
+            pthread_mutex_destroy(&st->lock);
+            free(st);
+            return -1;
+        }
+    }
+    /* 查重、起线程、挂钩子、入链在同一把全局锁里：与 inspect_stop 互斥，
+     * 不会出现「钩子清了但状态还在表里」或并发的两次 serve 都成功。 */
+    pthread_mutex_lock(&g_inspect_lock);
+    for (InspectState *e = g_inspect_states; e; e = e->next) {
+        if (e->vm == vm) {
+            pthread_mutex_unlock(&g_inspect_lock);
+            pthread_mutex_destroy(&st->lock);
+            free(st->sock_path);
+            free(st);
+            return -1;
+        }
+    }
+    if (pthread_create(&st->thread, NULL, inspect_thread, st) != 0) {
+        pthread_mutex_unlock(&g_inspect_lock);
+        pthread_mutex_destroy(&st->lock);
+        free(st->sock_path);
+        free(st);
+        return -1;
+    }
+    st->thread_started = 1;
+    vm->inspect_stop_hook = inspect_stop;
+    st->next = g_inspect_states;
+    g_inspect_states = st;
+    pthread_mutex_unlock(&g_inspect_lock);
+    return 0;
+}
+
+/* 收场：停服务线程并 join，关 fd、删 socket 文件、还状态、清 VM 钩子。幂等。
+ * 顺序关键：先置 stopping + 对连接 fd 做 shutdown（叫醒阻塞 read()）再 join——
+ * close() 唤不醒另一条线程里的阻塞系统调用，光 join 会死在 read() 上。
+ * 监听 fd 的 shutdown 是锦上添花（Linux 上能提前叫醒 poll）；macOS 对监听
+ * socket 回 ENOTCONN，靠服务线程 poll 的 50ms 超时看到 stopping 退出。 */
+static void inspect_stop(VM *vm) {
+    if (!vm)
+        return;
+    pthread_mutex_lock(&g_inspect_lock);
+    vm->inspect_stop_hook = NULL;
+    InspectState **pp = &g_inspect_states;
+    InspectState *st = NULL;
+    while (*pp) {
+        if ((*pp)->vm == vm) {
+            st = *pp;
+            *pp = st->next;
+            break;
+        }
+        pp = &(*pp)->next;
+    }
+    pthread_mutex_unlock(&g_inspect_lock);
+    if (!st)
+        return;
+
+    pthread_mutex_lock(&st->lock);
+    st->stopping = 1;
+    if (st->listen_fd >= 0)
+        shutdown(st->listen_fd, SHUT_RDWR);
+    if (st->conn_fd >= 0)
+        shutdown(st->conn_fd, SHUT_RDWR);
+    pthread_mutex_unlock(&st->lock);
+
+    if (st->thread_started)
+        pthread_join(st->thread, NULL);
+
+    /* 线程已退出并关掉自己持有的 fd；这里只删 socket 文件、还状态。 */
+    if (st->sock_path) {
+        unlink(st->sock_path);
+        free(st->sock_path);
+    }
+    pthread_mutex_destroy(&st->lock);
+    free(st);
+}
+
+/* -------------------------------------------------------------- cfunc 入口 */
+
+static Val inspect_c_serve(VM *vm, Proc *p, Val *args, int nargs) {
+    (void)p;
+    if (nargs < 1 || !val_is_int(args[0]))
+        return val_int(-1);
+    int64_t fd = val_get_int(args[0]);
+    if (fd < 0 || fd > 0x7fffffff)
+        return val_int(-1);
+    /* 接管语义（§7-4）：把 fd 改回阻塞——调用方（如 net.accept）给的是非阻塞
+     * fd，服务线程按阻塞 read 的假设等待；清掉 O_NONBLOCK 后行为确定。 */
+    if (fd_set_blocking((int)fd) != 0)
+        return val_int(-1);
+    if (inspect_state_start(vm, NULL, (int)fd) != 0)
+        return val_int(-1);
+    return val_int(0);
+}
+
+static Val inspect_c_serve_unix(VM *vm, Proc *p, Val *args, int nargs) {
+    (void)p;
+    if (nargs < 1 || !val_is_string(args[0]))
+        return val_int(-1);
+    HeapString *hs = val_get_string(args[0]);
+    if (!hs || hs->len <= 0)
+        return val_int(-1);
+    /* sun_path 超长、内嵌 NUL 在进线程前拒绝（§7-5）：listen 失败发生在服务
+     * 线程里，拿不到返回值，所以同步入口必须先把不可能成功的情况挡掉。 */
+    struct sockaddr_un addr;
+    if ((size_t)hs->len >= sizeof(addr.sun_path))
+        return val_int(-1);
+    if (memchr(hs->data, '\0', (size_t)hs->len) != NULL)
+        return val_int(-1);
+    char path[sizeof(addr.sun_path)];
+    memcpy(path, hs->data, (size_t)hs->len);
+    path[hs->len] = '\0';
+    if (inspect_state_start(vm, path, -1) != 0)
+        return val_int(-1);
+    return val_int(0);
+}
+
+static Val inspect_c_stop(VM *vm, Proc *p, Val *args, int nargs) {
+    (void)p;
+    (void)args;
+    (void)nargs;
+    inspect_stop(vm);
+    return val_int(0);
+}
+
+static TaFunc inspect_funcs[] = {
+    {"serve", inspect_c_serve, 1},
+    {"serve_unix", inspect_c_serve_unix, 1},
+    {"stop", inspect_c_stop, 0},
+    {NULL, NULL, 0},
+};
+
+void vm_load_self(VM *vm) { vm_register_module(vm, "inspect", inspect_funcs, 3); }

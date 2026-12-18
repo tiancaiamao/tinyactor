@@ -134,7 +134,7 @@ debug 能力（阻塞边界的现场发布、栈走查、per-actor arena 与邮�
 
 ```
 应用 (ai6 / 测试 / 任意宿主)
-  │  import inspect                      ← 懒 dylib 模块（同 `import net` / `import timer`）
+  │  import "tinyactor:lib/inspect"      ← 懒 dylib 模块（同 timer / net 的 import 写法）
   ▼
 inspect.serve_unix(path) / inspect.serve(fd)      lib/inspect.c（新，C 模块）
   │  独立 pthread：listen/accept → 读行 → JSON-RPC 派发 → 写行；REPL 排版、JSON 编解码、
@@ -156,7 +156,7 @@ inspect 是**可选库**，不是 VM 的必备能力。分工原则一句话：*
 |---|---|
 | **VM 层（src/ + ta.h）** | ① 快照函数（持锁在内、填调用方给的 C 结构，调用方不需要知道任何锁）：槽分页枚举、pin+走栈、arena 直方图（`heap_walk_hist`）、`vm.stats` 那组计数、`'oom` 报告缓冲、名字表（存储 + `proc_die` 删条目）；② 采集：alloc 采样钩子、`ProfState` 双权重与「锁内拷表 / 锁外写文件」拆分、trace 两个 `const char*`/mask 入口；③ 收场：VM **一个**反向函数指针（照 `ta.h` 的 `timer_deadline_hook` 范式），lib 在 `serve` 时登记、`stop` 时清，`main.c:995` 与 `vm_free` 调它；④ worker 请求槽 `inspect_prof_req`（`worker_loop` 认领后执行 prof 的 arm/dump —— 那两件事只准在 worker 上下文做） |
 | **库层（lib/inspect.c，懒 dylib）** | 服务 pthread、unix socket / fd 接管、1 MiB 行缓冲与 `EINTR`、JSON-RPC 信封与错误码、**最小 JSON 编解码（自己写，C 线程没有 `Proc`，用不了 `lib/json.ta`）**、全部方法的派发与响应拼装、`describe` 命令表、`inspect.*` cfunc（把同一批快照函数的结果变成 TA 值）、per-VM 模块状态（照 `lib/timer.c` 的 `find_timer_state`，按 `VM*` 找；`stop`/收场钩子里释放）。一个 `.c` 文件（模块 = 一个文件，`docs/c-module.md` §1） |
-| **库层（lib/inspect.ta）** | `external fn` 声明（`inspect.serve/serve_unix/stop` + `inspect.name/procs/proc_info/proc_stack/stats/heap_stats/heap_objects/oom_last`）；裸 `import inspect` 即可（懒 dylib 路径，同 `import timer`） |
+| **库层（lib/inspect.ta）** | `external fn` 声明（`inspect.serve/serve_unix/stop` + `inspect.name/procs/proc_info/proc_stack/stats/heap_stats/heap_objects/oom_last`）；用法 `import "tinyactor:lib/inspect"`（与 timer / net 同一写法） |
 | **工具层（tools/inspect_client.ta + `tinyactor` 脚本）** | `tinyactor attach` REPL / `--json` / 一次性命令 / leak 差分（§5.7） |
 | **src 里不许出现的东西** | 任何 `#include` 到 lib、任何对 lib 符号的引用、`main.c` 里的模块注册（懒 dylib 由 `find_cfunc_autoload` 装载）、inspect 专用的 `vm_register_*`。`api.c` 的 `vm` 模块**不新增** cfunc（设计稿 r16 之前写的 `vm.name` 等 8 个原语改名为 `inspect.*`，落在 lib） |
 
@@ -259,8 +259,8 @@ int  prof_top_stacks(VM *vm, int kinds, int n, char *out, int cap); /* prof.dump
 加进 `MOD_LIBS` / `TEST_DEPS`（四个变体 plain/_asan/_tsan/_cov 都由既有 pattern rule 产出）。
 
 > **注（import）**：懒 dylib 模块**不是**宿主密封模块（`vm_seal_host_modules` 只冻结 `main.c` 注册的那批），
-> 所以裸 `import inspect` 就走正常的声明文件路径（`lib/inspect.ta`，同 `import timer`）——
-> r16 之前写的「必须路径式 import」是宿主注册方案下的约束，不再适用。
+> 所以 `import "tinyactor:lib/inspect"` 走的就是所有模块同一条声明文件路径（与 timer / net 写法一致）——
+> r16 之前写的「宿主模块必须路径式 import、裸 import 是 no-op」那段约束针对的是宿主注册方案，不再适用。
 
 ### 5.3 数据流：三路，都不冻结 VM、只读 pin 得住的
 

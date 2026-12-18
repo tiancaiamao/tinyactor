@@ -33,7 +33,7 @@
  * 的产物由不同工具在不同时间生成（cc 编 .so，TA 编译器出 .tabc），陈旧与否
  * 也不同步，所以不共用一个计数器：加一条 opcode 会同时撞两把（指令集变了，
  * 图像编码也变了），改一个模块可见的结构体只撞这把。 */
-#define TA_ABI_VERSION 5
+#define TA_ABI_VERSION 6
 
 __attribute__((weak)) int ta_abi_version(void) { return TA_ABI_VERSION; }
 
@@ -788,6 +788,11 @@ struct VM {
      * worker_loop 顶部与 trace 消费点同一位置认领消费。请求文件路径由
      * 宿主 env 给出（TA_PROF_REQ），dump 输出名前缀同源。0 = 无请求。 */
     atomic_int prof_dump_req;
+    /* 内省模块（懒 dylib）的收场钩子：serve / serve_unix 成功时装入，stop 时
+     * 自清；NULL = 未起过服务（钩子要 join 的服务线程不是 worker 池线程，
+     * 进程退出漏斗不等它）。main.c 在收尾打印前无条件调一次，vm_free 第一
+     * 句再兜一次（幂等）。 */
+    void (*inspect_stop_hook)(VM *vm);
 };
 
 /* Actor primitive cfuncs (src/builtin.c); called from ta_host_init. */

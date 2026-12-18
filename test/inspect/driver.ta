@@ -1,0 +1,538 @@
+// test/inspect/driver.ta — P1-T1 inspect 协议骨架的客户端驱动。
+//
+// 由 test/run_inspect_tests.sh 启动，env 给出 tavm 路径 / fixture 字节码 /
+// socket 路径前缀。每个用例独立起一个 fixture 子进程，经 UDS 走真实
+// JSON-RPC 行协议；每条用例打印一行 `PASS - <case>` 或 `FAIL - <case> (...)`，
+// main 返回失败数（非 0 = 有用例失败）。
+//
+// 用例：describe-shape / unknown-method / params-error / garbage-line /
+//       half-packet / stop-eof / exit-without-stop / serve-twice / serve-fd /
+//       busy-reject
+
+import "tinyactor:lib/file"
+import "tinyactor:lib/json"
+import "tinyactor:lib/list"
+import "tinyactor:lib/net"
+import "tinyactor:lib/option"
+import "tinyactor:lib/os"
+import "tinyactor:lib/process"
+import "tinyactor:lib/result"
+import "tinyactor:lib/str"
+import "tinyactor:lib/time"
+
+type Fixture { Fixture(proc, out, sock, ready) }
+
+fn env_or(name) {
+  match os.getenv(name) {
+    option.Some(v) -> v
+    option.None -> ""
+  }
+}
+
+fn bool_str(b) {
+  if b {
+    "1"
+  } else {
+    "0"
+  }
+}
+
+// -q 抑制 tavm 收场时对 main 返回值的尾巴打印，child stdout 只剩 fixture
+// 自己 print 的 READY / SERVING / STOPPED 行。
+fn spawn_fixture(mode, sock) {
+  let tavm = env_or("TA_INSPECT_TAVM")
+  let fixture = env_or("TA_INSPECT_FIXTURE")
+  match process.run(tavm, ["-q", fixture, mode, sock]) {
+    result.Ok(p) -> p
+    result.Err(_) -> {
+      print("FAIL - setup (cannot spawn " <> tavm <> ")")
+      os.exit(1)
+    }
+  }
+}
+
+fn start(mode, sock) {
+  let p = spawn_fixture(mode, sock)
+  let out = process.stdout_r(p)
+  let ready = str.trim(read_line(out))
+  Fixture(p, out, sock, ready)
+}
+
+fn read_line_acc(fd, acc) {
+  if str.index_of(acc, "\n") >= 0 {
+    acc
+  } else {
+    match net.read_timeout(fd, 4096, 5000) {
+      nil -> read_line_acc(fd, acc)
+      'timeout -> acc
+      'eof -> acc
+      d when string?(d) -> read_line_acc(fd, acc <> d)
+      _ -> acc
+    }
+  }
+}
+
+fn read_line(fd) {
+  read_line_acc(fd, "")
+}
+
+// 5s 内必须看到对端关闭：读到数据（协议多发了不该发的）或 'timeout 都算失败。
+fn expects_eof(fd) {
+  match net.read_timeout(fd, 4096, 5000) {
+    'eof -> true
+    nil -> expects_eof(fd)
+    _ -> false
+  }
+}
+
+fn write_from(fd, s, off) {
+  if off >= str.length(s) {
+    0
+  } else {
+    match net.write(fd, str.substr(s, off, str.length(s) - off)) {
+      nil -> write_from(fd, s, off)
+      n when int?(n) && n > 0 -> write_from(fd, s, off + n)
+      _ -> -1
+    }
+  }
+}
+
+fn write_str(fd, s) {
+  write_from(fd, s, 0)
+}
+
+fn send_line(fd, body) {
+  write_str(fd, body <> "\n")
+}
+
+fn connect_retry(path, tries) {
+  if tries <= 0 {
+    -1
+  } else {
+    match net.connect_unix(path) {
+      fd when int?(fd) && fd >= 0 -> fd
+      _ -> {
+        let _ = time.sleep(10)
+        connect_retry(path, tries - 1)
+      }
+    }
+  }
+}
+
+fn send_cmd(p, cmd) {
+  let fd = process.stdin_w(p)
+  write_str(fd, cmd <> "\n")
+}
+
+// 让 fixture main 直接返回（不调 inspect.stop）：验证收场钩子 join 线程、
+// 删 socket、退出码 0。
+fn finish_child(p, cfd) {
+  let _ = send_cmd(p, "exit")
+  let code = process.wait(p)
+  let _ = net.close(cfd)
+  code
+}
+
+fn token_str(s, i) {
+  match list.nth(str.split(s, " "), i) {
+    t when string?(t) -> t
+    _ -> ""
+  }
+}
+
+fn token_int(s, i) {
+  let t = token_str(s, i)
+  if str.length(t) == 0 {
+    -999999
+  } else {
+    str.to_int(t)
+  }
+}
+
+// ---- JSON 安全取值：缺失/类型不符一律回 JNull 或哨兵，不触发 json.* 的
+// checked_payload abort（driver 崩了 runner 只看到无输出）。 ----
+
+fn json_of(text) {
+  match json.try_parse(str.trim(text)) {
+    result.Ok(v) -> v
+    result.Err(_) -> json.parse("null")
+  }
+}
+
+fn field_of(j, key) {
+  if json.is_object(j) {
+    let v = json.object_get(j, key)
+    if null?(v) {
+      json.parse("null")
+    } else {
+      v
+    }
+  } else {
+    json.parse("null")
+  }
+}
+
+fn num_field(j, key) {
+  match field_of(j, key) {
+    v when json.is_int(v) -> json.int_value(v)
+    _ -> -999999
+  }
+}
+
+fn str_field(j, key) {
+  match field_of(j, key) {
+    v when json.is_string(v) -> json.string_value(v)
+    _ -> "<missing>"
+  }
+}
+
+fn elem_at(j, i) {
+  if json.is_array(j) {
+    match json.array_get(j, i) {
+      v when null?(v) -> json.parse("null")
+      v -> v
+    }
+  } else {
+    json.parse("null")
+  }
+}
+
+fn size_of(j) {
+  if json.is_array(j) {
+    json.array_size(j)
+  } else {
+    0
+  }
+}
+
+fn error_code(resp) {
+  num_field(field_of(resp, "error"), "code")
+}
+
+fn has_error_message(resp) {
+  str.length(str_field(field_of(resp, "error"), "message")) > 0
+}
+
+fn err_with_id(resp, id, code) {
+  str.eq(str_field(resp, "jsonrpc"), "2.0")
+    && num_field(resp, "id") == id
+    && error_code(resp) == code
+    && has_error_message(resp)
+}
+
+fn err_with_null_id(resp, code) {
+  str.eq(str_field(resp, "jsonrpc"), "2.0")
+    && json.is_null(field_of(resp, "id"))
+    && error_code(resp) == code
+    && has_error_message(resp)
+}
+
+fn describe_shape(resp) {
+  let res = field_of(resp, "result")
+  let methods = field_of(res, "methods")
+  let m0 = elem_at(methods, 0)
+  json.is_null(field_of(resp, "error"))
+    && num_field(res, "protocol") == 1
+    && str.eq(str_field(res, "runtime"), "tinyactor")
+    && str.length(str_field(res, "version")) > 0
+    && num_field(res, "pid") > 0
+    && num_field(res, "workers") >= 1
+    && size_of(methods) >= 1
+    && str.eq(str_field(m0, "name"), "describe")
+    && str.eq(str_field(m0, "side"), "readonly")
+    && json.is_object(field_of(m0, "params"))
+    && str.length(str_field(m0, "summary")) > 0
+}
+
+fn describe_ok(resp, id) {
+  str.eq(str_field(resp, "jsonrpc"), "2.0")
+    && num_field(resp, "id") == id
+    && describe_shape(resp)
+}
+
+fn finish_case(label, ok, detail) {
+  if ok {
+    print("PASS - " <> label)
+    0
+  } else {
+    print("FAIL - " <> label <> " (" <> detail <> ")")
+    1
+  }
+}
+
+// ---- 用例 ----
+
+fn case_describe(base) {
+  match start("serve", base <> "-d") {
+    Fixture(p, out, sock, ready) -> {
+      let cfd = connect_retry(sock, 500)
+      // 无 id 的通知按 JSON-RPC 不回包：下一条读到的必须是 id=1 的响应。
+      let _ = send_line(cfd, "{\"jsonrpc\":\"2.0\",\"method\":\"describe\",\"params\":{}}")
+      let _ = send_line(cfd, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"describe\",\"params\":{}}")
+      let r1 = json_of(read_line(cfd))
+      let _ = send_line(cfd, "{\"jsonrpc\":\"2.0\",\"id\":\"abc\",\"method\":\"describe\"}")
+      let r2 = json_of(read_line(cfd))
+      let code = finish_child(p, cfd)
+      let ok = str.eq(ready, "READY -1 0 -1")
+        && describe_ok(r1, 1)
+        && describe_shape(r2)
+        && str.eq(str_field(r2, "id"), "abc")
+        && code == 0
+      finish_case("describe-shape", ok,
+        "ready=" <> ready <> " r1=" <> json.write(r1) <> " r2=" <> json.write(r2) <> " code=" <> str.from_int(code))
+    }
+  }
+}
+
+fn case_unknown(base) {
+  match start("serve", base <> "-u") {
+    Fixture(p, out, sock, ready) -> {
+      let cfd = connect_retry(sock, 500)
+      let _ = send_line(cfd, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"proc.list\",\"params\":{}}")
+      let r1 = json_of(read_line(cfd))
+      let _ = send_line(cfd, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"nope\"}")
+      let r2 = json_of(read_line(cfd))
+      let _ = send_line(cfd, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"describe\"}")
+      let r3 = json_of(read_line(cfd))
+      let code = finish_child(p, cfd)
+      let ok = str.eq(ready, "READY -1 0 -1")
+        && err_with_id(r1, 7, -32601)
+        && err_with_id(r2, 8, -32601)
+        && describe_ok(r3, 9)
+        && code == 0
+      finish_case("unknown-method", ok,
+        "r1=" <> json.write(r1) <> " r2=" <> json.write(r2) <> " r3=" <> json.write(r3) <> " code=" <> str.from_int(code))
+    }
+  }
+}
+
+fn case_params(base) {
+  match start("serve", base <> "-p") {
+    Fixture(p, out, sock, ready) -> {
+      let cfd = connect_retry(sock, 500)
+      let _ = send_line(cfd, "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"describe\",\"params\":{\"x\":1}}")
+      let r1 = json_of(read_line(cfd))
+      let _ = send_line(cfd, "{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"describe\",\"params\":[1,2]}")
+      let r2 = json_of(read_line(cfd))
+      let _ = send_line(cfd, "{\"jsonrpc\":\"2.0\",\"id\":23,\"params\":{}}")
+      let r3 = json_of(read_line(cfd))
+      let _ = send_line(cfd, "{\"jsonrpc\":\"2.0\",\"id\":24,\"method\":\"describe\",\"params\":{\"a\":{\"b\":1}}}")
+      let r4 = json_of(read_line(cfd))
+      let _ = send_line(cfd, "{\"jsonrpc\":\"2.0\",\"id\":25,\"method\":\"describe\",\"params\":{}}")
+      let r5 = json_of(read_line(cfd))
+      let code = finish_child(p, cfd)
+      let ok = str.eq(ready, "READY -1 0 -1")
+        && err_with_id(r1, 21, -32602)
+        && err_with_id(r2, 22, -32602)
+        && err_with_id(r3, 23, -32602)
+        && err_with_id(r4, 24, -32602)
+        && describe_ok(r5, 25)
+        && code == 0
+      finish_case("params-error", ok,
+        "r1=" <> json.write(r1) <> " r2=" <> json.write(r2) <> " r3=" <> json.write(r3)
+          <> " r4=" <> json.write(r4) <> " r5=" <> json.write(r5) <> " code=" <> str.from_int(code))
+    }
+  }
+}
+
+fn case_garbage(base) {
+  match start("serve", base <> "-g") {
+    Fixture(p, out, sock, ready) -> {
+      let cfd = connect_retry(sock, 500)
+      let _ = send_line(cfd, "this is not json")
+      let r1 = json_of(read_line(cfd))
+      let _ = send_line(cfd, "{\"jsonrpc\":\"2.0\"")
+      let r2 = json_of(read_line(cfd))
+      let _ = send_line(cfd, "{\"jsonrpc\":\"2.0\",\"id\":1.5,\"method\":\"describe\"}")
+      let r3 = json_of(read_line(cfd))
+      let _ = send_line(cfd, "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"describe\"}")
+      let r4 = json_of(read_line(cfd))
+      let _ = send_line(cfd, "[]")
+      let r5 = json_of(read_line(cfd))
+      let _ = send_line(cfd, "{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"describe\"}")
+      let r6 = json_of(read_line(cfd))
+      let code = finish_child(p, cfd)
+      let ok = str.eq(ready, "READY -1 0 -1")
+        && err_with_null_id(r1, -32603)
+        && err_with_null_id(r2, -32603)
+        && err_with_null_id(r3, -32603)
+        && err_with_null_id(r4, -32603)
+        && err_with_null_id(r5, -32603)
+        && describe_ok(r6, 31)
+        && code == 0
+      finish_case("garbage-line", ok,
+        "r1=" <> json.write(r1) <> " r2=" <> json.write(r2) <> " r3=" <> json.write(r3)
+          <> " r4=" <> json.write(r4) <> " r5=" <> json.write(r5) <> " r6=" <> json.write(r6)
+          <> " code=" <> str.from_int(code))
+    }
+  }
+}
+
+fn case_half(base) {
+  match start("serve", base <> "-h") {
+    Fixture(p, out, sock, ready) -> {
+      let cfd = connect_retry(sock, 500)
+      let line = "{\"jsonrpc\":\"2.0\",\"id\":41,\"method\":\"describe\",\"params\":{}}"
+      let n = str.length(line)
+      let _ = write_str(cfd, str.substr(line, 0, 20))
+      let _ = time.sleep(150)
+      let _ = write_str(cfd, str.substr(line, 20, n - 20) <> "\n")
+      let r = json_of(read_line(cfd))
+      let code = finish_child(p, cfd)
+      let ok = str.eq(ready, "READY -1 0 -1")
+        && describe_ok(r, 41)
+        && code == 0
+      finish_case("half-packet", ok,
+        "r=" <> json.write(r) <> " code=" <> str.from_int(code))
+    }
+  }
+}
+
+fn case_stop(base) {
+  match start("serve", base <> "-s") {
+    Fixture(p, out, sock, ready) -> {
+      let cfd = connect_retry(sock, 500)
+      let _ = send_line(cfd, "{\"jsonrpc\":\"2.0\",\"id\":51,\"method\":\"describe\"}")
+      let r = json_of(read_line(cfd))
+      let _ = send_cmd(p, "stop")
+      let stopped = str.trim(read_line(out))
+      let eof = expects_eof(cfd)
+      let code = process.wait(p)
+      let _ = net.close(cfd)
+      let ok = str.eq(ready, "READY -1 0 -1")
+        && describe_ok(r, 51)
+        && str.eq(stopped, "STOPPED 0")
+        && eof
+        && code == 0
+        && file.exists(sock) == 0
+      finish_case("stop-eof", ok,
+        "r=" <> json.write(r) <> " stopped=" <> stopped <> " eof=" <> bool_str(eof)
+          <> " code=" <> str.from_int(code) <> " sock=" <> str.from_int(file.exists(sock)))
+    }
+  }
+}
+
+fn case_exit(base) {
+  match start("serve", base <> "-x") {
+    Fixture(p, out, sock, ready) -> {
+      let cfd = connect_retry(sock, 500)
+      let _ = send_line(cfd, "{\"jsonrpc\":\"2.0\",\"id\":61,\"method\":\"describe\"}")
+      let r = json_of(read_line(cfd))
+      let _ = send_cmd(p, "exit")
+      let code = process.wait(p)
+      let eof = expects_eof(cfd)
+      let _ = net.close(cfd)
+      let ok = str.eq(ready, "READY -1 0 -1")
+        && describe_ok(r, 61)
+        && code == 0
+        && eof
+        && file.exists(sock) == 0
+      finish_case("exit-without-stop", ok,
+        "r=" <> json.write(r) <> " eof=" <> bool_str(eof) <> " code=" <> str.from_int(code)
+          <> " sock=" <> str.from_int(file.exists(sock)))
+    }
+  }
+}
+
+fn case_twice(base) {
+  match start("serve", base <> "-2") {
+    Fixture(p, out, sock, ready) -> {
+      let cfd = connect_retry(sock, 500)
+      let _ = send_line(cfd, "{\"jsonrpc\":\"2.0\",\"id\":71,\"method\":\"describe\"}")
+      let r = json_of(read_line(cfd))
+      let code = finish_child(p, cfd)
+      let ok = str.eq(ready, "READY -1 0 -1")
+        && describe_ok(r, 71)
+        && code == 0
+      finish_case("serve-twice", ok,
+        "ready=" <> ready <> " r=" <> json.write(r) <> " code=" <> str.from_int(code))
+    }
+  }
+}
+
+fn case_fd(base) {
+  match start("fd", base <> "-f") {
+    Fixture(p, out, sock, ready) -> {
+      // fd 模式监听路径是 fixture 自建的 <sock>.listen；accept 到的 fd
+      // 仍是 net.* 的非阻塞 fd，inspect.serve(fd) 必须把它换回阻塞。
+      let cfd = connect_retry(sock <> ".listen", 500)
+      let serving = str.trim(read_line(out))
+      let _ = time.sleep(150)
+      let _ = send_line(cfd, "{\"jsonrpc\":\"2.0\",\"id\":81,\"method\":\"describe\"}")
+      let r = json_of(read_line(cfd))
+      let _ = send_cmd(p, "stop")
+      let stopped = str.trim(read_line(out))
+      let eof = expects_eof(cfd)
+      let code = process.wait(p)
+      let _ = net.close(cfd)
+      let lfd = token_int(ready, 1)
+      let ok = str.eq(token_str(ready, 0), "READY")
+        && lfd >= 0
+        && str.eq(serving, "SERVING 0")
+        && describe_ok(r, 81)
+        && str.eq(stopped, "STOPPED 0")
+        && eof
+        && code == 0
+      finish_case("serve-fd", ok,
+        "ready=" <> ready <> " serving=" <> serving <> " r=" <> json.write(r)
+          <> " stopped=" <> stopped <> " eof=" <> bool_str(eof) <> " code=" <> str.from_int(code))
+    }
+  }
+}
+
+fn case_busy(base) {
+  match start("serve", base <> "-b") {
+    Fixture(p, out, sock, ready) -> {
+      let c1 = connect_retry(sock, 500)
+      let _ = send_line(c1, "{\"jsonrpc\":\"2.0\",\"id\":91,\"method\":\"describe\"}")
+      let r1 = json_of(read_line(c1))
+      // 第一条还活着时第二条连上来：必须立刻收到 -32000 并被 close，
+      // 不许挂在 backlog 里等第一条结束（§5.5 拒绝表 / §6-16）。
+      let c2 = connect_retry(sock, 500)
+      let _ = send_line(c2, "{\"jsonrpc\":\"2.0\",\"id\":92,\"method\":\"describe\"}")
+      let r2 = json_of(read_line(c2))
+      let eof2 = expects_eof(c2)
+      let _ = net.close(c2)
+      // 第一条不受影响：同一连接继续服务。
+      let _ = send_line(c1, "{\"jsonrpc\":\"2.0\",\"id\":93,\"method\":\"describe\"}")
+      let r3 = json_of(read_line(c1))
+      let _ = net.close(c1)
+      // 第一条断开后，下一条连接恢复正常服务。
+      let c3 = connect_retry(sock, 500)
+      let _ = send_line(c3, "{\"jsonrpc\":\"2.0\",\"id\":94,\"method\":\"describe\"}")
+      let r4 = json_of(read_line(c3))
+      let code = finish_child(p, c3)
+      let ok = str.eq(ready, "READY -1 0 -1")
+        && describe_ok(r1, 91)
+        && err_with_null_id(r2, -32000)
+        && eof2
+        && describe_ok(r3, 93)
+        && describe_ok(r4, 94)
+        && code == 0
+      finish_case("busy-reject", ok,
+        "r1=" <> json.write(r1) <> " r2=" <> json.write(r2) <> " eof2=" <> bool_str(eof2)
+          <> " r3=" <> json.write(r3) <> " r4=" <> json.write(r4) <> " code=" <> str.from_int(code))
+    }
+  }
+}
+
+fn main() {
+  let base = env_or("TA_INSPECT_SOCK")
+  let total =
+    case_describe(base)
+    + case_unknown(base)
+    + case_params(base)
+    + case_garbage(base)
+    + case_half(base)
+    + case_stop(base)
+    + case_exit(base)
+    + case_twice(base)
+    + case_fd(base)
+    + case_busy(base)
+  if total == 0 {
+    print("ALL PASS")
+  } else {
+    print("FAILURES " <> str.from_int(total))
+  }
+  total
+}

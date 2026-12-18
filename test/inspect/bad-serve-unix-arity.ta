@@ -1,0 +1,8 @@
+// 负例：serve_unix 只接一个参数；超元数调用必须在编译期被拒绝
+// （欠元数是合法的部分应用，不作为负例）。
+import "tinyactor:lib/inspect"
+
+fn main() {
+  inspect.serve_unix("a", 1)
+  0
+}
