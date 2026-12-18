@@ -36,3 +36,27 @@ external fn inspect.name(pid : Int, s : String) -> Int
 external fn inspect.procs(offset : Int, limit : Int) -> a
 external fn inspect.proc_info(pid : Int) -> a
 external fn inspect.proc_stack(pid : Int) -> a
+
+// —— 内存账与堆直方图（JSON 的 vm.stats / heap.stats / heap.objects 同源）。
+//
+//   stats()              -> a   vm.stats 的 alist：active_procs / procs_count /
+//                               procs_cap / busy_workers / nworkers / rq_count /
+//                               wait_count / mbox_bytes_total（best-effort 快照，
+//                               mbox_bytes_total 与 heap_stats 同一个累加函数）
+//   heap_stats()         -> a   heap.stats 的 alist：peak_rss_bytes / arena_sum /
+//                               heap_used_sum / mbox_bytes_total /
+//                               actors_measured / actors_total / top（榜单默认 10
+//                               行；arena / heap_used 只在 pin 得住的 actor 上有
+//                               值，其余 nil，且不计进 arena_sum）
+//   heap_objects(pid, top) -> a 单个 actor 的堆直方图 alist：exact / truncated /
+//                               total_objs / total_bytes / by_type（只列 objs>0
+//                               的类型）/ top（最大的对象，默认 8 条、夹到
+//                               1..32 条）；无此 pid
+//                               → nil。只有 pin 得住的状态（wait_recv / dead）
+//                               exact 为 true，其余 exact:false + 空表
+//
+// 三个原语都是纯读：不触发 GC、不报 live（字段是 heap_used：「堆自上次 GC 起
+// 用掉多少字节」，不是存活集）。
+external fn inspect.stats() -> a
+external fn inspect.heap_stats() -> a
+external fn inspect.heap_objects(pid : Int, top : Int) -> a

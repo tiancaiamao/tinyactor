@@ -48,6 +48,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -750,6 +751,12 @@ static int inspect_method_proc_stack(VM *vm, const char *params, int params_len,
                                      const char **err);
 static int inspect_method_vm_dump(VM *vm, const char *params, int params_len, InspectBuf *out,
                                   const char **err);
+static int inspect_method_vm_stats(VM *vm, const char *params, int params_len, InspectBuf *out,
+                                   const char **err);
+static int inspect_method_heap_stats(VM *vm, const char *params, int params_len, InspectBuf *out,
+                                     const char **err);
+static int inspect_method_heap_objects(VM *vm, const char *params, int params_len, InspectBuf *out,
+                                       const char **err);
 
 /* proc.list 的分页口径（§5.5）：默认 100 行、上限 1000 行/页。上限存在的理由
  * 是锁：一页最多 1000 行 ⇒ 每行一次 p->mbox_lock 进出的上限也就是 1000。 */
@@ -759,6 +766,13 @@ static int inspect_method_vm_dump(VM *vm, const char *params, int params_len, In
  * 默认 20、上限 100（§5.5 的「vm.dump 带栈」那条）。 */
 #define INSPECT_DUMP_DEFAULT 20
 #define INSPECT_DUMP_MAX 100
+/* heap.stats 的 top：默认 10、上限 100（§5.8）。heap.objects 的 top：默认 8，
+ * 上限 32 = VM 层快照缓冲容量（ProcHeap.top）—— 夹住它才能「要 32 条就真有
+ * 32 条」且不越界。 */
+#define INSPECT_HEAP_STATS_TOP_DEFAULT 10
+#define INSPECT_HEAP_STATS_TOP_MAX 100
+#define INSPECT_HEAP_OBJECTS_TOP_DEFAULT 8
+#define INSPECT_HEAP_OBJECTS_TOP_MAX VM_PROC_HEAP_TOP_MAX
 
 static const InspectMethod inspect_methods[] = {
     {"describe", "readonly", "{}", "命令表（协议握手 + 自描述）", inspect_method_describe, 0},
@@ -773,6 +787,17 @@ static const InspectMethod inspect_methods[] = {
     {"vm.dump", "readonly", "{\"offset\":\"int?\",\"limit\":\"int?\"}",
      "分页列出 actor 并带各自的调用栈（best-effort，不是一致快照；limit 默认 20、上限 100）",
      inspect_method_vm_dump, INSPECT_DUMP_MAX},
+    {"vm.stats", "readonly", "{}",
+     "进程级计数：actor 数 / worker 忙闲 / 队列长度 / 邮箱字节总和（best-effort 快照）",
+     inspect_method_vm_stats, 0},
+    {"heap.stats", "readonly", "{\"top\":\"int?\"}",
+     "全表内存账：arena/heap 已用/邮箱字节的汇总 + 最大的几个 actor（best-effort 汇总，"
+     "跨页中间有生灭；arena 只在 pin 得住的 actor 上可测，其余记进 actors_total）",
+     inspect_method_heap_stats, INSPECT_HEAP_STATS_TOP_MAX},
+    {"heap.objects", "readonly", "{\"pid\":\"int\",\"top\":\"int?\"}",
+     "单个 actor 的堆直方图 + 最大的几个对象（只有 pin 得住的状态 WAIT_RECV/DEAD 才走堆，"
+     "其余 exact:false；top 默认 8、上限 32）",
+     inspect_method_heap_objects, INSPECT_HEAP_OBJECTS_TOP_MAX},
     {NULL, NULL, NULL, NULL, NULL, 0},
 };
 
@@ -1008,6 +1033,157 @@ static int inspect_proc_page(VM *vm, InspectBuf *out, int64_t off, int64_t lim, 
     return 0;
 }
 
+/* -------------------------------------------------- heap.*：全表累加与 top-N */
+
+/* heap.stats / vm.stats 共用的那一趟全表扫（§5.8）：按 proc.list 的槽分页
+ * （内部翻页，页大小不对外暴露；锁都在 VM 层快照函数里取，lib 不碰锁）。
+ *   mbox_bytes 是原子 ⇒ 每个 actor 都累加（mbox_bytes_total 覆盖全部）；
+ *   mem_size / heap_ptr 只对 pin 得住的 actor 有值 ⇒ 它是 vm_proc_meta 的
+ *   has_heap，也就是 proc.info 的 arena/heap_used 那个判断（同一个来源，
+ *   不另写一份「什么时候能读」）⇒ 只有它们进 arena_sum / heap_used_sum。
+ * 因此 actors_measured + 未测到的 == actors_total，不完整的和不冒充总数。
+ * top_n > 0 时同一趟里维护降序榜（排序键见 heap_actor_before）。 */
+typedef struct {
+    int64_t arena_sum;
+    int64_t heap_used_sum;
+    int64_t mbox_bytes_total;
+    int actors_measured;
+    int actors_total;
+} HeapTotals;
+
+typedef struct {
+    int pid;
+    char name[VM_PROC_NAME_MAX + 1]; /* vm_proc_meta 在锁内拷好的副本 */
+    int has_arena;
+    int arena;
+    int heap_used;
+    int64_t mbox_bytes;
+} HeapActor;
+
+/* 排序键（§5.8）：降序键 arena；arena 为 null（pin 不到）的排后面，那个子
+ * 序列再按 mbox_bytes 降序。返回 1 = a 该排在 b 前面。 */
+static int heap_actor_before(const HeapActor *a, const HeapActor *b) {
+    if (a->has_arena != b->has_arena)
+        return a->has_arena;
+    if (a->has_arena && a->arena != b->arena)
+        return a->arena > b->arena;
+    return a->mbox_bytes > b->mbox_bytes;
+}
+
+/* 榜是定长数组（top_n 格）的插入排序。1M 个 actor 时不重建榜、不做堆：
+ * 「比不过最后一格」的一次比较挡掉绝大多数 actor（§6-26 的量级考量）。 */
+static void heap_actor_insert(HeapActor *top, int top_n, int *count, const HeapActor *a) {
+    if (top_n <= 0)
+        return;
+    if (*count == top_n && !heap_actor_before(a, &top[top_n - 1]))
+        return;
+    int i = *count < top_n ? *count : top_n - 1;
+    while (i > 0 && heap_actor_before(a, &top[i - 1])) {
+        top[i] = top[i - 1];
+        i--;
+    }
+    top[i] = *a;
+    if (*count < top_n)
+        (*count)++;
+}
+
+/* 扫到底（槽下标分页，每页 ≤ VM_PROC_SCAN_BATCH 槽/批）。top_n <= 0 ⇒ 不维榜。 */
+static void inspect_heap_scan(VM *vm, HeapTotals *tot, int top_n, HeapActor *top, int *top_count) {
+    memset(tot, 0, sizeof *tot);
+    if (top_count)
+        *top_count = 0;
+    int cur = 0;
+    for (;;) {
+        int pids[VM_PROC_SCAN_BATCH];
+        int next = -1;
+        int n = vm_proc_scan(vm, cur, VM_PROC_SCAN_BATCH, pids, &next);
+        for (int i = 0; i < n; i++) {
+            ProcMeta m;
+            /* 扫到快照之间被清槽（actor 死了）：这一行跳过 —— 与 proc.list
+             * 同一个口径（分页不是一致快照，§7-11）。 */
+            if (!vm_proc_meta(vm, pids[i], &m))
+                continue;
+            tot->actors_total++;
+            tot->mbox_bytes_total += m.mbox_bytes;
+            if (m.has_heap) {
+                tot->actors_measured++;
+                tot->arena_sum += m.arena;
+                tot->heap_used_sum += m.heap_used;
+            }
+            if (top_n > 0) {
+                HeapActor a;
+                memset(&a, 0, sizeof a);
+                a.pid = m.pid;
+                memcpy(a.name, m.name, sizeof a.name);
+                a.has_arena = m.has_heap;
+                a.arena = m.arena;
+                a.heap_used = m.heap_used;
+                a.mbox_bytes = m.mbox_bytes;
+                heap_actor_insert(top, top_n, top_count, &a);
+            }
+        }
+        if (next < 0)
+            break;
+        cur = next;
+    }
+}
+
+/* 峰值 RSS：只有峰值，没有「当前 RSS」（§5.8）—— 拿不到就 null，别瞎算。
+ * macOS 的 ru_maxrss 单位是字节、Linux 是 KiB，归一成字节。 */
+static int64_t peak_rss_bytes(void) {
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru) != 0)
+        return -1;
+#ifdef __APPLE__
+    return (int64_t)ru.ru_maxrss;
+#else
+    return (int64_t)ru.ru_maxrss * 1024; /* Linux：KiB → B */
+#endif
+}
+
+static void ibuf_peak_rss(InspectBuf *b) {
+    int64_t v = peak_rss_bytes();
+    if (v < 0)
+        ibuf_puts(b, "null");
+    else
+        ibuf_long(b, v);
+}
+
+/* heap.stats 的 top 一行（§5.5）：arena/heap_used pin 不到 ← null。 */
+static void ibuf_heap_actor(InspectBuf *b, const HeapActor *a) {
+    ibuf_puts(b, "{\"pid\":");
+    ibuf_long(b, a->pid);
+    ibuf_puts(b, ",\"name\":");
+    if (a->name[0])
+        ibuf_json_string(b, a->name, (int)strlen(a->name));
+    else
+        ibuf_puts(b, "null");
+    ibuf_puts(b, ",\"arena\":");
+    ibuf_int_or_null(b, a->has_arena, a->arena);
+    ibuf_puts(b, ",\"heap_used\":");
+    ibuf_int_or_null(b, a->has_arena, a->heap_used);
+    ibuf_puts(b, ",\"mbox_bytes\":");
+    ibuf_long(b, a->mbox_bytes);
+    ibuf_put(b, "}", 1);
+}
+
+/* 取一个可选的 top 参数：默认 def，夹进 1..max（同 page_params 的口径 ——
+ * 只有「不是整数」才算参数错）。 */
+static int top_param(const char *params, int params_len, int def, int max, int *out,
+                     const char **err) {
+    int64_t v = def;
+    if (params_get_int(params, params_len, "top", &v) < 0) {
+        *err = "top must be an integer";
+        return -32602;
+    }
+    if (v < 1)
+        v = 1;
+    if (v > max)
+        v = max;
+    *out = (int)v;
+    return 0;
+}
+
 static int inspect_method_proc_list(VM *vm, const char *params, int params_len, InspectBuf *out,
                                     const char **err) {
     int64_t off, lim;
@@ -1124,6 +1300,161 @@ static int inspect_method_proc_info(VM *vm, const char *params, int params_len, 
     ibuf_proc_fields(out, &m);
     ibuf_proc_extra_fields(out, &m);
     ibuf_put(out, "}", 1);
+    if (out->bad) {
+        *err = "out of memory";
+        return -32603;
+    }
+    return 0;
+}
+
+static int inspect_method_heap_stats(VM *vm, const char *params, int params_len, InspectBuf *out,
+                                     const char **err) {
+    int top_n = INSPECT_HEAP_STATS_TOP_DEFAULT;
+    int rc = top_param(params, params_len, INSPECT_HEAP_STATS_TOP_DEFAULT,
+                       INSPECT_HEAP_STATS_TOP_MAX, &top_n, err);
+    if (rc != 0)
+        return rc;
+
+    HeapActor top[INSPECT_HEAP_STATS_TOP_MAX];
+    int top_count = 0;
+    HeapTotals tot;
+    inspect_heap_scan(vm, &tot, top_n, top, &top_count);
+
+    ibuf_puts(out, "{\"peak_rss_bytes\":");
+    ibuf_peak_rss(out);
+    ibuf_puts(out, ",\"arena_sum\":");
+    ibuf_long(out, tot.arena_sum);
+    ibuf_puts(out, ",\"heap_used_sum\":");
+    ibuf_long(out, tot.heap_used_sum);
+    ibuf_puts(out, ",\"mbox_bytes_total\":");
+    ibuf_long(out, tot.mbox_bytes_total);
+    ibuf_puts(out, ",\"actors_measured\":");
+    ibuf_long(out, tot.actors_measured);
+    ibuf_puts(out, ",\"actors_total\":");
+    ibuf_long(out, tot.actors_total);
+    ibuf_puts(out, ",\"top\":[");
+    for (int i = 0; i < top_count; i++) {
+        if (i > 0)
+            ibuf_put(out, ",", 1);
+        ibuf_heap_actor(out, &top[i]);
+    }
+    ibuf_puts(out, "]}");
+    if (out->bad) {
+        *err = "out of memory";
+        return -32603;
+    }
+    return 0;
+}
+
+static int inspect_method_vm_stats(VM *vm, const char *params, int params_len, InspectBuf *out,
+                                   const char **err) {
+    (void)params;
+    (void)params_len;
+    VmStats vs;
+    vm_stats(vm, &vs);
+    /* mbox_bytes_total 没有 VM 级字段，与 heap.stats 同一趟累加（同一个数、
+     * 同一个函数）—— 少写一个数就会和 heap.stats 对不上（§5.8）。 */
+    HeapTotals tot;
+    inspect_heap_scan(vm, &tot, 0, NULL, NULL);
+
+    ibuf_puts(out, "{\"active_procs\":");
+    ibuf_long(out, vs.active_procs);
+    ibuf_puts(out, ",\"procs_count\":");
+    ibuf_long(out, vs.procs_count);
+    ibuf_puts(out, ",\"procs_cap\":");
+    ibuf_long(out, vs.procs_cap);
+    ibuf_puts(out, ",\"busy_workers\":");
+    ibuf_long(out, vs.busy_workers);
+    ibuf_puts(out, ",\"nworkers\":");
+    ibuf_long(out, vs.nworkers);
+    ibuf_puts(out, ",\"rq_count\":");
+    ibuf_long(out, vs.rq_count);
+    ibuf_puts(out, ",\"wait_count\":");
+    ibuf_long(out, vs.wait_count);
+    ibuf_puts(out, ",\"mbox_bytes_total\":");
+    ibuf_long(out, tot.mbox_bytes_total);
+    ibuf_put(out, "}", 1);
+    if (out->bad) {
+        *err = "out of memory";
+        return -32603;
+    }
+    return 0;
+}
+
+static int inspect_method_heap_objects(VM *vm, const char *params, int params_len, InspectBuf *out,
+                                       const char **err) {
+    int64_t pid = -1;
+    if (params_get_int(params, params_len, "pid", &pid) != 1) {
+        *err = "pid is required and must be an integer";
+        return -32602;
+    }
+    int top_n = INSPECT_HEAP_OBJECTS_TOP_DEFAULT;
+    int rc = top_param(params, params_len, INSPECT_HEAP_OBJECTS_TOP_DEFAULT,
+                       INSPECT_HEAP_OBJECTS_TOP_MAX, &top_n, err);
+    if (rc != 0)
+        return rc;
+    ProcHeap hp;
+    /* 槽为空 → -32602（§7-2）；槽还在但状态 pin 不住 → exact:false，不算错。 */
+    if (pid < 0 || pid > 0x7fffffff || !vm_proc_heap(vm, (int)pid, &hp)) {
+        *err = "no such pid";
+        return -32602;
+    }
+
+    ibuf_puts(out, "{\"pid\":");
+    ibuf_long(out, hp.pid);
+    ibuf_puts(out, ",\"exact\":");
+    ibuf_bool(out, hp.exact);
+    ibuf_puts(out, ",\"by_type\":[");
+    int total_objs = 0, total_bytes = 0;
+    int first = 1;
+    for (int k = 0; k < HEAP_TUPLE; k++) {
+        const HeapBucket *bk = &hp.by_type[k];
+        total_objs += bk->objs;
+        total_bytes += bk->bytes;
+        /* 只列 objs>0 的类型（avg 不许除零，§5.5）；type 就是 heap_type_name
+         * 那六个串 —— 不另造短名。 */
+        if (bk->objs <= 0)
+            continue;
+        if (!first)
+            ibuf_put(out, ",", 1);
+        first = 0;
+        const char *tn = heap_type_name(k + 1);
+        ibuf_puts(out, "{\"type\":");
+        ibuf_json_string(out, tn, (int)strlen(tn));
+        ibuf_puts(out, ",\"objs\":");
+        ibuf_long(out, bk->objs);
+        ibuf_puts(out, ",\"bytes\":");
+        ibuf_long(out, bk->bytes);
+        ibuf_puts(out, ",\"avg\":");
+        ibuf_long(out, bk->bytes / bk->objs);
+        ibuf_put(out, "}", 1);
+    }
+    ibuf_puts(out, "],\"total_objs\":");
+    ibuf_long(out, total_objs);
+    ibuf_puts(out, ",\"total_bytes\":");
+    ibuf_long(out, total_bytes);
+    ibuf_puts(out, ",\"truncated\":");
+    ibuf_bool(out, hp.truncated);
+    ibuf_puts(out, ",\"top\":[");
+    int n = hp.top_count < top_n ? hp.top_count : top_n;
+    for (int i = 0; i < n; i++) {
+        const HeapTop *t = &hp.top[i];
+        if (i > 0)
+            ibuf_put(out, ",", 1);
+        const char *tn = heap_type_name(t->type);
+        ibuf_puts(out, "{\"type\":");
+        ibuf_json_string(out, tn, (int)strlen(tn));
+        ibuf_puts(out, ",\"size\":");
+        ibuf_long(out, t->size);
+        ibuf_puts(out, ",\"offset\":");
+        ibuf_long(out, t->off);
+        ibuf_puts(out, ",\"preview\":");
+        /* preview 只有可打印 ASCII（heap_preview 压过），仍然过一遍 JSON 转义：
+         * 里头有 `"` 和 `\` 也能把一行 JSON 弄坏（§5.5）。 */
+        ibuf_json_string(out, t->preview, (int)strlen(t->preview));
+        ibuf_put(out, "}", 1);
+    }
+    ibuf_puts(out, "]}");
     if (out->bad) {
         *err = "out of memory";
         return -32603;
@@ -1706,6 +2037,11 @@ static Val alist_push(Proc *p, Val acc, const char *key, Val value) {
     return val_pair(p, val_pair(p, val_string(p, key, (int)strlen(key)), value), acc);
 }
 
+/* pin 不到的字段 = nil（与 JSON 侧的 null 同一个意思）。 */
+static Val alist_push_opt_int(Proc *p, Val acc, const char *key, int has, int v) {
+    return alist_push(p, acc, key, has ? val_int(v) : val_nil());
+}
+
 /* 单个 actor 的元数据 → alist（形状同 str.pairs 的 (key . value) 列表）；
  * 无此 pid → nil。字段集与 proc.info 一一对应，pin 不到的字段就是 nil ——
  * 和 JSON 侧的 null 是同一个意思（§5.5 的可读性表）。 */
@@ -1777,6 +2113,124 @@ static Val inspect_c_proc_stack(VM *vm, Proc *p, Val *args, int nargs) {
     return acc;
 }
 
+/* vm.stats → alist：键与 JSON 侧同序同义（Int）。procs_count 等在 VM 层快照
+ * 里读好；mbox_bytes_total 与 heap.stats 同一个累加函数 ⇒ 同名同值。 */
+static Val inspect_c_stats(VM *vm, Proc *p, Val *args, int nargs) {
+    (void)args;
+    (void)nargs;
+    VmStats vs;
+    vm_stats(vm, &vs);
+    /* mbox_bytes_total 与 heap.stats 同一个累加函数（同一个数）。 */
+    HeapTotals tot;
+    inspect_heap_scan(vm, &tot, 0, NULL, NULL);
+
+    Val acc = val_nil();
+    acc = alist_push(p, acc, "mbox_bytes_total", val_int(tot.mbox_bytes_total));
+    acc = alist_push(p, acc, "wait_count", val_int(vs.wait_count));
+    acc = alist_push(p, acc, "rq_count", val_int(vs.rq_count));
+    acc = alist_push(p, acc, "nworkers", val_int(vs.nworkers));
+    acc = alist_push(p, acc, "busy_workers", val_int(vs.busy_workers));
+    acc = alist_push(p, acc, "procs_cap", val_int(vs.procs_cap));
+    acc = alist_push(p, acc, "procs_count", val_int(vs.procs_count));
+    acc = alist_push(p, acc, "active_procs", val_int(vs.active_procs));
+    return acc;
+}
+
+/* TA 侧没有 top 参数：榜单用默认条数（JSON 侧才可调）。
+ * 四个汇总 + peak_rss_bytes 与 JSON 侧同名同值（int64；rss 拿不到 → nil）。 */
+static Val inspect_c_heap_stats(VM *vm, Proc *p, Val *args, int nargs) {
+    (void)args;
+    (void)nargs;
+    HeapActor top[INSPECT_HEAP_STATS_TOP_DEFAULT];
+    int top_count = 0;
+    HeapTotals tot;
+    inspect_heap_scan(vm, &tot, INSPECT_HEAP_STATS_TOP_DEFAULT, top, &top_count);
+
+    Val rows = val_nil();
+    for (int i = top_count - 1; i >= 0; i--) {
+        const HeapActor *a = &top[i];
+        Val r = val_nil();
+        r = alist_push(p, r, "mbox_bytes", val_int(a->mbox_bytes));
+        r = alist_push_opt_int(p, r, "heap_used", a->has_arena, a->heap_used);
+        r = alist_push_opt_int(p, r, "arena", a->has_arena, a->arena);
+        r = alist_push(p, r, "name",
+                       a->name[0] ? val_string(p, a->name, (int)strlen(a->name)) : val_nil());
+        r = alist_push(p, r, "pid", val_int(a->pid));
+        rows = val_pair(p, r, rows);
+    }
+
+    Val acc = val_nil();
+    acc = alist_push(p, acc, "top", rows);
+    acc = alist_push(p, acc, "actors_total", val_int(tot.actors_total));
+    acc = alist_push(p, acc, "actors_measured", val_int(tot.actors_measured));
+    acc = alist_push(p, acc, "mbox_bytes_total", val_int(tot.mbox_bytes_total));
+    acc = alist_push(p, acc, "heap_used_sum", val_int(tot.heap_used_sum));
+    acc = alist_push(p, acc, "arena_sum", val_int(tot.arena_sum));
+    int64_t rss = peak_rss_bytes();
+    acc = alist_push(p, acc, "peak_rss_bytes", rss < 0 ? val_nil() : val_int(rss));
+    return acc;
+}
+
+/* 单个 actor 的堆直方图 → alist；无此 pid（槽为空）→ nil。exact:false 时
+ * by_type / top 都是 nil（与 JSON 侧的空数组同一个意思）。 */
+static Val inspect_c_heap_objects(VM *vm, Proc *p, Val *args, int nargs) {
+    if (nargs < 1 || !val_is_int(args[0]))
+        return val_nil();
+    int64_t pid = val_get_int(args[0]);
+    int top_n = INSPECT_HEAP_OBJECTS_TOP_DEFAULT;
+    if (nargs >= 2) {
+        if (!val_is_int(args[1]))
+            return val_nil(); /* 错类型：typed-but-total，退成 nil 不猜 */
+        int64_t t = val_get_int(args[1]);
+        /* 夹法与 JSON 侧同一个口径（top 越界是夹住，不是错）。 */
+        top_n =
+            t < 1 ? 1 : (t > INSPECT_HEAP_OBJECTS_TOP_MAX ? INSPECT_HEAP_OBJECTS_TOP_MAX : (int)t);
+    }
+    ProcHeap hp;
+    if (pid < 0 || pid > 0x7fffffff || !vm_proc_heap(vm, (int)pid, &hp))
+        return val_nil();
+
+    Val by_type = val_nil();
+    int total_objs = 0, total_bytes = 0;
+    for (int k = HEAP_TUPLE - 1; k >= 0; k--) {
+        const HeapBucket *bk = &hp.by_type[k];
+        total_objs += bk->objs;
+        total_bytes += bk->bytes;
+        if (bk->objs <= 0)
+            continue;
+        Val e = val_nil();
+        e = alist_push(p, e, "avg", val_int(bk->bytes / bk->objs));
+        e = alist_push(p, e, "bytes", val_int(bk->bytes));
+        e = alist_push(p, e, "objs", val_int(bk->objs));
+        e = alist_push(p, e, "type",
+                       val_symbol((uint32_t)vm_intern_symbol(vm, heap_type_name(k + 1))));
+        by_type = val_pair(p, e, by_type);
+    }
+
+    int n = hp.top_count < top_n ? hp.top_count : top_n;
+    Val top = val_nil();
+    for (int i = n - 1; i >= 0; i--) {
+        const HeapTop *t = &hp.top[i];
+        Val e = val_nil();
+        e = alist_push(p, e, "preview", val_string(p, t->preview, (int)strlen(t->preview)));
+        e = alist_push(p, e, "offset", val_int(t->off));
+        e = alist_push(p, e, "size", val_int(t->size));
+        e = alist_push(p, e, "type",
+                       val_symbol((uint32_t)vm_intern_symbol(vm, heap_type_name(t->type))));
+        top = val_pair(p, e, top);
+    }
+
+    Val acc = val_nil();
+    acc = alist_push(p, acc, "top", top);
+    acc = alist_push(p, acc, "truncated", hp.truncated ? val_true() : val_false());
+    acc = alist_push(p, acc, "total_bytes", val_int(total_bytes));
+    acc = alist_push(p, acc, "total_objs", val_int(total_objs));
+    acc = alist_push(p, acc, "by_type", by_type);
+    acc = alist_push(p, acc, "exact", hp.exact ? val_true() : val_false());
+    acc = alist_push(p, acc, "pid", val_int(hp.pid));
+    return acc;
+}
+
 static TaFunc inspect_funcs[] = {
     {"serve", inspect_c_serve, 1},
     {"serve_unix", inspect_c_serve_unix, 1},
@@ -1785,7 +2239,10 @@ static TaFunc inspect_funcs[] = {
     {"procs", inspect_c_procs, 2},
     {"proc_info", inspect_c_proc_info, 1},
     {"proc_stack", inspect_c_proc_stack, 1},
+    {"stats", inspect_c_stats, 0},
+    {"heap_stats", inspect_c_heap_stats, 0},
+    {"heap_objects", inspect_c_heap_objects, 2},
     {NULL, NULL, 0},
 };
 
-void vm_load_self(VM *vm) { vm_register_module(vm, "inspect", inspect_funcs, 7); }
+void vm_load_self(VM *vm) { vm_register_module(vm, "inspect", inspect_funcs, 10); }

@@ -33,7 +33,7 @@
  * 的产物由不同工具在不同时间生成（cc 编 .so，TA 编译器出 .tabc），陈旧与否
  * 也不同步，所以不共用一个计数器：加一条 opcode 会同时撞两把（指令集变了，
  * 图像编码也变了），改一个模块可见的结构体只撞这把。 */
-#define TA_ABI_VERSION 8
+#define TA_ABI_VERSION 9
 
 __attribute__((weak)) int ta_abi_version(void) { return TA_ABI_VERSION; }
 
@@ -990,6 +990,56 @@ int vm_proc_meta(VM *vm, int pid, ProcMeta *out);
  * 返回 1 = 槽里有 actor，0 = 槽为空（与 vm_proc_meta 同口径）。 */
 int vm_proc_stack(VM *vm, int pid, ProcStack *out);
 
+/* 单个 actor 的堆直方图快照（§5.3 的「读 arena 的那几个命令走同一套 pin」）：
+ *
+ * 两个数据结构是 gc.c 那个纯读 walker 的进出参数（§5.2），放在这里是因为
+ * 快照结构直接用它们。
+ *   HeapBucket：下标 = HeapHeader->type - 1（HEAP_PAIR..HEAP_TUPLE）
+ *   HeapTop   ：最大的那几个对象；preview 是正文前缀（只留可打印 ASCII，
+ *               长度已 clamp 到对象自己的正文长度 —— 与崩溃报告同口径）
+ * 只有 pin 得住的状态（WAIT_RECV / DEAD）才走堆 —— 判据、锁、临界区与
+ * vm_proc_stack 逐个相同（同一把 procs_lock，WAIT_RECV 再取 mbox_lock 复核，
+ * DEAD 不拿 mbox_lock），所以「什么时候能读 p->mem」只有一份判断。
+ * 预算（对象数 / 字节）任一到就停 ⇒ truncated=1：看一眼堆不许把别人的
+ * mbox_lock 攒几百毫秒（§5.4 的锁粒度纪律）。 */
+typedef struct {
+    int objs;
+    int bytes;
+} HeapBucket;
+#define HEAP_PREVIEW_MAX 44 /* 预览前缀上限（与 heap_preview 同口径） */
+typedef struct {
+    int type, size, off;
+    char preview[HEAP_PREVIEW_MAX + 1];
+} HeapTop;
+
+#define VM_PROC_HEAP_TOP_MAX 32
+typedef struct {
+    int pid;
+    int state;     /* ProcState；exact=0 时也给真值 */
+    int exact;     /* 1 = 按 §5.3 pin 住、走完了堆；0 = 没走堆（桶与 top 全 0） */
+    int truncated; /* 撞预算 / walker 在脏对象上停住 ⇒ 1 */
+    int top_count; /* top 里的有效条数（≤ VM_PROC_HEAP_TOP_MAX） */
+    HeapBucket by_type[HEAP_TUPLE];
+    HeapTop top[VM_PROC_HEAP_TOP_MAX];
+} ProcHeap;
+int vm_proc_heap(VM *vm, int pid, ProcHeap *out);
+
+/* 进程级计数快照（§5.5 的 vm.stats 里「一个数说清」的那几项）。
+ * procs_count 是普通 int（两个写者都在 procs_lock 下），所以在 VM 层那把锁
+ * 里读出来；procs_cap / nworkers 建完不变；其余是原子。
+ * mbox_bytes_total 不在本结构：它没有 VM 级字段，要扫全表累加
+ * （与 heap.stats 同一趟），累加函数在库层。 */
+typedef struct {
+    int active_procs;
+    int procs_count;
+    int procs_cap;
+    int busy_workers;
+    int nworkers;
+    int rq_count;
+    int wait_count;
+} VmStats;
+void vm_stats(VM *vm, VmStats *out);
+
 /* scheduler API — process lifecycle, mailbox, run queue (scheduler.c) */
 void runq_enqueue(VM *vm, int pid);
 int runq_trydequeue(VM *vm);
@@ -1260,6 +1310,19 @@ void gc_collect_converge(Proc *p, Val *extra_root);
  * 只给「arena 静止且完整」的现场调（proc_oom_finish / ta_arena_fatal），
  * 见 docs/oom-isolation-design.md。 */
 void gc_heap_report(Proc *p);
+
+/* 上面那份报告里的 walker：**纯读、不分配、不持锁**（锁由调用者拿 —— 它是
+ * VM 层快照函数的内部件，不直接给 C 模块用）。arena 里是完整对象还是半成品
+ * 取决于调用点，所以遇到 type 越界 / off+sz 越过 heap_ptr 就 break 并置
+ * *out_truncated（不能报错，也不能当作「堆已经乱了」，§7-14）。
+ * 预算（max_objs / max_bytes，<=0 = 不限）任一到就停并置 truncated。
+ * out：直方图（下标 = type - 1）；top：top_n 个最大的对象，由本函数清零，
+ * 返回写进 top 的条数（0..top_n）。 */
+int heap_walk_hist(const Proc *p, HeapBucket *out, int top_n, HeapTop *top, int max_objs,
+                   int max_bytes, int *out_truncated);
+/* 六个堆类型名（pair/clos/string/bytes/resource/tuple，未知 → "?"）。一个来源：
+ * 崩溃报告与 by_type 的 type 字段都读它，不另造短名。 */
+const char *heap_type_name(int type);
 
 /* 一次「进不去的拷贝」的现场：拷贝要进 arena 却失败了，那棵树还在父堆 /
  * off-heap 分片里（arena 是空的，gc_heap_report 一无所获），而「是谁要的」

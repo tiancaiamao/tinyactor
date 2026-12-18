@@ -1,0 +1,8 @@
+// 负例：heap_objects(pid, top) 的 top 也必须是 Int（pid 那个见
+// bad-inspect-heap-objects-type.ta）；传 String 必须在编译期被拒绝。
+import "tinyactor:lib/inspect"
+
+fn main() {
+  let _ = inspect.heap_objects(0, "4")
+  0
+}

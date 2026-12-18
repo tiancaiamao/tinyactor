@@ -469,6 +469,79 @@ int vm_proc_stack(VM *vm, int pid, ProcStack *out) {
     return 1;
 }
 
+/* 走堆本体：只在已经 pin 住时才调（WAIT_RECV 持 mbox_lock 复核通过 / DEAD 在
+ * procs_lock 下且槽 == p）—— 与 proc_stack_walk 同一个前提。预算写死在这里
+ * （§5.8）：看一眼堆不许把别人的 mbox_lock 攒几百毫秒。
+ * proc_new 的中间态 mem == NULL（§7-1）：没堆可走，exact 留在 0，别假装
+ * 「这个 actor 一个对象都没有」。 */
+#define VM_PROC_HEAP_MAX_OBJS 200000
+#define VM_PROC_HEAP_MAX_BYTES (8 * 1024 * 1024)
+static void proc_heap_walk(const Proc *p, ProcHeap *out) {
+    if (!p->mem)
+        return;
+    int trunc = 0;
+    out->top_count = heap_walk_hist(p, out->by_type, VM_PROC_HEAP_TOP_MAX, out->top,
+                                    VM_PROC_HEAP_MAX_OBJS, VM_PROC_HEAP_MAX_BYTES, &trunc);
+    out->exact = 1;
+    out->truncated = trunc;
+}
+
+int vm_proc_heap(VM *vm, int pid, ProcHeap *out) {
+    memset(out, 0, sizeof *out);
+    if (!vm || pid < 0 || pid >= vm->procs_cap)
+        return 0;
+    out->pid = pid;
+
+    /* pin 与 vm_proc_stack 逐个相同（§5.3）：「读槽指针 → 定状态 → 走堆」在
+     * 同一个 procs_lock 临界区里，放锁之后这个 Proc 就可能被清槽并 free。 */
+    pthread_mutex_lock(&vm->procs_lock);
+    Proc *p = vm->procs[pid];
+    if (!p) {
+        pthread_mutex_unlock(&vm->procs_lock);
+        return 0;
+    }
+    int st = atomic_load(&p->state);
+    out->state = st;
+    if (st == PROC_WAIT_RECV) {
+        /* WAIT_RECV 的 pin = 持 p->mbox_lock 且复核 state == WAIT_RECV：两条
+         * 唤醒路都持这把锁翻 RUNNING ⇒ 复核通过后没有 owner，也就没人做
+         * GC / oom / free，arena 静止且完整（gc_heap_report 的前提）。
+         * 持 mbox_lock 期间只做纯读走堆 —— 不分配、不 IO、不写 socket。 */
+        pthread_mutex_lock(&p->mbox_lock);
+        st = atomic_load(&p->state);
+        if (st == PROC_WAIT_RECV)
+            proc_heap_walk(p, out);
+        else
+            out->state = st; /* 两核之间被唤醒：降级成 exact=0，不读半截 */
+        pthread_mutex_unlock(&p->mbox_lock);
+    } else if (st == PROC_DEAD) {
+        /* DEAD 行的 pin = 「持 procs_lock 且槽 == p」（§5.4-2）：proc_die 在这
+         * 把锁下清槽、且早于 free(p->mem)。死者没有 owner，不拿 mbox_lock。 */
+        proc_heap_walk(p, out);
+    }
+    /* WAIT_IO / RUNNING：不读堆（§5.3）—— exact 保持 0、桶与 top 全 0。 */
+    pthread_mutex_unlock(&vm->procs_lock);
+    return 1;
+}
+
+void vm_stats(VM *vm, VmStats *out) {
+    memset(out, 0, sizeof *out);
+    if (!vm)
+        return;
+    /* procs_count 是普通 int：写者（spawn 加一 / proc_die 清槽减一）都在
+     * procs_lock 下 ⇒ 只有在这把锁里读才不是裸读写（§5.5）。 */
+    pthread_mutex_lock(&vm->procs_lock);
+    out->procs_count = vm->procs_count;
+    pthread_mutex_unlock(&vm->procs_lock);
+    /* procs_cap / nworkers 建完不变；其余是原子。 */
+    out->procs_cap = vm->procs_cap;
+    out->nworkers = vm->nworkers;
+    out->active_procs = atomic_load(&vm->active_procs);
+    out->busy_workers = atomic_load(&vm->busy_workers);
+    out->rq_count = atomic_load(&vm->rq_count);
+    out->wait_count = atomic_load(&vm->wait_count);
+}
+
 VM *vm_new(void) {
     VM *vm = calloc(1, sizeof(VM));
 

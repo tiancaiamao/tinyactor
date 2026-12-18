@@ -11,6 +11,10 @@
 # P1-T2b 栈面：proc.stack 的帧序/64 帧截断/exact 真值（parked 冻结栈、RUNNING
 # 与 WAIT_IO 只给元数据）、vm.dump 的分页与行形状、main 崩死后 DEAD actor 仍可
 # 读栈（场景 9）、24 actor churn 下的并发站桩，以及 proc_stack 的编译期负例。
+# P1-T3 内存账：heap.objects 的直方图/preview/top 夹住（场景 21）、RUNNING 只给
+# exact:false（场景 22）、210k 对象撞预算提前收手（场景 24）、heap.stats 与
+# proc.list 折出来的合计逐项对账 + vm.stats 同源校验、三个 TA 原语的正例与负例，
+# 以及 heap_walk_hist 遇脏堆/撞预算的直证（test/inspect/walk_dirty_test.c）。
 # 负例部分（spec L1-4）：错类型 / 多余参数必须被 tinyactor build 拒绝，输出含
 # E0001/E0002；欠元数是合法部分应用，不作负例。
 #
@@ -48,17 +52,22 @@ export TA_INSPECT_SOCK="$WORK/i.sock"
 
 log="$WORK/driver.log"
 # 用例起步就要起 20+ 个 fixture 子进程（stack-stuck / stack-dead 还要等 flock
-# 冻池），但都不是慢在计算上：默认给 180s，本机紧时用 TA_INSPECT_TIMEOUT 抬。
-run_with_timeout "${TA_INSPECT_TIMEOUT:-180}" "$PROJECT_DIR/tinyactor" run "$SCRIPT_DIR/inspect/driver.ta" >"$log" 2>&1
+# 冻池；heap / heapbig 要现攒 10 万 / 21 万个对象），都不是慢在计算上：
+# 实测本机整趟 4.6s、树外 TSAN 副本 driver 49s（整脚本 79s）。默认 360s 是按
+# TSAN × 机器忙时留的余量（被别的构建压住时 TSAN 真的会摸到 180s），本机紧时
+# 用 TA_INSPECT_TIMEOUT 抬。
+run_with_timeout "${TA_INSPECT_TIMEOUT:-360}" "$PROJECT_DIR/tinyactor" run "$SCRIPT_DIR/inspect/driver.ta" >"$log" 2>&1
 status=$?
 
 cases="describe-shape unknown-method params-error garbage-line half-packet stop-eof
        exit-without-stop serve-twice serve-fd busy-reject proc-meta proc-paging
        proc-prims proc-stuck proc-stack vm-dump stack-dead stack-churn
+       heap-objects heap-trunc heap-stats heap-prims
        reject-serve-unix-type reject-stop-arg reject-serve-unix-arity
        reject-inspect-name-type reject-inspect-procs-type
        reject-inspect-proc-info-type reject-inspect-name-arity
-       reject-inspect-proc-stack-type crash-name"
+       reject-inspect-proc-stack-type reject-inspect-heap-objects-type
+       reject-inspect-heap-objects-top-type walk-dirty crash-name"
 missing=""
 # 编译期负例（spec L1-4）：build 必须失败且诊断含 E0001/E0002。
 for pair in bad-serve-unix-type:reject-serve-unix-type \
@@ -68,7 +77,9 @@ for pair in bad-serve-unix-type:reject-serve-unix-type \
             bad-inspect-procs-type:reject-inspect-procs-type \
             bad-inspect-proc-info-type:reject-inspect-proc-info-type \
             bad-inspect-proc-stack-type:reject-inspect-proc-stack-type \
-            bad-inspect-name-arity:reject-inspect-name-arity; do
+            bad-inspect-name-arity:reject-inspect-name-arity \
+            bad-inspect-heap-objects-type:reject-inspect-heap-objects-type \
+            bad-inspect-heap-objects-top-type:reject-inspect-heap-objects-top-type; do
   f="${pair%%:*}"
   label="${pair#*:}"
   if "$PROJECT_DIR/tinyactor" build "$SCRIPT_DIR/inspect/$f.ta" "$WORK/$f.tabc" \
@@ -80,6 +91,37 @@ for pair in bad-serve-unix-type:reject-serve-unix-type \
     echo "FAIL - $label (no E0001/E0002 diagnostic)" >>"$log"
   fi
 done
+
+# heap_walk_hist 遇脏堆 / 撞预算的直证（场景 21/24 的 truncated 出口）：
+# 「arena 里只有半个对象」在 TA 侧造不出来，只能在 C 层摆。
+# 直接链 VM 的对象（main.o 除外）；对象目录与链接参数跟着当前树的变体走
+# —— ASAN/TSAN/COV 各有一份自己的运行时，认目录名，不另抄一份编译配置。
+walk_obj_dir=""
+walk_ldflags="-lpthread -ldl -lm"
+for d in "$PROJECT_DIR/obj_tsan" "$PROJECT_DIR/obj_asan" "$PROJECT_DIR/obj_cov" \
+         "$PROJECT_DIR/src"; do
+  [ -f "$d/gc.o" ] || continue
+  walk_obj_dir="$d"
+  case "$d" in
+    */obj_tsan) walk_ldflags="-fsanitize=thread $walk_ldflags" ;;
+    */obj_asan) walk_ldflags="-fsanitize=address $walk_ldflags" ;;
+    */obj_cov) walk_ldflags="-fprofile-instr-generate $walk_ldflags" ;;
+  esac
+  break
+done
+if [ -n "$walk_obj_dir" ] && cc -Wall -Wextra -std=c99 -O2 -I"$PROJECT_DIR" \
+    -o "$WORK/walk_dirty_test" "$SCRIPT_DIR/inspect/walk_dirty_test.c" \
+    $(ls "$walk_obj_dir"/*.o | grep -v '/main\.o$') $walk_ldflags \
+    >"$WORK/walk-build.log" 2>&1; then
+    "$WORK/walk_dirty_test" >>"$log" 2>&1
+  if grep -qF "walk-dirty ok" "$log"; then
+    echo "PASS - walk-dirty" >>"$log"
+  else
+    echo "FAIL - walk-dirty (assertions)" >>"$log"
+  fi
+else
+  echo "FAIL - walk-dirty (build: $(tail -3 "$WORK/walk-build.log" | tr '\n' ' '))" >>"$log"
+fi
 
 # 命名 actor 崩掉时，stderr 的崩溃报告那一行必须点名（driver 的 proc-meta 起了
 # 名叫 crashy 的 actor 触发 divzero；子进程 stderr 继承自 driver，落在 $log）。
@@ -100,7 +142,7 @@ reports="$(sanitizer_reports "$log")"
 if [ "$status" -eq 0 ] && [ -z "$missing" ] && ! grep -qF "FAIL - " "$log" && [ -z "$reports" ]; then
   # 每个用例一行 PASS（driver 的输出本身就是这个形状，缺一条上面已判失败）。
   grep -F "PASS - " "$log"
-  echo -e "${GREEN}✅ PASS${NC} (inspect: 27 cases, protocol + lifecycle + metadata + stack + compile-reject)"
+  echo -e "${GREEN}✅ PASS${NC} (inspect: 34 cases, protocol + lifecycle + metadata + stack + heap + compile-reject)"
   PASSED=$((PASSED + 1))
 else
   echo -e "${RED}❌ FAIL${NC} (exit $status, missing:${missing:- none}, sanitizer: $([ -n "$reports" ] && echo yes || echo none))"

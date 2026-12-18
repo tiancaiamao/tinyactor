@@ -8,7 +8,8 @@
 // 用例：describe-shape / unknown-method / params-error / garbage-line /
 //       half-packet / stop-eof / exit-without-stop / serve-twice / serve-fd /
 //       busy-reject / proc-meta / proc-paging / proc-prims / proc-stuck /
-//       proc-stack / vm-dump / stack-dead / stack-churn
+//       proc-stack / vm-dump / stack-dead / stack-churn /
+//       heap-objects / heap-trunc / heap-stats / heap-prims（P1-T3 内存账）
 //（crash-name 由 run_inspect_tests.sh 在日志里 grep，见那边的注释）
 
 import "tinyactor:lib/file"
@@ -279,6 +280,14 @@ fn describe_shape(resp) {
     && !has_key(method_at(methods, "proc.stack"), "max_limit")
     && method_ok(method_at(methods, "vm.dump"))
     && num_field(method_at(methods, "vm.dump"), "max_limit") == 100
+    // P1-T3：内存账三条。vm.stats 不分页（没有 max_limit）；heap.stats 的 top
+    // 上限 100、heap.objects 的 top 上限 32。
+    && method_ok(method_at(methods, "vm.stats"))
+    && !has_key(method_at(methods, "vm.stats"), "max_limit")
+    && method_ok(method_at(methods, "heap.stats"))
+    && num_field(method_at(methods, "heap.stats"), "max_limit") == 100
+    && method_ok(method_at(methods, "heap.objects"))
+    && num_field(method_at(methods, "heap.objects"), "max_limit") == 32
 }
 
 fn describe_ok(resp, id) {
@@ -1269,6 +1278,361 @@ fn case_churn(base) {
   }
 }
 
+// ---- P1-T3：内存账 / 堆直方图（场景 21/22/24 + heap.stats / vm.stats）----
+
+// fixture 的 STEP 行：`STEP1 <heap_used>`。
+fn step_int(fd) -> Int {
+  token_int(str.trim(read_line(fd)), 1)
+}
+
+fn ask_objects(c : Int, id : Int, pid : Int, top : Int) -> json.Json {
+  ask(c, id, "heap.objects",
+    "{\"pid\":" <> str.from_int(pid) <> ",\"top\":" <> str.from_int(top) <> "}")
+}
+
+fn ask_objects_notop(c : Int, id : Int, pid : Int) -> json.Json {
+  ask(c, id, "heap.objects", "{\"pid\":" <> str.from_int(pid) <> "}")
+}
+
+fn ask_top(c : Int, id : Int, method : String, top : Int) -> json.Json {
+  ask(c, id, method, "{\"top\":" <> str.from_int(top) <> "}")
+}
+
+// by_type 里某类型的桶（按名字找；没有就是 null）。
+fn bucket_named(rows, name : String, i : Int, n : Int) -> json.Json {
+  if i >= n {
+    json.parse("null")
+  } else {
+    let row = elem_at(rows, i)
+    if str.eq(str_field(row, "type"), name) {
+      row
+    } else {
+      bucket_named(rows, name, i + 1, n)
+    }
+  }
+}
+
+fn bucket_of(objs, name : String) -> json.Json {
+  let rows = field_of(objs, "by_type")
+  bucket_named(rows, name, 0, size_of(rows))
+}
+
+// by_type 只列有对象的类型：每一桶的 objs / bytes 都得是正数。
+fn buckets_positive(rows, i : Int, n : Int) -> Bool {
+  if i >= n {
+    true
+  } else {
+    let row = elem_at(rows, i)
+    num_field(row, "objs") > 0 && num_field(row, "bytes") > 0
+      && buckets_positive(rows, i + 1, n)
+  }
+}
+
+// heap.objects 的 top 一行：type（字符串）/ size / offset。
+fn obj_row_ok(row) -> Bool {
+  str.length(str_field(row, "type")) > 0 && num_field(row, "size") > 0
+    && int_at(row, "offset") && has_key(row, "preview")
+}
+
+// heap.stats 的 top 一行：pid / name / arena / heap_used / mbox_bytes；
+// pin 不到的 actor 的 arena / heap_used 是 null（键还在）。
+fn actor_row_ok(row) -> Bool {
+  int_at(row, "pid") && has_key(row, "name") && has_key(row, "arena")
+    && has_key(row, "heap_used") && int_at(row, "mbox_bytes")
+    && (null_at(row, "arena") == null_at(row, "heap_used"))
+}
+
+fn actors_shape_ok(rows, i : Int, n : Int) -> Bool {
+  if i >= n {
+    true
+  } else {
+    actor_row_ok(elem_at(rows, i)) && actors_shape_ok(rows, i + 1, n)
+  }
+}
+
+// heap.stats 的 top 排序契约：arena 降序（非 null 在前），两个都 null 时按
+// mbox_bytes 降序。相邻两行逐条比 —— 键相等时先后随意，所以只查「不升」。
+fn top_successor_ok(a, b) -> Bool {
+  if !null_at(a, "arena") {
+    if !null_at(b, "arena") {
+      num_field(a, "arena") >= num_field(b, "arena")
+    } else {
+      true
+    }
+  } else if !null_at(b, "arena") {
+    false
+  } else {
+    num_field(a, "mbox_bytes") >= num_field(b, "mbox_bytes")
+  }
+}
+
+fn top_order_ok(rows, i : Int, n : Int) -> Bool {
+  if i + 1 >= n {
+    true
+  } else {
+    top_successor_ok(elem_at(rows, i), elem_at(rows, i + 1))
+      && top_order_ok(rows, i + 1, n)
+  }
+}
+
+// proc.list 一列的整数求和（null / 缺失当 0）。
+fn sum_field(procs, key : String, i : Int, n : Int, acc : Int) -> Int {
+  if i >= n {
+    acc
+  } else {
+    let v = num_field(elem_at(procs, i), key)
+    sum_field(procs, key, i + 1, n, if v > 0 { acc + v } else { acc })
+  }
+}
+
+// proc.list 一列里有值的行数（arena / heap_used 只有 pin 得住时才是整数）。
+fn count_int_field(procs, key : String, i : Int, n : Int, acc : Int) -> Int {
+  if i >= n {
+    acc
+  } else {
+    let row = elem_at(procs, i)
+    count_int_field(procs, key, i + 1, n, if int_at(row, key) { acc + 1 } else { acc })
+  }
+}
+
+// 场景 21（100k pair + 40 KB string）+ 场景 22（RUNNING 只给 exact:false）
+// + top 夹住 + 七条 -32602。期望值全部来自夹具自报（READY 的 h0/preview、
+// STEP 行的 heap_used 增量），驱动里不写死对象大小。
+fn case_heap(base) {
+  match start("heap", base <> "-h") {
+    Fixture(p, out, sock, ready) -> {
+      let kpid = token_int(ready, 1)
+      let rpid = token_int(ready, 3)
+      let h0 = token_int(ready, 4)
+      let exp_prev = token_str(ready, 5)
+      // 只攥 1 封信的第二个 RUNNING actor：pid 与 mbox_bytes 都由夹具自报。
+      let s2pid = token_int(ready, 6)
+      let s2mbox = token_int(ready, 7)
+      let c = connect_retry(sock, 500)
+      // 空手 parked：exact true、truncated false、total_bytes 与 proc.info 的
+      // heap_used 同值（同一个数：堆自上次 GC 起用掉多少）。
+      let base_obj = result_of(ask_objects_notop(c, 500, kpid))
+      let ok_base = bool_is(base_obj, "exact", true)
+        && bool_is(base_obj, "truncated", false)
+        && num_field(base_obj, "total_bytes") == h0
+        && num_field(base_obj, "total_objs") > 0
+        && num_field(base_obj, "pid") == kpid
+        // 默认 top=8：对象不足 8 个就全列出来。
+        && size_of(field_of(base_obj, "top"))
+          == (if num_field(base_obj, "total_objs") < 8 { num_field(base_obj, "total_objs") } else { 8 })
+
+      // 场景 22：死循环的 RUNNING actor —— pin 不住，不崩不卡，也不是错误。
+      let spin = result_of(ask_objects(c, 550, rpid, 4))
+      let spin_info = result_of(ask_info(c, 551, rpid))
+      let ok_spin = bool_is(spin, "exact", false) && bool_is(spin, "truncated", false)
+        && size_of(field_of(spin, "by_type")) == 0 && size_of(field_of(spin, "top")) == 0
+        && num_field(spin, "total_objs") == 0 && num_field(spin, "total_bytes") == 0
+        && num_field(spin, "pid") == rpid
+        && str.eq(str_field(spin_info, "state"), "running")
+        && null_at(spin_info, "arena") && null_at(spin_info, "heap_used")
+        && null_at(spin_info, "gc_trigger") && num_field(spin_info, "mbox_bytes") > 0
+
+      // 场景 21 第一段：100k 个 pair。
+      let _ = send_cmd(p, "pairs")
+      let h1 = step_int(out)
+      let objs1 = result_of(ask_objects_notop(c, 560, kpid))
+      let pair_b = bucket_of(objs1, "pair")
+      let d_pair = h1 - h0
+      let top1 = field_of(objs1, "top")
+      let ok_pairs = bool_is(objs1, "exact", true) && bool_is(objs1, "truncated", false)
+        && num_field(pair_b, "objs") == 100000
+        && num_field(pair_b, "bytes") == d_pair
+        && num_field(pair_b, "avg") == d_pair / 100000
+        && num_field(objs1, "total_bytes") == h1
+        && buckets_positive(field_of(objs1, "by_type"), 0, size_of(field_of(objs1, "by_type")))
+        // 10 万个 24 B 的 pair 里挑 8 个进榜：都是 pair，非 string ⇒ 空 preview。
+        && size_of(top1) == 8
+        && str.eq(str_field(elem_at(top1, 0), "type"), "pair")
+        && num_field(elem_at(top1, 0), "size") == d_pair / 100000
+        && num_field(elem_at(top1, 0), "offset") == 0
+        && str.eq(str_field(elem_at(top1, 0), "preview"), "")
+        && obj_row_ok(elem_at(top1, 0))
+      // top 越界是「夹住」不是错：要 100 条给 32 条，要 0 条给 1 条。
+      let clamped = result_of(ask_objects(c, 561, kpid, 100))
+      let floor1 = result_of(ask_objects(c, 562, kpid, 0))
+      let ok_clamp = size_of(field_of(clamped, "top")) == 32
+        && size_of(field_of(floor1, "top")) == 1
+
+      // 场景 21 第二段：40 KB string（前缀塞了 " \ 换行 tab 控制字节 0xff 0xfe）。
+      let _ = send_cmd(p, "string")
+      let h2 = step_int(out)
+      let objs2 = result_of(ask_objects(c, 570, kpid, 2))
+      let top2 = field_of(objs2, "top")
+      let top0 = elem_at(top2, 0)
+      let str_b = bucket_of(objs2, "string")
+      let big = h2 - h1
+      let ok_string = bool_is(objs2, "exact", true) && bool_is(objs2, "truncated", false)
+        && size_of(top2) == 2
+        && str.eq(str_field(top0, "type"), "string")
+        && num_field(top0, "size") == big
+        // 榜里那一格的 offset+size 必须落在堆里（offset 从堆底算）。
+        && num_field(top0, "offset") + num_field(top0, "size") <= h2
+        // preview 是夹具按同一套规则算出来的前缀（非可打印 → '.'）。
+        && str.eq(str_field(top0, "preview"), exp_prev)
+        && num_field(str_b, "objs") >= 2 && num_field(str_b, "bytes") >= big
+        && num_field(objs2, "total_bytes") == h2
+        // 只多了一个 string 对象。
+        && num_field(objs2, "total_objs") == num_field(objs1, "total_objs") + 1
+
+      // heap.stats 的 top 排序键（arena 降序 / null 排最后 / null 子序列内按
+      // mbox_bytes 降序）：这套夹具同时有 arena 不同的两个 pinned actor（keeper
+      // 攒完 100k pair、small 空手）和 mbox_bytes 不同的三个非 pinned actor
+      // （spin 三封信、spin2 一封、主 actor 空邮箱），三种情形都证得出 —— 换
+      // case_heap_stats 的 meta 夹具不行，那边两个 pinned 的 arena 一样。
+      let hs = result_of(ask_top(c, 590, "heap.stats", 10))
+      let htop = field_of(hs, "top")
+      let hn = size_of(htop)
+      let hmeas = count_int_field(htop, "arena", 0, hn, 0) // arena 非 null 的行数
+      let ok_top = top_order_ok(htop, 0, hn)
+        && num_field(hs, "actors_total") == hn
+        // 非 null 段首尾 arena 不相等 ⇒ 榜里真的有严格降序；null 段同理看
+        // mbox_bytes。少了这两条，键改坏了也可能空过。
+        && hmeas >= 2 && hmeas < hn
+        && hn - hmeas >= 3
+        && num_field(elem_at(htop, 0), "arena") > num_field(elem_at(htop, hmeas - 1), "arena")
+        && num_field(elem_at(htop, hmeas), "mbox_bytes")
+          > num_field(elem_at(htop, hn - 1), "mbox_bytes")
+        // 榜首就是夹具自报的那个 keeper（heap_used 来自 STEP2 那行），null 段
+        // 第一行是邮箱里攥着三封信的 spin（mbox_bytes 与 proc.info 同值）。
+        && num_field(elem_at(htop, 0), "pid") == kpid
+        && num_field(elem_at(htop, 0), "heap_used") == h2
+        && num_field(elem_at(htop, hmeas), "pid") == rpid
+        && num_field(elem_at(htop, hmeas), "mbox_bytes") == num_field(spin_info, "mbox_bytes")
+        // null 段第二行必须是 spin2：它 pid 更大、信更少（夹具自报）——「按
+        // mbox_bytes 排」与「按 pid 排」在这一行上分岔，子键写错就红。
+        && s2pid > rpid && s2mbox < num_field(spin_info, "mbox_bytes")
+        && num_field(elem_at(htop, hmeas + 1), "pid") == s2pid
+        && num_field(elem_at(htop, hmeas + 1), "mbox_bytes") == s2mbox
+
+      // 空槽 / 缺 pid / 错类型 → -32602（不是空结果）。
+      let e_missing = ask_objects(c, 580, 999, 4)
+      let e_dead = ask_objects(c, 581, 999999, 4)
+      let e_nopid = ask(c, 582, "heap.objects", "{\"top\":4}")
+      let e_float = ask(c, 583, "heap.objects", "{\"pid\":1.5}")
+      let e_badpid = ask(c, 584, "heap.objects", "{\"pid\":\"1\"}")
+      let e_badtop = ask(c, 585, "heap.objects",
+        "{\"pid\":" <> str.from_int(kpid) <> ",\"top\":\"x\"}")
+      let e_neg = ask_objects(c, 586, -1, 4)
+      let ok_errors = err_with_id(e_missing, 580, -32602)
+        && err_with_id(e_dead, 581, -32602) && err_with_id(e_nopid, 582, -32602)
+        && err_with_id(e_float, 583, -32602) && err_with_id(e_badpid, 584, -32602)
+        && err_with_id(e_badtop, 585, -32602) && err_with_id(e_neg, 586, -32602)
+
+      let code = finish_child(p, c)
+      let ok = str.eq(token_str(ready, 0), "READY") && ok_base && ok_spin && ok_pairs
+        && ok_clamp && ok_string && ok_top && ok_errors && code == 0
+      finish_case("heap-objects", ok,
+        "h0=" <> str.from_int(h0) <> " h1=" <> str.from_int(h1)
+          <> " h2=" <> str.from_int(h2) <> " hs=" <> json.write(hs)
+          <> " base=" <> json.write(base_obj)
+          <> " spin=" <> json.write(spin) <> " info=" <> json.write(spin_info)
+          <> " objs1=" <> json.write(objs1) <> " objs2=" <> json.write(objs2)
+          <> " clamp=" <> str.from_int(size_of(field_of(clamped, "top")))
+          <> "/" <> str.from_int(size_of(field_of(floor1, "top")))
+          <> " missing=" <> json.write(e_missing) <> " nopid=" <> json.write(e_nopid)
+          <> " badpid=" <> json.write(e_badpid) <> " badtop=" <> json.write(e_badtop)
+          <> " code=" <> str.from_int(code))
+    }
+  }
+}
+
+// 场景 24：210k 个小对象撞对象预算 → 提前收手并标 truncated，仍在 100 ms 内，
+// 服务线程与调度器都还活着（describe / proc.list 照常答）。
+fn case_heap_trunc(base) {
+  match start("heapbig", base <> "-b") {
+    Fixture(p, out, sock, ready) -> {
+      let bpid = token_int(ready, 1)
+      let c = connect_retry(sock, 500)
+      let t0 = time.monotonic_ms()
+      let objs = result_of(ask_objects(c, 600, bpid, 4))
+      let ms = time.monotonic_ms() - t0
+      let ok_objs = bool_is(objs, "exact", true) && bool_is(objs, "truncated", true)
+        // 撞了预算：数的对象少于堆里真有的 210k（否则就是没截断）。
+        && num_field(objs, "total_objs") > 0
+        && num_field(objs, "total_objs") < 210000
+        && num_field(objs, "total_bytes") > 0
+        && size_of(field_of(objs, "top")) == 4
+        && obj_row_ok(elem_at(field_of(objs, "top"), 0))
+      let d = result_of(ask(c, 601, "describe", "{}"))
+      let procs = procs_of(ask_list(c, 602, 0, 100))
+      let ok_alive = num_field(d, "protocol") == 1 && size_of(procs) >= 2
+      let code = finish_child(p, c)
+      let ok = str.eq(token_str(ready, 0), "READY") && ok_objs && ok_alive
+        && ms < 100 && code == 0
+      finish_case("heap-trunc", ok,
+        "ms=" <> str.from_int(ms) <> " objs=" <> json.write(objs)
+          <> " procs=" <> str.from_int(size_of(procs)) <> " code=" <> str.from_int(code))
+    }
+  }
+}
+
+// heap.stats / vm.stats：期望的合计数由 proc.list 同一批行自己折出来
+// （两个面同源，所以能互相校验），不写死任何数字。
+fn case_heap_stats(base) {
+  match start("meta", base <> "-s") {
+    Fixture(p, out, sock, ready) -> {
+      let c = connect_retry(sock, 500)
+      let procs = procs_of(ask_list(c, 700, 0, 100))
+      let n = size_of(procs)
+      let hs = result_of(ask_top(c, 701, "heap.stats", 10))
+      let vs = result_of(ask(c, 702, "vm.stats", "{}"))
+      let hs2 = result_of(ask_top(c, 703, "heap.stats", 2))
+      let hs1 = result_of(ask_top(c, 704, "heap.stats", 0))
+      let e_badtop = ask(c, 705, "heap.stats", "{\"top\":\"x\"}")
+      let e_null = ask(c, 706, "heap.stats", "null")
+      let top = field_of(hs, "top")
+      let ok_sums = num_field(hs, "actors_total") == n
+        && num_field(hs, "actors_measured") == count_int_field(procs, "arena", 0, n, 0)
+        && num_field(hs, "arena_sum") == sum_field(procs, "arena", 0, n, 0)
+        && num_field(hs, "heap_used_sum") == sum_field(procs, "heap_used", 0, n, 0)
+        && num_field(hs, "mbox_bytes_total") == sum_field(procs, "mbox_bytes", 0, n, 0)
+        && num_field(hs, "peak_rss_bytes") > 0
+        && actors_shape_ok(top, 0, size_of(top))
+        // 有测到的就必须有榜（top 默认 10，actor 比这少就全列）。
+        && size_of(top) == (if n < 10 { n } else { 10 })
+      let ok_clamp = size_of(field_of(hs2, "top")) == 2 && size_of(field_of(hs1, "top")) == 1
+      let ok_vs = num_field(vs, "active_procs") > 0
+        && num_field(vs, "procs_count") == num_field(hs, "actors_total")
+        && num_field(vs, "procs_cap") >= num_field(vs, "procs_count")
+        && num_field(vs, "busy_workers") >= 0 && num_field(vs, "nworkers") > 0
+        && num_field(vs, "rq_count") >= 0 && num_field(vs, "wait_count") >= 0
+        // 两个方法同一趟累加：这个数必须一模一样。
+        && num_field(vs, "mbox_bytes_total") == num_field(hs, "mbox_bytes_total")
+      let ok_errors = err_with_id(e_badtop, 705, -32602)
+        && err_with_id(e_null, 706, -32602)
+      // meta 夹具故意留一个卡在 flock 的 actor：收场只能砍进程树。
+      let _ = process.kill_tree(p, 9)
+      let code = process.wait(p)
+      let _ = net.close(c)
+      let ok = ok_sums && ok_clamp && ok_vs && ok_errors && code != 0
+      finish_case("heap-stats", ok,
+        "hs=" <> json.write(hs) <> " vs=" <> json.write(vs)
+          <> " procs=" <> json.write(procs)
+          <> " top2=" <> str.from_int(size_of(field_of(hs2, "top")))
+          <> " top0=" <> str.from_int(size_of(field_of(hs1, "top")))
+          <> " badtop=" <> json.write(e_badtop) <> " null=" <> json.write(e_null))
+    }
+  }
+}
+
+// 三个内存原语的 TA 侧正例：夹具自己断言形状与边界，驱动只看那一行结论。
+fn case_heap_prims(base) {
+  match start("stats", base <> "-p") {
+    Fixture(p, out, sock, ready) -> {
+      let code = process.wait(p)
+      let ok = (str.eq(ready, "STATS-OK") || str.eq(str.trim(read_line(out)), "STATS-OK"))
+        && code == 0
+      finish_case("heap-prims", ok,
+        "ready=" <> ready <> " code=" <> str.from_int(code))
+    }
+  }
+}
+
 fn main() {
   let base = env_or("TA_INSPECT_SOCK")
   let total =
@@ -1290,6 +1654,10 @@ fn main() {
     + case_dump(base)
     + case_dead(base)
     + case_churn(base)
+    + case_heap(base)
+    + case_heap_trunc(base)
+    + case_heap_stats(base)
+    + case_heap_prims(base)
   if total == 0 {
     print("ALL PASS")
   } else {

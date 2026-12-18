@@ -617,6 +617,235 @@ fn run_churn(sock) {
   print("READY")
 }
 
+// ---------------- P1-T3 内存账 / 堆直方图场景 ----------------
+
+// 100k 个 pair：尾递归累加，每轮只多一个 pair 对象（正文只有 cons 那 24 B），
+// 中间不产生别的垃圾 —— 这样 heap_used 的增量就是 pair 的字节数。
+fn build_pairs(n, acc) {
+  if n <= 0 {
+    acc
+  } else {
+    build_pairs(n - 1, cons(n, acc))
+  }
+}
+
+// keeper 的三段状态，靠 recv 的命令推进（命令是符号：立即值，弹出不占堆）：
+// 空手 parked → 攥着 100k pair → 再攥着 40 KB string。acc / text 一直占着
+// 参数位：只有活在栈上的东西才算 live（掉出去就成了垃圾，堆就不止这几类了）。
+fn heap_keeper(prefix, acc, text) {
+  match recv() {
+    'pairs -> heap_keeper(prefix, build_pairs(100000, acc), text)
+    'string -> heap_keeper(prefix, acc, str.pad_end(prefix, 40960, 'x'))
+    _ -> heap_keeper(prefix, acc, text)
+  }
+}
+
+// 40960 字节的正文 = prefix + 'x' 补齐；heap_preview 的前 44 字节就是
+// 「prefix 按可打印 ASCII 过一遍」再补 'x'（驱动照这个串逐字比对 preview）。
+fn preview_bytes(s, i, n, acc) {
+  if i >= n {
+    acc
+  } else {
+    let c = str.char_at(s, i)
+    let one = if c >= 32 && c < 127 { str.substr(s, i, 1) } else { "." }
+    preview_bytes(s, i + 1, n, acc <> one)
+  }
+}
+
+fn expected_preview(prefix) {
+  preview_bytes(prefix, 0, str.length(prefix), "") <> repeat("x", 44 - str.length(prefix))
+}
+
+// parked 且 heap_used 越过 prev（= 这一段真的建完了）→ 报新的 heap_used。
+fn wait_used(pid, prev, tries) {
+  if tries <= 0 {
+    -1
+  } else {
+    let info = inspect.proc_info(pid)
+    match alist_get(info, "heap_used") {
+      u when int?(u) && u > prev && sym_wait_recv(alist_get(info, "state")) -> u
+      _ -> {
+        let _ = time.sleep(5)
+        wait_used(pid, prev, tries - 1)
+      }
+    }
+  }
+}
+
+// 三条命令推进 keeper 的三段状态；每段结束把新的 heap_used 打给驱动
+// （驱动拿它算「这一段涨了多少字节」的期望，不写死对象大小）。
+fn heap_cmd_loop(keeper, kpid, prefix, prev) {
+  let cmd = str.trim(read_line(""))
+  if cmd == "pairs" {
+    let _ = send(keeper, 'pairs)
+    let h1 = wait_used(kpid, prev, 400)
+    print("STEP1 " <> str.from_int(h1))
+    heap_cmd_loop(keeper, kpid, prefix, h1)
+  } else if cmd == "string" {
+    let _ = send(keeper, 'string)
+    let h2 = wait_used(kpid, prev, 400)
+    print("STEP2 " <> str.from_int(h2))
+    heap_cmd_loop(keeper, kpid, prefix, h2)
+  } else if cmd == "stop" {
+    let r = inspect.stop()
+    print("STOPPED " <> str.from_int(r))
+  } else {
+    0
+  }
+}
+
+// 场景 21/22 + heap.stats / vm.stats 的现场：
+//   槽 1 keeper   parked 攒堆（WAIT_RECV，pin 得住）
+//   槽 2 small    空手 parked（arena 小，top 里排在 keeper 后面）
+//   槽 3 spin     死循环（RUNNING：arena/heap_used 永远 null，邮箱里有信）
+//   槽 4 spin2    同上，但只有 1 封信（pid 比 spin 大、mbox_bytes 比 spin 小）
+// READY 行：`<kpid> <spid> <rpid> <h0> <preview> <s2pid> <s2mbox>`（后两项是给
+// null 段子键用的自报值）。
+// 前缀故意塞 "、\、换行、制表、控制字节、非 ASCII —— preview 必须仍是
+// 一行合法 JSON。
+fn run_heap(sock) {
+  let _ = inspect.serve_unix(sock)
+  let prefix = "a\"b\\c\nd\te\xff\xfe\x01"
+  let keeper = spawn(fn { 1 + heap_keeper(prefix, nil, "") })
+  let _small = spawn(fn { 1 + drain_forever() })
+  let spin = spawn(fn { 1 + spin_forever() })
+  // 槽 4：第二个 RUNNING actor，邮箱里只留 1 封信 —— pid 比 spin 大、mbox_bytes
+  // 比 spin 小。null 段的「按 mbox_bytes 降序」与「按 pid 降序」在这两行上分岔，
+  // 少了它，子键写成 pid 也照样排出同一个榜。
+  let spin2 = spawn(fn { 1 + spin_forever() })
+  let ps = inspect.procs(0, 60)
+  let kpid = pid_at(ps, 1)
+  let spid = pid_at(ps, 2)
+  let rpid = pid_at(ps, 3)
+  let s2pid = pid_at(ps, 4)
+  let _ = inspect.name(kpid, "keeper")
+  let _ = inspect.name(spid, "small")
+  let _ = inspect.name(rpid, "spin")
+  let _ = inspect.name(s2pid, "spin2")
+  // spin 从不 recv：三封信攒在邮箱里（mbox_bytes > 0、arena 永远 null）。
+  let _ = send(spin, 1)
+  let _ = send(spin, 2)
+  let _ = send(spin, 3)
+  let _ = send(spin2, 1)
+  let s2mbox = match alist_get(inspect.proc_info(s2pid), "mbox_bytes") {
+    b when int?(b) -> b
+    _ -> -1
+  }
+  let _ = wait_parked(kpid, 400)
+  let h0 = match alist_get(inspect.proc_info(kpid), "heap_used") {
+    u when int?(u) -> u
+    _ -> -1
+  }
+  print("READY " <> str.from_int(kpid) <> " " <> str.from_int(spid) <> " "
+    <> str.from_int(rpid) <> " " <> str.from_int(h0) <> " " <> expected_preview(prefix)
+    <> " " <> str.from_int(s2pid) <> " " <> str.from_int(s2mbox))
+  heap_cmd_loop(keeper, kpid, prefix, h0)
+}
+
+// 场景 24：210k 个小对象（> 200k 对象预算，5 MB 出头，离 8 MiB 字节预算还远）
+// —— 预算必须先撞对象数那一条。
+fn run_heapbig(sock) {
+  let _ = inspect.serve_unix(sock)
+  let _big = spawn(fn { 1 + heap_keeper("x", build_pairs(210000, nil), "") })
+  let ps = inspect.procs(0, 60)
+  let bpid = pid_at(ps, 1)
+  let _ = inspect.name(bpid, "bigkeeper")
+  let _ = wait_parked(bpid, 600)
+  print("READY " <> str.from_int(bpid))
+}
+
+// ---------------- P1-T3 TA 侧原语正例（stats / heap_stats / heap_objects）----
+// 不起服务、不连 socket：只看三个原语回出来的 alist 形状与边界（字段与
+// JSON 侧同名同值，形状见 lib/inspect.ta 的注释）。
+// 攥着一个 string + 一个 pair 挂在 recv 上：堆里至少有 string/pair/clos 三类，
+// by_type 与 top 才有东西可查（空手 parked 的 actor 可能一个对象都没有）。
+fn stats_child(text, acc) {
+  let _ = recv()
+  stats_child(text, acc)
+}
+
+fn int_at(al, key) -> Bool {
+  match alist_get(al, key) {
+    n when int?(n) -> true
+    _ -> false
+  }
+}
+
+fn positive_at(al, key) -> Bool {
+  match alist_get(al, key) {
+    n when int?(n) && n > 0 -> true
+    _ -> false
+  }
+}
+
+fn bool_at(al, key, want) -> Bool {
+  match alist_get(al, key) {
+    b when bool?(b) -> b == want
+    _ -> false
+  }
+}
+
+// by_type / top 的首项：两者都是 alist 格子，type 那格是符号（六个别名原样
+// 来自 heap_type_name），不是字符串；by_type 给 objs/bytes/avg，top 给
+// size/offset/preview。
+fn by_type_ok(rows) -> Bool {
+  match rows {
+    cons(row, _) ->
+      symbol?(alist_get(row, "type")) && int_at(row, "objs") && int_at(row, "bytes")
+        && positive_at(row, "avg")
+    _ -> false
+  }
+}
+
+fn top_row_ok(rows) -> Bool {
+  match rows {
+    cons(row, _) ->
+      symbol?(alist_get(row, "type")) && positive_at(row, "size") && int_at(row, "offset")
+    _ -> false
+  }
+}
+
+fn run_stats() {
+  let child = spawn(fn { 1 + stats_child(str.pad_end("s", 100, 'y'), cons(1, nil)) })
+  let cpid = pid_at(inspect.procs(0, 20), 1)
+  let _ = wait_parked(cpid, 400)
+  let vs = inspect.stats()
+  let hs = inspect.heap_stats()
+  let self_obj = inspect.heap_objects(0, 4)
+  let child_obj = inspect.heap_objects(cpid, 2)
+  let missing = inspect.heap_objects(999, 4)
+  let vs_ok = positive_at(vs, "active_procs") && int_at(vs, "procs_count")
+    && positive_at(vs, "procs_cap") && int_at(vs, "busy_workers")
+    && positive_at(vs, "nworkers") && int_at(vs, "rq_count") && int_at(vs, "wait_count")
+    && int_at(vs, "mbox_bytes_total")
+  // 同一个累加函数：两个原语的 mbox_bytes_total 必须相等。
+  let same_mbox = alist_get(vs, "mbox_bytes_total") == alist_get(hs, "mbox_bytes_total")
+  let hs_ok = positive_at(hs, "peak_rss_bytes") && int_at(hs, "arena_sum")
+    && int_at(hs, "heap_used_sum") && int_at(hs, "mbox_bytes_total")
+    && positive_at(hs, "actors_total")
+  // 自己（RUNNING）：pin 不住 ⇒ exact false + 空表；子 actor（WAIT_RECV）：
+  // exact true + 非空 by_type + top 里那条 pid 对得上。
+  let self_ok = bool_at(self_obj, "exact", false) && null?(alist_get(self_obj, "by_type"))
+    && null?(alist_get(self_obj, "top")) && int_at(self_obj, "total_objs")
+    && bool_at(self_obj, "truncated", false) && alist_get(self_obj, "pid") == 0
+  let child_ok = bool_at(child_obj, "exact", true) && by_type_ok(alist_get(child_obj, "by_type"))
+    && top_row_ok(alist_get(child_obj, "top")) && positive_at(child_obj, "total_objs")
+    && positive_at(child_obj, "total_bytes") && bool_at(child_obj, "truncated", false)
+    && alist_get(child_obj, "pid") == cpid
+  let ok = vs_ok && same_mbox && hs_ok && self_ok && child_ok && null?(missing)
+  if ok {
+    print("STATS-OK")
+  } else {
+    print("STATS-BAD vs=" <> bool_str(vs_ok) <> " mbox=" <> bool_str(same_mbox)
+      <> " hs=" <> bool_str(hs_ok) <> " self=" <> bool_str(self_ok)
+      <> " child=" <> bool_str(child_ok) <> " missing=" <> bool_str(null?(missing))
+      <> " by=" <> bool_str(by_type_ok(alist_get(child_obj, "by_type")))
+      <> " top=" <> bool_str(top_row_ok(alist_get(child_obj, "top"))))
+  }
+  let _ = send(child, 'bye)
+  0
+}
+
 fn main() {
   let args = os.args()
   let mode = arg_at(args, 1)
@@ -624,6 +853,8 @@ fn main() {
   // names 模式只跑 TA 侧断言，不连 socket、不等命令，打完一行就退出。
   if mode == "names" {
     run_names()
+  } else if mode == "stats" {
+    run_stats()
   } else if mode == "stack-dead" {
     // 不读命令：run_stack_dead 返回 = main 正常死（批量标 DEAD 的触发点）。
     run_stack_dead(sock)
@@ -640,6 +871,10 @@ fn main() {
       run_stack(sock)
     } else if mode == "churn" {
       run_churn(sock)
+    } else if mode == "heap" {
+      run_heap(sock)
+    } else if mode == "heapbig" {
+      run_heapbig(sock)
     } else {
       run_serve(sock)
     }
