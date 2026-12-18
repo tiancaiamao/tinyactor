@@ -4,6 +4,9 @@
 //   serve: 先拿超长 sun_path 调 serve_unix（入口即拒 -> -1），再对同一路径
 //          调两次 serve_unix（0 / -1：已有服务不替换），打印
 //          `READY <rlong> <r1> <r2>`；
+//   serve-fail: 先拿父目录不存在的路径调 serve_unix（bind 必失败 -> -1，
+//          同步回值、不占服务槽），再对能成的路径调一次（-> 0），打印
+//          `READY <rb> <r1>`；
 //   fd:    net.listen_unix(sockpath <> ".listen") 打印 `READY <lfd>`，
 //          accept 到一条连接后交给 inspect.serve(fd) 接管（该 fd 是
 //          net.accept 给的非阻塞 fd，serve 必须改回阻塞），打印
@@ -103,6 +106,16 @@ fn run_serve(sock) {
   let r1 = inspect.serve_unix(sock)
   let r2 = inspect.serve_unix(sock)
   print("READY " <> str.from_int(rlong) <> " " <> str.from_int(r1) <> " " <> str.from_int(r2))
+}
+
+// 场景 24（P3-1）：serve_unix 的失败必须同步说真话。`.nodir/s` 长度合法但
+// bind 必失败（父目录不存在）：第一次回 -1，且不许占住 per-VM 的服务槽 ——
+// 紧接着对能成的路径再调一次必须 0（旧码是线程里 bind，第一次假成功 0、
+// 服务状态卡死，第二次永远 -1）。
+fn run_serve_fail(sock) {
+  let rb = inspect.serve_unix(sock <> ".nodir/s")
+  let r1 = inspect.serve_unix(sock)
+  print("READY " <> str.from_int(rb) <> " " <> str.from_int(r1))
 }
 
 fn run_fd(sock) {
@@ -1009,6 +1022,8 @@ fn main() {
   } else {
     if mode == "fd" {
       run_fd(sock)
+    } else if mode == "serve-fail" {
+      run_serve_fail(sock)
     } else if mode == "meta" {
       run_meta(sock)
     } else if mode == "many" {

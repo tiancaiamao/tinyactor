@@ -266,10 +266,10 @@ int vm_proc_name_set(VM *vm, int pid, const char *s, int len) {
     return 0;
 }
 
-const char *vm_proc_name_get(VM *vm, int pid) {
-    /* 不再取锁：调用方必须已经持 procs_lock（ta.h 里写明了返回指针只在那个
-     * 临界区内有效 —— 表会 realloc）。在这里加一次锁反而多一条锁边，而且
-     * 指针拿出去照样失效。 */
+static const char *vm_proc_name_get(VM *vm, int pid) {
+    /* 不再取锁：调用方必须已经持 procs_lock（返回指针只在那个临界区内有效
+     * —— 表会 realloc）。在这里加一次锁反而多一条锁边，而且指针拿出去照样
+     * 失效。只有本文件的两个消费者（name_copy / proc_meta），所以不导出。 */
     int idx = proc_name_index(vm, pid);
     return idx >= 0 ? vm->proc_names[idx].name : NULL;
 }
@@ -306,19 +306,18 @@ int vm_proc_scan(VM *vm, int offset, int max, int *out_pids, int *out_next) {
     int n = 0;
     int idx = offset;
     /* 一批 ≤64 槽一个临界区（§5.4 的锁粒度纪律）：拷出去的是 pid（= 槽下标），
-     * 不是 Proc* —— 出锁之后那个 Proc 就可能被清槽并 free。 */
-    while (n < max && idx < vm->procs_cap) {
-        int end = idx + VM_PROC_SCAN_BATCH;
-        if (end > vm->procs_cap)
-            end = vm->procs_cap;
-        pthread_mutex_lock(&vm->procs_lock);
-        while (idx < end && n < max) {
-            if (vm->procs[idx] != NULL)
-                out_pids[n++] = idx; /* 槽非 NULL 就列，state 可以是 dead */
-            idx++;
-        }
-        pthread_mutex_unlock(&vm->procs_lock);
+     * 不是 Proc* —— 出锁之后那个 Proc 就可能被清槽并 free。一次调用就只扫这
+     * 一批：填不满 max 时游标照走（out_next = 批尾），翻页是调用方的事。 */
+    pthread_mutex_lock(&vm->procs_lock);
+    int end = idx + VM_PROC_SCAN_BATCH;
+    if (end > vm->procs_cap)
+        end = vm->procs_cap;
+    while (idx < end && n < max) {
+        if (vm->procs[idx] != NULL)
+            out_pids[n++] = idx; /* 槽非 NULL 就列，state 可以是 dead */
+        idx++;
     }
+    pthread_mutex_unlock(&vm->procs_lock);
     if (out_next)
         *out_next = (n < max && idx >= vm->procs_cap) ? -1 : idx;
     return n;

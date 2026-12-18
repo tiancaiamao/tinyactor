@@ -597,6 +597,17 @@ int trace_groups_set(VM *vm, unsigned mask, int on) {
     return 0;
 }
 
+/* 「设成这几组」= 一条 store：并发读者任何时刻看到的都是旧值或新值，不会
+ * 经过「全关」瞬态（「先清全组再置位」的两步 RMW 就会）。只有 trace_set_fn
+ * 一个消费者，所以留在本编译单元。 */
+static int trace_groups_store(VM *vm, unsigned groups) {
+    TraceSink *s = vm->trace_sink;
+    if (!s)
+        return -1; /* 没有 sink：无从拨 */
+    atomic_store_explicit(&s->groups, groups, memory_order_relaxed);
+    return 0;
+}
+
 int trace_status_get(VM *vm, TraceStatus *out) {
     TraceSink *s = vm->trace_sink;
     if (!s)
@@ -691,14 +702,9 @@ static Val trace_set_fn(VM *vm, Proc *p, Val *args, int nargs) {
         }
         selectors = val_get_cdr(selectors);
     }
-    /* 「设成这几组」不是「再开这几组」：先清全组再置位 —— 与原来的
-     * atomic_store(&s->groups, groups) 等价（包括空表/全未知名那种输入：
-     * 旧码会把组清空，这里也是）。没有 sink 时 groups_set 返回 -1。 */
-    if (trace_groups_set(vm, TRACE_GROUP_ALL, 0) != 0)
-        return val_int(-1);
-    if (groups)
-        trace_groups_set(vm, groups, 1);
-    return val_int(0);
+    /* 「设成这几组」不是「再开这几组」：整字一次写（空表/全未知名那种输入
+     * 同样把组清空）。没有 sink 时返回 -1。 */
+    return val_int(trace_groups_store(vm, groups) == 0 ? 0 : -1);
 }
 
 static Val trace_is_enabled_fn(VM *vm, Proc *p, Val *args, int nargs) {

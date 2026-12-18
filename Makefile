@@ -525,8 +525,8 @@ $(FILE_MODS): lib/file.c $(HDRS)
 $(OS_MODS): lib/os.c $(HDRS)
 	$(CC) $(MOD_CFLAGS) -fPIC -shared $(UNDEF_OK) -o $@ $< $(MOD_LDLIBS)
 
-# net module — lazy dylib like file; the 7 primitives moved out of
-# src/net.c (the last module-level .c in src/). Keeps the net.* names
+# net module — lazy dylib like file; the net.* cfuncs moved out of src/net.c
+# (the last module-level .c in src/). Keeps the net.* names
 # (vm_register_module("net") in vm_load_self): tcp.ta's external_fn
 # signatures and the bootstrap typecheck promises both land there.
 # `import net` 是 host-module no-op（api.c is_builtin_module 硬编码），
@@ -540,21 +540,32 @@ $(NET_MODS): lib/net.c $(HDRS)
 $(IO_MODS): lib/io.c lib/io_fd.h $(HDRS)
 	$(CC) $(MOD_CFLAGS) -fPIC -shared $(UNDEF_OK) -o $@ $< $(MOD_LDLIBS)
 
-# timer module — lazy dylib like net; the 3 primitives + the poller hooks
+# timer module — lazy dylib like net; the timer.* cfuncs + the poller hooks
 # moved out of src/timer.c. vm_load_self registers timer.* AND installs
 # VM.timer_deadline_hook/timer_fire_hook (the only core->module reverse
 # edge: the io poller's deadline scan, NULL = timer unused).
 $(TIMER_MODS): lib/timer.c $(HDRS)
 	$(CC) $(MOD_CFLAGS) -fPIC -shared $(UNDEF_OK) -o $@ $< $(MOD_LDLIBS)
 
-# inspect module — lazy dylib like net/timer; vm_load_self registers the 3
-# primitives AND installs VM.inspect_stop_hook on serve (the reverse edge
+# inspect module — lazy dylib like net/timer; vm_load_self registers the
+# inspect.* cfuncs AND installs VM.inspect_stop_hook on serve (the reverse edge
 # main.c / vm_free call at shutdown to join the service thread).
 # 版本串手工注入：MOD_CFLAGS 不带 TA_TOOLCHAIN_VERSION（只有 VM 的 CFLAGS
 # 有），describe 的 version 字段要和 `tavm --version` 同源；$(STAMP) 依赖让
 # 版本变化时四个变体一起重编。
 $(INSPECT_MODS): lib/inspect.c $(HDRS) $(STAMP)
 	$(CC) $(MOD_CFLAGS) -DTA_TOOLCHAIN_VERSION=\"$(TOOLCHAIN_VERSION)\" -fPIC -shared $(UNDEF_OK) -o $@ $< $(MOD_LDLIBS)
+
+# inspect 的两条 C 层直证（walk_dirty_test / oom_report_test）：「arena 里只有
+# 半个对象」和「>8 KiB 的 'oom 报告」在 TA 侧造不出来，只能在 C 层摆。它们直接
+# 链 VM 的对象（main.o 除外），所以跟着当前树的对象目录与变体走：一条规则覆盖
+# 四个变体（后缀即 $(MOD_SUFFIX)），脚本不再自己猜 obj_asan/obj_tsan 与
+# -fsanitize 链接参数。产物放 build/（唯一早就在 .gitignore 里的输出目录）。
+INSPECT_CTESTS := build/walk_dirty_test$(MOD_SUFFIX) build/oom_report_test$(MOD_SUFFIX)
+export TA_INSPECT_CTEST_DIR := $(CURDIR)/build
+build/%_test$(MOD_SUFFIX): test/inspect/%_test.c $(OBJ) $(HDRS)
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ $< $(filter-out $(OBJ_DIR)/main.o,$(OBJ)) -lpthread $(LDLIBS)
 
 # int / float — 数值塔的跨界转换，各一个函数。原先合住 src/num.c 静态注册，
 # 是「C 模块都在 lib/」唯一的例外；拆开之后布局只剩一条规则：一个模块名
@@ -757,7 +768,7 @@ test-signal: $(TEST_DEPS)
 
 # inspect 协议骨架门（P1-T1）：fixture 进程 serve_unix / serve(fd)，driver
 # 用 net + json 走真实 UDS 校验 describe、错误码、半包、stop/退出收场。
-test-inspect: $(TEST_DEPS)
+test-inspect: $(TEST_DEPS) $(INSPECT_CTESTS)
 	@bash test/run_inspect_tests.sh
 
 test-1m-actor: $(TEST_DEPS)

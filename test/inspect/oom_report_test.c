@@ -7,9 +7,8 @@
  *
  * 判据全部是 vm_oom_report_read 的返回值与固定字节串，不依赖任何环境。
  *
- * Build（在仓库根，tavm 的对象已经编好；run_inspect_tests.sh 就是这么跑的）:
- *   cc -Wall -Wextra -std=c99 -O2 -I. -o /tmp/oom_report_test \
- *      test/inspect/oom_report_test.c src/[a-z]*.o -lpthread -ldl -lm
+ * Build（仓库根，目标由 Makefile 按当前变体建；run_inspect_tests.sh 只负责跑）:
+ *   make build/oom_report_test$(MOD_SUFFIX)
  *
  * Expect: exit 0 + "oom-report ok"（任一判据不符 → exit 1 + 明细）。
  */

@@ -3,9 +3,9 @@
  *
  * 定位（docs/inspect-design.md §5.1.1）：VM 只出「拿得到数据」的函数与一个
  * 收场钩子；线程、socket、协议、JSON 编解码、TA 值与全部命令都在本模块。
- * 首次 inspect.* 引用时宿主 dlopen 并调 vm_load_self，注册七个 cfunc：
+ * 首次 inspect.* 引用时宿主 dlopen 并调 vm_load_self，注册下列 cfunc：
  *   inspect.serve(fd)       接管已连接 fd（清 O_NONBLOCK），0 / -1
- *   inspect.serve_unix(path) 起 Unix socket 服务，0 / -1
+ *   inspect.serve_unix(path) 同步建监听 socket 并起服务线程，0 / -1
  *   inspect.stop()           停服务线程并清理，永远 0（幂等）
  *   inspect.name(pid, s)    给 actor 起名（≤32 B，覆盖；无此 pid → -1）
  *   inspect.procs(off, lim) 槽下标分页枚举 pid → List(Int)（必须带页）
@@ -15,7 +15,9 @@
  * serve / serve_unix 成功时向 VM 登记收场钩子（ta.h 的 inspect_stop_hook）；
  * 进程退出时 main.c 与 vm_free 各调一次，本模块的 stop 幂等所以安全。
  *
- * 线程模型：一条专用 pthread 负责 listen / accept / 读行 / 派发 / 写行。
+ * 线程模型：一条专用 pthread 负责 accept / 读行 / 派发 / 写行（监听 fd 由
+ * serve_unix 在自己的 cfunc 里同步建好：socket/unlink/bind/listen 都不是
+ * 等待，返回值必须说真话）。
  * 它不是调度器池线程（tls_worker_slot == -1），进程退出漏斗不等它，所以
  * join 必须由收场钩子保证。服务线程不碰 Proc、不分配 GC 堆，只读 VM 的
  * 启动后不变字段（nworkers）与原子 stop。
@@ -1764,7 +1766,7 @@ typedef struct InspectState {
     pthread_t thread;
     int thread_started;
     int stopping;
-    int listen_fd;   /* 服务线程建的监听 fd；-1 = 无 */
+    int listen_fd;   /* serve_unix 在 cfunc 里建好的监听 fd；-1 = 无 */
     int conn_fd;     /* 当前连接 fd（accept 得到或 serve 接管）；-1 = 无 */
     char *sock_path; /* serve_unix 的路径；NULL = serve(fd) */
     struct InspectState *next;
@@ -1997,10 +1999,10 @@ static void inspect_serve_conn(VM *vm, InspectState *st, int fd, int lfd) {
 }
 
 /* 服务线程主体：
- * - serve_unix 模式：socket/unlink/bind/listen/accept 全在线程里（§7-5 的
- *   第一原则——调用它的 worker 绝不能停在 accept 上，否则 busy_workers
- *   失准、单 worker 整机假活）；同时只服务一条连接，服务期间新连接立刻
- *   回 -32000 并 close（§5.5 拒绝表），第一条不受影响。
+ * - serve_unix 模式：监听 fd 已经在 cfunc 里建好（st->listen_fd），线程只做
+ *   accept 循环（§7-5 的第一原则——调用它的 worker 绝不能停在 accept 上，
+ *   否则 busy_workers 失准、单 worker 整机假活）；同时只服务一条连接，服务
+ *   期间新连接立刻回 -32000 并 close（§5.5 拒绝表），第一条不受影响。
  * - serve(fd) 模式：接管调用方交来的已连接 fd，服务完这条连接即退出。 */
 static void *inspect_thread(void *arg) {
     InspectState *st = (InspectState *)arg;
@@ -2025,35 +2027,9 @@ static void *inspect_thread(void *arg) {
         return NULL;
     }
 
-    int lfd = -1;
-    if (st->sock_path) {
-        struct sockaddr_un addr;
-        memset(&addr, 0, sizeof addr);
-        addr.sun_family = AF_UNIX;
-        size_t plen = strlen(st->sock_path);
-        if (plen < sizeof(addr.sun_path)) {
-            memcpy(addr.sun_path, st->sock_path, plen + 1);
-            lfd = socket(AF_UNIX, SOCK_STREAM, 0);
-            if (lfd >= 0) {
-                unlink(st->sock_path); /* 上一个进程残留的陈旧 socket 文件 */
-                if (bind(lfd, (struct sockaddr *)&addr, (socklen_t)sizeof addr) != 0 ||
-                    listen(lfd, 16) != 0) {
-                    close(lfd);
-                    lfd = -1;
-                }
-            }
-        }
-    }
-    if (lfd < 0)
-        return NULL;
-
+    /* 走到这里一定是 serve_unix 模式，监听 fd 由 cfunc 建好并挂在 st 上。 */
     pthread_mutex_lock(&st->lock);
-    if (st->stopping) {
-        pthread_mutex_unlock(&st->lock);
-        close(lfd);
-        return NULL;
-    }
-    st->listen_fd = lfd;
+    int lfd = st->listen_fd;
     pthread_mutex_unlock(&st->lock);
 
     /* 监听 fd 走非阻塞 + 短超时 poll，不进阻塞 accept：macOS 上对监听
@@ -2116,15 +2092,49 @@ static void *inspect_thread(void *arg) {
     return NULL;
 }
 
+/* 该 VM 的服务状态（**必须已持 g_inspect_lock**）：查重与 serve_unix 的
+ * 「已有服务就别去动它的 socket 文件」共用这一个查找。 */
+static InspectState *inspect_state_locked(VM *vm) {
+    for (InspectState *e = g_inspect_states; e; e = e->next)
+        if (e->vm == vm)
+            return e;
+    return NULL;
+}
+
+/* serve_unix 的监听 socket：socket/unlink/bind/listen 都在调用它的 cfunc 里
+ * 同步做完（§7-5 的第一原则只管 accept —— 它不是阻塞等待）。失败返回 -1 且
+ * 不留任何东西（fd 关掉、bind 出来的半个 socket 文件 unlink 掉）。 */
+static int inspect_listen_unix(const char *path) {
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sun_family = AF_UNIX;
+    size_t plen = strlen(path);
+    if (plen >= sizeof(addr.sun_path))
+        return -1;
+    memcpy(addr.sun_path, path, plen + 1);
+    int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (lfd < 0)
+        return -1;
+    unlink(path); /* 上一个进程残留的陈旧 socket 文件 */
+    if (bind(lfd, (struct sockaddr *)&addr, (socklen_t)sizeof addr) != 0 || listen(lfd, 16) != 0) {
+        close(lfd);
+        unlink(path);
+        return -1;
+    }
+    return lfd;
+}
+
 /* 建 per-VM 状态并起服务线程；该 VM 已有服务时返回 -1（不替换旧服务）。
- * take_fd >= 0 = serve(fd) 接管；sock_path != NULL = serve_unix 模式。 */
-static int inspect_state_start(VM *vm, const char *sock_path, int take_fd) {
+ * conn_fd >= 0 = serve(fd) 接管；listen_fd >= 0 = serve_unix 模式（监听 fd
+ * 与 socket 文件路径由调用方建好交进来，收场时由本模块关/删）。失败时两个
+ * fd 都还归调用方。 */
+static int inspect_state_start(VM *vm, const char *sock_path, int conn_fd, int listen_fd) {
     InspectState *st = calloc(1, sizeof *st);
     if (!st)
         return -1;
     st->vm = vm;
-    st->listen_fd = -1;
-    st->conn_fd = take_fd;
+    st->listen_fd = listen_fd;
+    st->conn_fd = conn_fd;
     pthread_mutex_init(&st->lock, NULL);
     if (sock_path) {
         st->sock_path = strdup(sock_path);
@@ -2137,14 +2147,12 @@ static int inspect_state_start(VM *vm, const char *sock_path, int take_fd) {
     /* 查重、起线程、挂钩子、入链在同一把全局锁里：与 inspect_stop 互斥，
      * 不会出现「钩子清了但状态还在表里」或并发的两次 serve 都成功。 */
     pthread_mutex_lock(&g_inspect_lock);
-    for (InspectState *e = g_inspect_states; e; e = e->next) {
-        if (e->vm == vm) {
-            pthread_mutex_unlock(&g_inspect_lock);
-            pthread_mutex_destroy(&st->lock);
-            free(st->sock_path);
-            free(st);
-            return -1;
-        }
+    if (inspect_state_locked(vm)) {
+        pthread_mutex_unlock(&g_inspect_lock);
+        pthread_mutex_destroy(&st->lock);
+        free(st->sock_path);
+        free(st);
+        return -1;
     }
     if (pthread_create(&st->thread, NULL, inspect_thread, st) != 0) {
         pthread_mutex_unlock(&g_inspect_lock);
@@ -2218,7 +2226,7 @@ static Val inspect_c_serve(VM *vm, Proc *p, Val *args, int nargs) {
      * fd，服务线程按阻塞 read 的假设等待；清掉 O_NONBLOCK 后行为确定。 */
     if (fd_set_blocking((int)fd) != 0)
         return val_int(-1);
-    if (inspect_state_start(vm, NULL, (int)fd) != 0)
+    if (inspect_state_start(vm, NULL, (int)fd, -1) != 0)
         return val_int(-1);
     return val_int(0);
 }
@@ -2230,8 +2238,7 @@ static Val inspect_c_serve_unix(VM *vm, Proc *p, Val *args, int nargs) {
     HeapString *hs = val_get_string(args[0]);
     if (!hs || hs->len <= 0)
         return val_int(-1);
-    /* sun_path 超长、内嵌 NUL 在进线程前拒绝（§7-5）：listen 失败发生在服务
-     * 线程里，拿不到返回值，所以同步入口必须先把不可能成功的情况挡掉。 */
+    /* sun_path 超长、内嵌 NUL 在碰 socket 之前拒绝（§7-5）。 */
     struct sockaddr_un addr;
     if ((size_t)hs->len >= sizeof(addr.sun_path))
         return val_int(-1);
@@ -2240,8 +2247,23 @@ static Val inspect_c_serve_unix(VM *vm, Proc *p, Val *args, int nargs) {
     char path[sizeof(addr.sun_path)];
     memcpy(path, hs->data, (size_t)hs->len);
     path[hs->len] = '\0';
-    if (inspect_state_start(vm, path, -1) != 0)
+    /* 已有服务先挡住：建监听 socket 会 unlink 同名路径，不能把别人正在用的
+     * socket 文件顺手删掉（inspect_state_start 里还会在同一把锁下复核）。 */
+    pthread_mutex_lock(&g_inspect_lock);
+    int dup = inspect_state_locked(vm) != NULL;
+    pthread_mutex_unlock(&g_inspect_lock);
+    if (dup)
         return val_int(-1);
+    /* socket/bind/listen 全在这里做完 ⇒ 返回 -1 就一定没起来、也没占住 per-VM
+     * 槽（调用方还能再调），返回 0 就一定有人在听（服务线程只做 accept）。 */
+    int lfd = inspect_listen_unix(path);
+    if (lfd < 0)
+        return val_int(-1);
+    if (inspect_state_start(vm, path, -1, lfd) != 0) {
+        close(lfd);
+        unlink(path);
+        return val_int(-1);
+    }
     return val_int(0);
 }
 

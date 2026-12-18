@@ -969,21 +969,21 @@ Proc *vm_proc_lookup(VM *vm, int pid);
 /* 名字表写入（≤ VM_PROC_NAME_MAX 字节，超长截断；重复命名 = 覆盖并 free 旧串）。
  * 返回 0 成功；-1 = 没有这个 pid（槽为空）—— 名字没有意义，静默忽略。 */
 int vm_proc_name_set(VM *vm, int pid, const char *s, int len);
-/* ⚠️ 返回的指针指向表内内存，**只在持 procs_lock 的临界区内有效**（表会
- * realloc、条目会被别的线程 free）。要带出去就 strncpy 进栈缓冲。无 → NULL。 */
-const char *vm_proc_name_get(VM *vm, int pid);
 /* 删条目。**调用方必须已持 procs_lock**（proc_die 在清槽那个临界区里调）；
  * 不存在 = no-op。 */
 void vm_proc_name_clear(VM *vm, int pid);
 /* 把名字拷进调用方的栈缓冲（容量 VM_PROC_NAME_MAX + 1）；无名字 → 空串。
- * 崩溃报告路径用它：拿着 vm_proc_name_get 的裸指针去打印就是 UAF。 */
+ * 崩溃报告路径用它：名字表里的裸指针**只在持 procs_lock 的临界区内有效**
+ * （表会 realloc、条目会被别的线程 free），拿出去打印就是 UAF。 */
 void vm_proc_name_copy(VM *vm, int pid, char *out);
 
-/* 槽位分页枚举：offset/limit 都是**槽下标**语义，不是行序号。一页至多
- * VM_PROC_SCAN_BATCH(=64) 个槽一批地拷出 pid（拷 pid 不拷 Proc*：出锁之后
- * Proc 指针就可能被清槽并 free）。out_pids 至少 max 个元素。
+/* 槽位分页枚举：offset/limit 都是**槽下标**语义，不是行序号。一次调用只扫
+ * 一批（≤ VM_PROC_SCAN_BATCH(=64) 个槽、单临界区），把非空槽的 pid 拷出去
+ * （拷 pid 不拷 Proc*：出锁之后 Proc 指针就可能被清槽并 free）。out_pids 至少
+ * max 个元素。
  * out_next = 下一条要扫的槽下标；扫到底回 -1（对应 JSON 的 next_offset:null）。
- * 返回写进 out_pids 的 pid 个数（槽非 NULL 就列，state 可以是 dead）。 */
+ * 返回写进 out_pids 的 pid 个数（槽非 NULL 就列，state 可以是 dead）；少于
+ * max 而 out_next >= 0 是正常的（这一批没那么多非空槽），调用方接着翻。 */
 #define VM_PROC_SCAN_BATCH 64
 int vm_proc_scan(VM *vm, int offset, int max, int *out_pids, int *out_next);
 

@@ -7,7 +7,8 @@
 //
 // 用例：describe-shape / unknown-method / params-error / garbage-line /
 //       half-packet / stop-eof / exit-without-stop / serve-twice / serve-fd /
-//       busy-reject / proc-meta / proc-paging / proc-prims / proc-stuck /
+//       serve-unix-fail / busy-reject / proc-meta / proc-paging / proc-prims /
+//       proc-stuck /
 //       proc-stack / vm-dump / stack-dead / stack-churn /
 //       heap-objects / heap-trunc / heap-stats / heap-prims（P1-T3 内存账）/
 //       oom-none / oom-last / oom-stopping / oom-prims（P1-T3b oom.last）/
@@ -540,6 +541,20 @@ fn case_fd(base) {
       finish_case("serve-fd", ok,
         "ready=" <> ready <> " serving=" <> serving <> " r=" <> json.write(r)
           <> " stopped=" <> stopped <> " eof=" <> bool_str(eof) <> " code=" <> str.from_int(code))
+    }
+  }
+}
+
+fn case_serve_unix_fail(base) {
+  match start("serve-fail", base <> "-sf") {
+    Fixture(p, out, sock, ready) -> {
+      let cfd = connect_retry(sock, 500)
+      let _ = send_line(cfd, "{\"jsonrpc\":\"2.0\",\"id\":85,\"method\":\"describe\"}")
+      let r = json_of(read_line(cfd))
+      let code = finish_child(p, cfd)
+      let ok = str.eq(ready, "READY -1 0") && describe_ok(r, 85) && code == 0
+      finish_case("serve-unix-fail", ok,
+        "ready=" <> ready <> " r=" <> json.write(r) <> " code=" <> str.from_int(code))
     }
   }
 }
@@ -1985,6 +2000,7 @@ fn main() {
     + case_exit(base)
     + case_twice(base)
     + case_fd(base)
+    + case_serve_unix_fail(base)
     + case_busy(base)
     + case_meta(base)
     + case_paging(base)

@@ -20,6 +20,9 @@
 # 运行时拨 trace（场景 14：trace.set / trace.groups / trace.status，未知名 -32602、
 # 一进程一次 -32000、收场后用 tools/trace_decode 解开且只有 sched 那六种事件），
 # 以及 oom 报告缓冲按整行截断的直证（test/inspect/oom_report_test.c）。
+# P1-T3c：serve_unix 的失败必须同步说真话且不占服务槽（场景 24，serve-unix-fail）；
+# 上面那两条 C 层直证的二进制改由 Makefile 按变体建（INSPECT_CTESTS），脚本不再
+# 猜对象目录与 -fsanitize 链接参数。
 # 负例部分（spec L1-4）：错类型 / 多余参数必须被 tinyactor build 拒绝，输出含
 # E0001/E0002；欠元数是合法部分应用，不作负例。
 #
@@ -69,8 +72,8 @@ run_with_timeout "${TA_INSPECT_TIMEOUT:-360}" "$PROJECT_DIR/tinyactor" run "$SCR
 status=$?
 
 cases="describe-shape unknown-method params-error garbage-line half-packet stop-eof
-       exit-without-stop serve-twice serve-fd busy-reject proc-meta proc-paging
-       proc-prims proc-stuck proc-stack vm-dump stack-dead stack-churn
+       exit-without-stop serve-twice serve-fd serve-unix-fail busy-reject proc-meta
+       proc-paging proc-prims proc-stuck proc-stack vm-dump stack-dead stack-churn
        heap-objects heap-trunc heap-stats heap-prims
        oom-none oom-last oom-stopping oom-prims trace-rpc
        reject-serve-unix-type reject-stop-arg reject-serve-unix-arity
@@ -102,36 +105,27 @@ for pair in bad-serve-unix-type:reject-serve-unix-type \
   fi
 done
 
-# heap_walk_hist 遇脏堆 / 撞预算的直证（场景 21/24 的 truncated 出口）：
-# 「arena 里只有半个对象」在 TA 侧造不出来，只能在 C 层摆。
-# 直接链 VM 的对象（main.o 除外）；对象目录与链接参数跟着当前树的变体走
-# —— ASAN/TSAN/COV 各有一份自己的运行时，认目录名，不另抄一份编译配置。
-walk_obj_dir=""
-walk_ldflags="-lpthread -ldl -lm"
-for d in "$PROJECT_DIR/obj_tsan" "$PROJECT_DIR/obj_asan" "$PROJECT_DIR/obj_cov" \
-         "$PROJECT_DIR/src"; do
-  [ -f "$d/gc.o" ] || continue
-  walk_obj_dir="$d"
-  case "$d" in
-    */obj_tsan) walk_ldflags="-fsanitize=thread $walk_ldflags" ;;
-    */obj_asan) walk_ldflags="-fsanitize=address $walk_ldflags" ;;
-    */obj_cov) walk_ldflags="-fprofile-instr-generate $walk_ldflags" ;;
-  esac
-  break
-done
-if [ -n "$walk_obj_dir" ] && cc -Wall -Wextra -std=c99 -O2 -I"$PROJECT_DIR" \
-    -o "$WORK/walk_dirty_test" "$SCRIPT_DIR/inspect/walk_dirty_test.c" \
-    $(ls "$walk_obj_dir"/*.o | grep -v '/main\.o$') $walk_ldflags \
-    >"$WORK/walk-build.log" 2>&1; then
-    "$WORK/walk_dirty_test" >>"$log" 2>&1
-  if grep -qF "walk-dirty ok" "$log"; then
-    echo "PASS - walk-dirty" >>"$log"
-  else
-    echo "FAIL - walk-dirty (assertions)" >>"$log"
+# heap_walk_hist 遇脏堆 / 撞预算的直证（场景 21/24 的 truncated 出口；「arena
+# 里只有半个对象」在 TA 侧造不出来）与 'oom 报告缓冲按整行截断的直证（> 8 KiB
+# 的报告同样造不出来）：两个二进制由 Makefile 按当前变体建好
+# （build/<名>$(MOD_SUFFIX)，见那边的 INSPECT_CTESTS 规则），对象目录与
+# -fsanitize 链接参数只在那一处维护，这边只管跑。
+ctest_dir="${TA_INSPECT_CTEST_DIR:-$PROJECT_DIR/build}"
+run_ctest() { # <二进制名> <用例名> <断言成功时的输出串>
+  bin="$ctest_dir/$1${MOD_SUFFIX:-}"
+  if [ ! -x "$bin" ]; then
+    echo "FAIL - $2 (missing $bin: 先 make test-inspect)" >>"$log"
+    return
   fi
-else
-  echo "FAIL - walk-dirty (build: $(tail -3 "$WORK/walk-build.log" | tr '\n' ' '))" >>"$log"
-fi
+  "$bin" >>"$log" 2>&1
+  if grep -qF "$3" "$log"; then
+    echo "PASS - $2" >>"$log"
+  else
+    echo "FAIL - $2 (assertions)" >>"$log"
+  fi
+}
+run_ctest walk_dirty_test walk-dirty "walk-dirty ok"
+run_ctest oom_report_test oom-report "oom-report ok"
 
 # 命名 actor 崩掉时，stderr 的崩溃报告那一行必须点名（driver 的 proc-meta 起了
 # 名叫 crashy 的 actor 触发 divzero；子进程 stderr 继承自 driver，落在 $log）。
@@ -139,22 +133,6 @@ if grep -qF "(crashy): 'divzero" "$log"; then
   echo "PASS - crash-name" >>"$log"
 else
   echo "FAIL - crash-name (crash report line does not name the actor)" >>"$log"
-fi
-
-# 'oom 报告缓冲按整行截断的直证（> 8 KiB 的报告在 TA 侧造不出来：真写进缓冲的
-# 两段文本最坏也只有 5.3 KiB 左右）—— 同一个对象目录、同一套链接参数。
-if [ -n "$walk_obj_dir" ] && cc -Wall -Wextra -std=c99 -O2 -I"$PROJECT_DIR" \
-    -o "$WORK/oom_report_test" "$SCRIPT_DIR/inspect/oom_report_test.c" \
-    $(ls "$walk_obj_dir"/*.o | grep -v '/main\.o$') $walk_ldflags \
-    >"$WORK/oom-build.log" 2>&1; then
-  "$WORK/oom_report_test" >>"$log" 2>&1
-  if grep -qF "oom-report ok" "$log"; then
-    echo "PASS - oom-report" >>"$log"
-  else
-    echo "FAIL - oom-report (assertions)" >>"$log"
-  fi
-else
-  echo "FAIL - oom-report (build: $(tail -3 "$WORK/oom-build.log" | tr '\n' ' '))" >>"$log"
 fi
 
 for c in $cases; do
@@ -168,7 +146,9 @@ reports="$(sanitizer_reports "$log")"
 if [ "$status" -eq 0 ] && [ -z "$missing" ] && ! grep -qF "FAIL - " "$log" && [ -z "$reports" ]; then
   # 每个用例一行 PASS（driver 的输出本身就是这个形状，缺一条上面已判失败）。
   grep -F "PASS - " "$log"
-  echo -e "${GREEN}✅ PASS${NC} (inspect: 39 cases, protocol + lifecycle + metadata + stack + heap + oom.last + trace + compile-reject)"
+  # 条数不写死：加一个用例不必再记着改这里。
+  npass="$(grep -cF "PASS - " "$log")"
+  echo -e "${GREEN}✅ PASS${NC} (inspect: $npass cases, protocol + lifecycle + metadata + stack + heap + oom.last + trace + compile-reject)"
   PASSED=$((PASSED + 1))
 else
   echo -e "${RED}❌ FAIL${NC} (exit $status, missing:${missing:- none}, sanitizer: $([ -n "$reports" ] && echo yes || echo none))"

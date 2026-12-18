@@ -14,10 +14,9 @@
  *
  * 期望值全部来自干净堆那一趟的实测（不假设分配顺序、不写死对象大小）。
  *
- * Build（在仓库根，tavm 的对象已经编好；run_inspect_tests.sh 就是这么跑的）:
- *   cc -Wall -Wextra -std=c99 -O2 -I. -o /tmp/walk_dirty_test \
- *      test/inspect/walk_dirty_test.c src/[a-z]*.o -lpthread
- * 少 openssl 的平台再加 -lssl -lcrypto。
+ * Build（仓库根，目标由 Makefile 按当前变体建；run_inspect_tests.sh 只负责跑）:
+ *   make build/walk_dirty_test$(MOD_SUFFIX)      # MOD_SUFFIX 空 / _asan / _tsan / _cov
+ * 链接的全是 $(OBJ) 除 main.o，所以 ASAN/TSAN 变体的运行时也跟着变体走。
  *
  * Expect: exit 0 + "walk-dirty ok"（任一判据不符 → exit 1 + 明细）。
  */
