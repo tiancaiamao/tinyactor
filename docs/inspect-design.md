@@ -995,6 +995,26 @@ $ echo "mem 91" | tinyactor attach /tmp/ta.sock      # 从标准输入喂命令
     要采它们得把 `alloc_sample_bytes` 降到 4096（`shift=12`，live ≥ 2 KiB 才够）。文档、`describe`
     的 summary、`prof.status` 都要写这条 —— 否则「开了 alloc 拿到空的 folded」会被当 bug 报。
 
+**实现后补记（P1 落地后回填；都是已知取舍，不是待修 bug）：**
+
+26. **`proc.stack` 的 `exact:false` 与「空栈」在帧上不可分**：pin 不住（RUNNING / WAIT_IO / 复核失败）时
+    `frames` 是空数组、`depth` 给真值、`state` 给真值；客户端要靠 `exact`/`state` 判断这条栈能不能信，不能靠
+    `frames` 是否为空。另：纯 TA 自旋的 actor 在 TICK 之间 `owner == 0`，`claimed` 会采到 `false` ——
+    `claimed` 的口径就是「采样瞬间 `Proc.owner != 0`」，不代表它没在跑。
+27. **幽灵 `base` 的校验只堵负数**：`vm_proc_stack` 拒绝 `base < 0`，但一个落在 `[0, live)` 内的垃圾 `base`
+    仍会被当成合法 base 走栈（结果标 `exact:false`）。更细的校验要在走栈路径加分支，按 §7「热路径零分支」不做。
+    `vm.dump` 的 `truncated` 是双口径：**还有下一页**（`next_offset >= 0`）**或本页有 actor 的栈撞了 64 帧上限**；
+    `proc.list` 的 `truncated` 恒为 `false`（它不采栈），翻页看 `next_offset`。
+28. **`heap.objects` 的 `preview`** 把不可打印字节（含非 ASCII 的 UTF-8 多字节）逐字节压成 `.`，与字面 `.`
+    不可分；`preview` 只是给人看的提示，不是数据。`actors_measured` 只数 pinned actor —— 看直方图必须同时看它。
+29. **`proc.list` 扫空尾部是 O(procs_cap)**：`vm_proc_scan` 一次调用 = 一批 ≤ 64 槽（`VM_PROC_SCAN_BATCH`），
+    调用方按 `next_offset` 翻到底；actor 很少时每次调用仍要把 `procs_cap`（默认 1 Mi）的空尾部按批进出锁走完
+    （≈16k 次短临界区，10–30 ms 量级，持锁都是短临界区，不挡调度）。若出现轮询 `proc.list` 的 UI 再加高水位线。
+30. **崩溃行里的 actor 名不过滤控制字符**：stderr 的 `** CRASH pid N (name): 'reason` 与 `oom.last.report`
+    都原样带名字（名字来自程序自身的 `inspect.name` 调用，不是网络输入）；JSON 侧一律过同一个转义，协议不会被
+    名字里的引号/换行打穿。`oom.last` 的 8 KiB 缓冲按**行边界**截、只留最近一份；`trace.set` 的参数校验先查
+    「已有 sink」（-32000）再查目录（-32602）；拨组是一次原子写（增量拨组走 `trace.groups`）。
+
 ## 8. 决策清单对照
 
 | 来源 | 条目 | 本设计 | 说明 |

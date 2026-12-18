@@ -864,7 +864,8 @@ fn handler() {
   `down.Noproc`（Erlang 一致语义；「spawn 后立刻监视」要用原子原语
   `spawn_monitor` 才能拿到真实死因，见 §8.1）；崩溃时是 `down.Other("divzero")`
   等——运行期错误符号跨消息边界转成 String
-- 崩溃时 stderr 打印 `** CRASH pid N: 'reason` 及函数位置
+- 崩溃时 stderr 打印 `** CRASH pid N: 'reason` 及函数位置（actor 被 `inspect.name` 命名后为
+  `** CRASH pid N (name): 'reason`，见 `docs/inspect-design.md`）
 - main 死亡 → 程序结束（exit 1）；非 main 死亡 → 其余进程继续运行
 
 ### 8.4 进程隔离
