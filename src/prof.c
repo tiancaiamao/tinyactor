@@ -50,10 +50,13 @@
 #define PROF_ENTRY_INIT_CAP 64
 
 typedef struct {
-    int *frames; /* fn ids, root..leaf (outermost first) */
+    int *frames; /* fn ids，**frames[0] = 叶帧**（vm_walk_stack 的产出顺序；
+                  * 输出时才反转 —— 与 ta.h 的 ProcStack 同口径） */
     int depth;
-    uint64_t weight_ns; /* accumulated block time for this stack */
-    uint64_t samples;   /* number of blocks attributed */
+    uint64_t weight_ns;    /* accumulated block time for this stack */
+    uint64_t samples;      /* number of blocks attributed */
+    uint64_t weight_bytes; /* 分配权重：这块栈累计 (b1-b0) << shift 字节（§5.8.1） */
+    uint64_t samples_alloc; /* 分配样本数：这块栈跳过的档数之和 */
 } ProfEntry;
 
 typedef struct {
@@ -70,9 +73,17 @@ typedef struct ProfState {
     char *out_base; /* output file base: "<base>.json", "<base>.folded" */
     uint64_t total_ns;
     uint64_t total_samples;
+    /* 分配权重的两个总量（§5.8.1）：写者只有 prof_collect_bytes，同样只在
+     * 这把锁下写。total_bytes 是 alloc 侧 pct 的分母（§5.6）。 */
+    uint64_t total_bytes;
+    uint64_t total_alloc_samples;
     uint64_t wall_start_ns; /* prof_init timestamp — for coverage context */
     int dump_seq;           /* attach 会话内 dump 计数：prof-<n> 文件名去重 */
 } ProfState;
+
+/* 本线程正在跑 proc 的 VM（§7-18）：run_proc 入口置一次，不恢复（同一 VM）。
+ * 非跑 proc 的线程（服务线程、poller、主线程直接调 API）读到 NULL ⇒ 不采样。 */
+_Thread_local VM *ta_tls_vm;
 
 /* ------------------------------------------------------------------ */
 /* time                                                               */
@@ -166,6 +177,8 @@ static ProfEntry *prof_find_or_add(ProfState *ps, const int *frames, int depth, 
     e->depth = depth;
     e->weight_ns = 0;
     e->samples = 0;
+    e->weight_bytes = 0;
+    e->samples_alloc = 0;
     ps->slots[j].hash = hash;
     ps->slots[j].entry = ps->entry_count++;
     ps->slot_used++;
@@ -230,6 +243,56 @@ void prof_collect(VM *vm, Proc *p, uint64_t dt_ns) {
         ps->total_samples++;
     }
     pthread_mutex_unlock(&ps->lock);
+}
+
+/* 分配权重的落点（§5.8.1）：把 bytes 记到 p 当前那条栈上。与 prof_collect
+ * 写同一张表、同一把 ps->lock，但**只能 trylock**：调用者可能是持
+ * procs_lock 的 proc_die（DOWN 值的构造会分配，§7-19）⇒ 这条新锁序边
+ * procs_lock → ps->lock 永远不能被「等」。抢不到就整个丢掉这次样本 —— 分配
+ * 采样是档位级估计，丢一档不算错。
+ *
+ * depth <= 0（未建帧的 proc、spawn 时父线程往子 arena 的深拷）⇒ 丢弃不记账
+ * （照上面 prof_collect 的早退）：否则火焰图里会凭空多一个空栈档位。
+ *
+ * 唯一一份累加核心：alloc_prof_bump（跳档算字节）与直接的字节入口都走这里。 */
+void prof_collect_bytes(VM *vm, Proc *p, int64_t bytes) {
+    ProfState *ps = atomic_load_explicit(&vm->prof, memory_order_acquire);
+    if (!ps || bytes <= 0 || p->mem == NULL)
+        return;
+    int frames[PROF_MAX_DEPTH];
+    int depth = vm_walk_stack(vm, p, frames, PROF_MAX_DEPTH);
+    if (depth <= 0)
+        return;
+    uint64_t h = prof_hash_frames(frames, depth);
+    if (pthread_mutex_trylock(&ps->lock) != 0)
+        return; /* 表被占（拷表 / 别的采样线程）⇒ 丢这次样本 */
+    ProfEntry *e = prof_find_or_add(ps, frames, depth, h);
+    if (e) {
+        e->weight_bytes += (uint64_t)bytes;
+        e->samples_alloc++;
+        ps->total_bytes += (uint64_t)bytes;
+        ps->total_alloc_samples++;
+    }
+    pthread_mutex_unlock(&ps->lock);
+}
+
+/* 跳档（§5.8.1）：一次 arena bump 跨过了几个 2^shift 字节的档，就记一个权重
+ * `(b1-b0) << shift` 字节的样本。**全仓唯一一处钩子**（ta_inline.h 的
+ * proc_heap_alloc 正常 bump），大对象跳多档也只走一次栈（§7-20）—— 所以
+ * b1-b0 用 int64 算；没跨档是最常见的情形，早退在走栈之前。
+ * 走栈 / depth <= 0 丢弃 / trylock / 累加都在 prof_collect_bytes 里。 */
+void alloc_prof_bump(Proc *p, int before, int after) {
+    VM *vm = ta_tls_vm;
+    if (vm == NULL)
+        return; /* 不在跑 proc 的线程（§7-18） */
+    int shift = atomic_load_explicit(&vm->alloc_prof_shift, memory_order_relaxed);
+    if (shift <= 0)
+        return; /* 关着（改档瞬间的陈旧读，至多漏/多记一档，§7-22） */
+    int64_t b0 = (int64_t)before >> shift;
+    int64_t b1 = (int64_t)after >> shift;
+    if (b1 <= b0)
+        return; /* 没跨档 */
+    prof_collect_bytes(vm, p, (b1 - b0) << shift);
 }
 
 /* ------------------------------------------------------------------ */
@@ -458,7 +521,29 @@ int prof_dump_snapshot(VM *vm, const char *path) {
  * arm 复用 prof_init（分配 ProfState + 开采样 + 设 out_base）。运行在
  * prof_dump_req 的消费点（worker 正常上下文），与 prof_init / prof_finish
  * 拨 prof_on 的上下文约束一致（见文件头注释）。 */
-void prof_arm(VM *vm, const char *base) { prof_init(vm, base); }
+void prof_arm(VM *vm, const char *base) { prof_arm_kinds(vm, base, PROF_CPU, 0); }
+
+/* 按 kinds 武装（§5.6）：inspect 的 prof.start 与上面的 SIGUSR2 attach 共用
+ * 这一份。已有 ProfState 就沿用 —— prof.stop 之后再 prof.start 不重 init、
+ * 不重置 out_base/dump_seq（prof_init 的 CAS 本来也会静默丢掉后来者的 base）。 */
+int prof_arm_kinds(VM *vm, const char *base, int kinds, int alloc_shift) {
+    if (!atomic_load_explicit(&vm->prof, memory_order_acquire))
+        prof_init(vm, base);
+    if (!atomic_load_explicit(&vm->prof, memory_order_acquire))
+        return 0; /* ProfState 没建起来（malloc 失败） */
+    /* 两个门严格按 kinds 置：只带 "alloc" 不意味着要付 CPU 采样的钱；
+     * 反过来说一条 inspect prof.start 也是两个门的唯一真相（prof.stop 同理，
+     * §5.6 叫它直接 atomic_store 两个门）。 */
+    atomic_store_explicit(&vm->prof_on, (kinds & PROF_CPU) != 0, memory_order_relaxed);
+    if (kinds & PROF_ALLOC) {
+        if (alloc_shift < 12)
+            alloc_shift = 12; /* 4 KiB：夹取范围 [12,24]，档宽 4 KiB..16 MiB */
+        if (alloc_shift > 24)
+            alloc_shift = 24;
+        atomic_store_explicit(&vm->alloc_prof_shift, alloc_shift, memory_order_relaxed);
+    }
+    return 1;
+}
 
 /* 附加路径的 dump：<dir>/prof-<序号>.{json,folded}，序号 = 本次 attach 会话内
  * 递增（ProfState.dump_seq，跨 dump 不重置）。两次 USR2 可被两个 worker

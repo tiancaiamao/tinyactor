@@ -1244,6 +1244,28 @@ int vm_current_worker_slot(void) { return tls_worker_slot; }
 
 static void worker_loop(VM *vm, int entry_pid, int ring_idx);
 
+/* inspect 的 prof.start 消费点（§5.6）：worker_loop 顶部 atomic_exchange 认领后
+ * 调到这里 —— 服务线程（lib/inspect.c）不能自己武装（prof_arm/prof_init 只准在
+ * worker 正常上下文调，ta.h 的 profiler API 注释）。
+ *
+ * 动作就是「按 kinds 武装」，不调 prof_finish、不动 out_base/dump_seq（stop 后
+ * 再 start 沿用第一份）。base 按设计 §5.5 拼成 "<dir>/prof-live"（请求里不放
+ * base：dir 是调用方给的那个目录）。谁认领谁 free：req 与 req->dir 都在这里还。
+ * 一行 stderr 都不打（D9：inspect 会话不得留 "profiler:" 痕迹）。 */
+static void inspect_prof_consume(VM *vm, InspectProfReq *req) {
+    if (req->dir != NULL && *req->dir != '\0') {
+        size_t n = strlen(req->dir) + sizeof "/prof-live";
+        char *base = malloc(n);
+        if (base != NULL) {
+            snprintf(base, n, "%s/prof-live", req->dir);
+            prof_arm_kinds(vm, base, req->kinds, req->alloc_shift);
+            free(base);
+        }
+        free(req->dir);
+    }
+    free(req);
+}
+
 static void *worker_thread_entry(void *arg) {
     WorkerCtx *wc = arg;
     tls_worker_slot = wc->slot;
@@ -1331,6 +1353,14 @@ static void worker_loop(VM *vm, int entry_pid, int ring_idx) {
          * 一个消费（并发 arm/disarm 对调用的先后顺序无意义，谁认领谁赢）。 */
         if (atomic_exchange(&vm->prof_dump_req, 0))
             prof_attach_consume(vm);
+        /* inspect 的 prof.start 投递（§5.6）：服务线程只往槽里塞 req 就回包
+         * （fire-and-forget，真状态用 prof.status 查），武装在这里做。
+         * exchange 认领 —— 与上面 prof_dump_req 同一个范式，不然两个 worker
+         * 会重复执行，而且会 double-free 同一个 req。 */
+        InspectProfReq *prof_req =
+            (InspectProfReq *)(void *)atomic_exchange(&vm->inspect_prof_req, (uintptr_t)0);
+        if (prof_req != NULL)
+            inspect_prof_consume(vm, prof_req);
         /* 忙窗口开：先标忙再出队。出队到跑完之间 rq_count 已经是 0，只有
          * busy_workers 能说明「还有 proc 在我手里」—— 封住采样者看到
          * busy==0 && rq_count==0 的假空窗（真死锁 vs 我正跑着）。 */

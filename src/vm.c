@@ -264,6 +264,11 @@ static int do_ccall(VM *vm, Proc *p, long cf, long n, long base, long pc, long c
 }
 
 int run_proc(VM *vm, Proc *p) {
+    /* 分配采样要的 VM 指针（§5.8.1）：proc_heap_alloc(Proc*, int) 没有 vm 参数，
+     * Proc 里也没有回指（+8 B/proc 在 1M actor 下是 +8 MB）。本线程置一次，
+     * 不恢复 —— 同一线程上的 proc 都属同一个 VM。本处是全部 arena 写者的入口
+     * （worker 跑的每个 proc），非跑 proc 的线程读到 NULL ⇒ 不采样。 */
+    ta_tls_vm = vm;
     /* 图像态（词流 / fn 表 / 常量表）：装载期写入 vm->*，run 期间只读 ——
      * 不落局部别名，热循环直读 vm-> 字段。 */
     long base;

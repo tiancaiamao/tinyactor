@@ -35,8 +35,11 @@
  * 图像编码也变了），改一个模块可见的结构体只撞这把。
  *
  * 10：VM 新增 oom_report/oom_mutex（'oom 报告缓冲）；trace.c 抽出
- * trace_sink_start / trace_groups_set / trace_status_get + TraceStatus。 */
-#define TA_ABI_VERSION 10
+ * trace_sink_start / trace_groups_set / trace_status_get + TraceStatus。
+ * 11：分配采样（§5.8.1）——VM 新增 alloc_prof_shift / inspect_prof_req；
+ * ta.h 新增 InspectProfReq / PROF_CPU / PROF_ALLOC / ta_tls_vm 与
+ * alloc_prof_bump / prof_arm_kinds / prof_collect_bytes。 */
+#define TA_ABI_VERSION 11
 
 __attribute__((weak)) int ta_abi_version(void) { return TA_ABI_VERSION; }
 
@@ -857,6 +860,18 @@ struct VM {
      * worker_loop 顶部与 trace 消费点同一位置认领消费。请求文件路径由
      * 宿主 env 给出（TA_PROF_REQ），dump 输出名前缀同源。0 = 无请求。 */
     atomic_int prof_dump_req;
+    /* 分配采样的档位（§5.8.1）：一次样本 = arena bump 跨过一个 2^shift 字节
+     * 的档。0 = 关（初值）；置位只发生在 inspect 的 prof.start 被 worker 认领
+     * 时（prof_arm_kinds），清零在 prof.stop。采样侧是 relaxed 读 ⇒ 改档那一
+     * 刻最多多记/漏记一档（与 prof_on 同一容忍度，§7-22）。热路径只读这个
+     * 原子（ta_alloc_prof_on），不碰别的字段。 */
+    atomic_int alloc_prof_shift;
+    /* inspect 的 prof.start 投递槽（§5.6）：服务线程（lib/inspect.c）把
+     * InspectProfReq* 存进来就回包（fire-and-forget），worker 在 worker_loop
+     * 顶部 atomic_exchange 认领并执行武装 —— prof_arm/prof_init 只准在 worker
+     * 正常上下文调。0 = 无请求；指针装进 uintptr_t 是为了让它是个原子。
+     * 谁认领谁 free：结构体与其中的 dir 都归认领者。 */
+    atomic_uintptr_t inspect_prof_req;
     /* 内省模块（懒 dylib）的收场钩子：serve / serve_unix 成功时装入，stop 时
      * 自清；NULL = 未起过服务（钩子要 join 的服务线程不是 worker 池线程，
      * 进程退出漏斗不等它）。main.c 在收尾打印前无条件调一次，vm_free 第一
@@ -1109,6 +1124,49 @@ void prof_arm_proc(Proc *p); /* run_proc 入口调：锚定首片起点，队等
 void prof_arm(VM *vm, const char *base);      /* base = prof_init 的输出文件基名 */
 void prof_dump_live(VM *vm, const char *dir); /* dir = attach dump 的输出目录 */
 uint64_t prof_now_ns(void);
+
+/* ---- 分配归因（§5.8.1）：一张表两个权重，与 CPU 采样同一把锁 ----
+ *
+ * 采样 = 跳档：`b0 = before >> shift; b1 = after >> shift;`，跨过 b1-b0 个
+ * 2^shift 字节的档就按当前调用栈记一个权重 `(b1-b0) << shift` 字节的样本。
+ * 状态就是档位本身（没有 per-proc 计数器、没有随机数）。窗口内 heap_ptr
+ * 只增、不进负向分支（GC 压回只发生在两次分配之间，§7-21）。 */
+#define PROF_CPU 1   /* CPU 采样（时间权重，ns） */
+#define PROF_ALLOC 2 /* 分配采样（字节权重） */
+
+/* prof.start 的负载（§5.6）：构造者是服务线程（lib/inspect.c），认领者是
+ * worker_loop —— 谁认领谁 free，结构体与其中的 dir 都由认领者释放（dir 由
+ * 构造者 strdup）。base 不在这里：认领者按 "<dir>/prof-live" 拼（§5.5）。 */
+typedef struct {
+    int kinds;       /* PROF_CPU | PROF_ALLOC */
+    int alloc_shift; /* PROF_ALLOC 的档宽（2^shift 字节）；prof_arm_kinds 夹到 [12,24] */
+    char *dir;       /* dump 输出目录；认领者 free */
+} InspectProfReq;
+
+/* 跑 proc 的线程带着自己的 VM：proc_heap_alloc(Proc*, int) 没有 vm 参数，
+ * 给 Proc 加回指是 +8 B/proc（1M ⇒ +8 MB，§2.3-3 挡掉）。run_proc 入口置
+ * 一次，不恢复（同一 VM，§7-18）。非跑 proc 的线程读到 NULL ⇒ 不采样。 */
+extern _Thread_local VM *ta_tls_vm;
+
+/* 热路径开关：关着时就是一次 TLS 读 + 一次 relaxed load（§2.3-1）。必须写在
+ * ta.h 里、`#include "ta_inline.h"` 之前 —— proc_heap_alloc 要用它。 */
+static inline int ta_alloc_prof_on(void) {
+    VM *vm = ta_tls_vm;
+    return vm != NULL && atomic_load_explicit(&vm->alloc_prof_shift, memory_order_relaxed) != 0;
+}
+
+/* 跳档 → 走栈 → 累加（prof.c）。只在 arena bump 那一处被调（ta_inline.h 的
+ * proc_heap_alloc 正常路径）。**取锁必须 trylock**：调用者可能持
+ * procs_lock/mbox_lock，等 ps->lock 会把 procs_lock 挂住（§7-19）。 */
+void alloc_prof_bump(Proc *p, int before, int after);
+/* 分配权重的落点（prof.c）：与 prof_collect 同一张表、同一把 ps->lock，
+ * trylock 抢不到就丢掉这次样本。栈由 vm_walk_stack 走。 */
+void prof_collect_bytes(VM *vm, Proc *p, int64_t bytes);
+/* 按 kinds 武装（§5.6）：vm->prof 为空时才 prof_init(vm, base)（只第一次 ——
+ * prof.stop 之后再 prof.start 沿用第一份，不重 init、不重置 out_base）。
+ * PROF_CPU ⇒ prof_on 门；PROF_ALLOC ⇒ alloc_prof_shift 门（档位夹到 [12,24]，
+ * 四舍五入到 2 的幂是调用方的事）。返回 1 = 已武装，0 = 没状态（malloc 失败）。 */
+int prof_arm_kinds(VM *vm, const char *base, int kinds, int alloc_shift);
 
 /* ============================================================
  * trace sink (src/trace.c) — 默认关，TA 侧 trace.set_sink 显式打开
