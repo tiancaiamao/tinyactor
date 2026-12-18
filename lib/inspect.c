@@ -22,9 +22,10 @@
  *
  * 协议（§5.5）：请求是一行 JSON-RPC 2.0 对象；`describe` 从方法表生成。
  * 错误码：未知方法 -32601、参数非法 -32602、畸形请求 -32603、运行时拒绝
- * -32000；VM 收场中（vm->stop != 0）拒绝表外的方法回 -32002，白名单当前
- * 只有 describe。通知（无 id）不回包；id 原样回显（整数或字符串）。日志、
- * trace、GC 记忆一律不碰（D9）。
+ * -32000；VM 收场中（vm->stop != 0）拒绝表外的方法回 -32002，白名单只有
+ * describe 与 oom.last（后者正是「人没了才 attach 上来的人」要问的）。通知
+ * （无 id）不回包；id 原样回显（整数或字符串）。日志、trace、GC 记忆一律
+ * 不碰（D9）。
  *
  * 状态只有一张按 VM* 查找的键表（照 lib/timer.c 的 g_timer_states 范式）：
  * 每个 VM 至多一个 InspectState——已有服务再 serve / serve_unix 返回 -1，
@@ -50,6 +51,7 @@
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -674,10 +676,10 @@ static int json_object_is_empty(const char *s, int n) {
     return 1;
 }
 
-/* 从 params 对象里取一个扁平整数字段（§5.5 的命令参数都是这个形状）。
- * 返回 1 = 取到；0 = 没有这个字段（params 缺失/空对象）；-1 = 字段存在但不是
- * 整数（调用方回 -32602）。JSON 里 1.5 / 1e3 是 number 却不是整数，按 -1 处理。 */
-static int params_get_int(const char *s, int n, const char *key, int64_t *out) {
+/* 从 params 对象里定位一个字段（§5.5 的参数都是扁平的）。返回 1 = 找到
+ * （*val / *val_len 是值的原始 span），0 = 没这个字段（params 缺失/空对象），
+ * -1 不用：调用方只在成功时看 span，信封语法已由 parse_request 校验过。 */
+static int params_find(const char *s, int n, const char *key, const char **val, int *val_len) {
     if (n <= 0 || s[0] != '{')
         return 0;
     int klen = (int)strlen(key);
@@ -699,22 +701,9 @@ static int params_get_int(const char *s, int n, const char *key, int64_t *out) {
         int vstart = p.pos;
         if (jp_scan_value(&p, 1) != 0)
             return 0;
-        int vlen = p.pos - vstart;
-        const char *v = p.s + vstart;
         if (kl == klen && memcmp(kname, key, (size_t)klen) == 0) {
-            char num[24];
-            if (vlen <= 0 || vlen >= (int)sizeof num)
-                return -1;
-            for (int i = 0; i < vlen; i++) {
-                char c = v[i];
-                if (i == 0 && c == '-')
-                    continue;
-                if (c < '0' || c > '9')
-                    return -1;
-            }
-            memcpy(num, v, (size_t)vlen);
-            num[vlen] = '\0';
-            *out = strtoll(num, NULL, 10);
+            *val = p.s + vstart;
+            *val_len = p.pos - vstart;
             return 1;
         }
         jp_ws(&p);
@@ -726,6 +715,112 @@ static int params_get_int(const char *s, int n, const char *key, int64_t *out) {
         }
         return 0; /* '}'：信封语法已由 parse_request 校验过，这里只管找字段 */
     }
+}
+
+/* 取一个平坦整数字段。返回 1 = 取到；0 = 没有这个字段；-1 = 字段存在但不
+ * 是整数（调用方回 -32602）。JSON 里 1.5 / 1e3 是 number 却不是整数，按 -1。 */
+static int params_get_int(const char *s, int n, const char *key, int64_t *out) {
+    const char *v = NULL;
+    int vlen = 0;
+    if (params_find(s, n, key, &v, &vlen) != 1)
+        return 0;
+    char num[24];
+    if (vlen <= 0 || vlen >= (int)sizeof num)
+        return -1;
+    for (int i = 0; i < vlen; i++) {
+        char c = v[i];
+        if (i == 0 && c == '-')
+            continue;
+        if (c < '0' || c > '9')
+            return -1;
+    }
+    memcpy(num, v, (size_t)vlen);
+    num[vlen] = '\0';
+    *out = strtoll(num, NULL, 10);
+    return 1;
+}
+
+/* 取字符串字段，解码进 out（cap 含 NUL 位）。返回 1 = 取到；0 = 没这个字段；
+ * -1 = 不是字符串或放不下（→ -32602）。 */
+static int params_get_string(const char *s, int n, const char *key, char *out, int cap) {
+    const char *v = NULL;
+    int vlen = 0;
+    if (params_find(s, n, key, &v, &vlen) != 1)
+        return 0;
+    if (vlen < 2 || v[0] != '"')
+        return -1;
+    return json_decode_string(v, vlen, out, cap - 1) < 0 ? -1 : 1;
+}
+
+/* 取布尔字段。返回 1 = 取到；0 = 没这个字段；-1 = 不是 true/false。 */
+static int params_get_bool(const char *s, int n, const char *key, int *out) {
+    const char *v = NULL;
+    int vlen = 0;
+    if (params_find(s, n, key, &v, &vlen) != 1)
+        return 0;
+    if (vlen == 4 && memcmp(v, "true", 4) == 0) {
+        *out = 1;
+        return 1;
+    }
+    if (vlen == 5 && memcmp(v, "false", 5) == 0) {
+        *out = 0;
+        return 1;
+    }
+    return -1;
+}
+
+/* 取一个「组名数组」字段 → 位图。返回 1 = 取到；0 = 没这个字段；-1 = 不是
+ * 数组，或里头有不认得的名字（→ -32602）。
+ * 词表只有一份（trace.c 的 trace_group_lookup）：C 层 selector 对未知名返回
+ * 0 且被当成功（「业务事件名」），所以校验必须在这边做，否则 ["bogus"] 会
+ * 静默通过（§5.5、场景 14）。 */
+static int params_get_group_mask(const char *s, int n, const char *key, unsigned *mask) {
+    const char *v = NULL;
+    int vlen = 0;
+    if (params_find(s, n, key, &v, &vlen) != 1)
+        return 0;
+    if (vlen < 2 || v[0] != '[')
+        return -1;
+    JParser p = {v, vlen, 0};
+    jp_ws(&p);
+    if (p.pos >= p.n || p.s[p.pos] != '[')
+        return -1;
+    p.pos++;
+    unsigned m = 0;
+    for (;;) {
+        jp_ws(&p);
+        if (p.pos >= p.n)
+            return -1;
+        if (p.s[p.pos] == ']') {
+            p.pos++;
+            break; /* 空数组：合法，mask 就是 0 */
+        }
+        int sstart = p.pos;
+        if (jp_scan_string(&p) != 0)
+            return -1;
+        char name[32];
+        int nl = json_decode_string(p.s + sstart, p.pos - sstart, name, (int)sizeof name - 1);
+        if (nl < 0)
+            return -1;
+        unsigned bit = 0;
+        if (!trace_group_lookup(name, &bit))
+            return -1;
+        m |= bit;
+        jp_ws(&p);
+        if (p.pos >= p.n)
+            return -1;
+        if (p.s[p.pos] == ',') {
+            p.pos++;
+            continue;
+        }
+        if (p.s[p.pos] == ']') {
+            p.pos++;
+            break;
+        }
+        return -1;
+    }
+    *mask = m;
+    return 1;
 }
 
 /* --------------------------------------------------------------- 方法表 */
@@ -756,6 +851,14 @@ static int inspect_method_vm_stats(VM *vm, const char *params, int params_len, I
 static int inspect_method_heap_stats(VM *vm, const char *params, int params_len, InspectBuf *out,
                                      const char **err);
 static int inspect_method_heap_objects(VM *vm, const char *params, int params_len, InspectBuf *out,
+                                       const char **err);
+static int inspect_method_oom_last(VM *vm, const char *params, int params_len, InspectBuf *out,
+                                   const char **err);
+static int inspect_method_trace_set(VM *vm, const char *params, int params_len, InspectBuf *out,
+                                    const char **err);
+static int inspect_method_trace_groups(VM *vm, const char *params, int params_len, InspectBuf *out,
+                                       const char **err);
+static int inspect_method_trace_status(VM *vm, const char *params, int params_len, InspectBuf *out,
                                        const char **err);
 
 /* proc.list 的分页口径（§5.5）：默认 100 行、上限 1000 行/页。上限存在的理由
@@ -798,6 +901,22 @@ static const InspectMethod inspect_methods[] = {
      "单个 actor 的堆直方图 + 最大的几个对象（只有 pin 得住的状态 WAIT_RECV/DEAD 才走堆，"
      "其余 exact:false；top 默认 8、上限 32）",
      inspect_method_heap_objects, INSPECT_HEAP_OBJECTS_TOP_MAX},
+    {"oom.last", "readonly", "{}",
+     "最近一份 'oom 报告原文（多行文本，含崩溃行 + 堆直方图）；没发生过 → report:null、"
+     "ts_ms:null、truncated:false。唯一在收场窗口（-32002 门）里除 describe 之外还能答的命令",
+     inspect_method_oom_last, 0},
+    {"trace.set", "mutating", "{\"dir\":\"string\",\"count\":\"int?\",\"size\":\"int?\"}",
+     "建事件流 trace sink（一进程一次）→ {sink_dir}；已有 sink → -32000；dir 不存在/不是目录、"
+     "或调度器队列未建（vm_run 未起）→ -32602",
+     inspect_method_trace_set, 0},
+    {"trace.groups", "mutating", "{\"groups\":[\"string\"],\"on\":\"bool?\"}",
+     "拨组（sched/gc/all，未知名 -32602；on 缺省 true）→ 同 trace.status 的快照；没有 sink → "
+     "-32000",
+     inspect_method_trace_groups, 0},
+    {"trace.status", "readonly", "{}",
+     "trace sink 现状：{sink_dir,groups,dropped,bytes}（groups 是此刻开着的组名）；"
+     "没有 sink → {sink_dir:null,groups:[],dropped:0,bytes:0}",
+     inspect_method_trace_status, 0},
     {NULL, NULL, NULL, NULL, NULL, 0},
 };
 
@@ -1462,6 +1581,163 @@ static int inspect_method_heap_objects(VM *vm, const char *params, int params_le
     return 0;
 }
 
+/* ---- oom.last / trace.* ---- */
+
+/* 最近一份 'oom 报告（§5.8）：整段多行文本当一个 JSON 字符串，走的还是
+ * ibuf_json_string 那个唯一的转义器 ⇒ 报告里带 " \ 控制字符也破不了一行
+ * 一条的 framing（§5.5 四条语义第一条）。 */
+static int inspect_method_oom_last(VM *vm, const char *params, int params_len, InspectBuf *out,
+                                   const char **err) {
+    (void)params;
+    (void)params_len;
+    char text[TA_OOM_REPORT_MAX];
+    int64_t ts_ms = 0;
+    int truncated = 0;
+    int n = vm_oom_report_read(vm, text, (int)sizeof text, &ts_ms, &truncated);
+    if (ts_ms == 0) {
+        /* 还没有过 'oom：三个字段都写出来，客户端不必猜哪个字段缺了是「没有」。 */
+        ibuf_puts(out, "{\"report\":null,\"ts_ms\":null,\"truncated\":false}");
+        return 0;
+    }
+    ibuf_puts(out, "{\"report\":");
+    ibuf_json_string(out, text, n);
+    ibuf_puts(out, ",\"ts_ms\":");
+    ibuf_long(out, (long long)ts_ms);
+    ibuf_puts(out, ",\"truncated\":");
+    ibuf_bool(out, truncated);
+    ibuf_put(out, "}", 1);
+    if (out->bad) {
+        *err = "out of memory";
+        return -32603;
+    }
+    return 0;
+}
+
+/* trace.status 的形状（§5.5）：groups 是此刻开着的组名。trace.groups 成功后
+ * 也回这同一个快照 —— 拨完就该看到结果，不必再多打一轮请求。 */
+static void ibuf_trace_status(InspectBuf *b, const TraceStatus *st) {
+    ibuf_puts(b, "{\"sink_dir\":");
+    ibuf_json_string(b, st->dir, (int)strlen(st->dir));
+    ibuf_puts(b, ",\"groups\":[");
+    const char *sep = "";
+    if (st->groups & TRACE_GROUP_SCHED) {
+        ibuf_puts(b, "\"sched\"");
+        sep = ",";
+    }
+    if (st->groups & TRACE_GROUP_GC) {
+        ibuf_puts(b, sep);
+        ibuf_puts(b, "\"gc\"");
+    }
+    ibuf_puts(b, "],\"dropped\":");
+    ibuf_long(b, (long long)st->dropped);
+    ibuf_puts(b, ",\"bytes\":");
+    ibuf_long(b, (long long)st->bytes);
+    ibuf_put(b, "}", 1);
+}
+
+/* 建 sink（一进程一次）。@err 两种状态拒绝（-32000）与两种参数错（-32602）
+ * 分得开，是 trace_sink_start 的返回码存在的理由。 */
+static int inspect_method_trace_set(VM *vm, const char *params, int params_len, InspectBuf *out,
+                                    const char **err) {
+    char dir[TA_TRACE_DIR_MAX];
+    if (params_get_string(params, params_len, "dir", dir, (int)sizeof dir) != 1) {
+        *err = "params.dir must be a string";
+        return -32602;
+    }
+    int64_t count = 0;
+    int64_t size = 0;
+    if (params_get_int(params, params_len, "count", &count) < 0) {
+        *err = "params.count must be an integer";
+        return -32602;
+    }
+    if (params_get_int(params, params_len, "size", &size) < 0) {
+        *err = "params.size must be an integer";
+        return -32602;
+    }
+    if (vm->trace_sink) {
+        *err = "trace sink already started";
+        return -32000; /* 拒绝表：一进程一次（§5.5） */
+    }
+    /* dir 必须是已存在的目录：不校验就成了「说好了却什么都没有」（trace.c 的
+     * fopen 失败只体现在它的返回码上，事后没人看得见）。与 prof.start 同口径。 */
+    struct stat st;
+    if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        *err = "params.dir is not a directory";
+        return -32602;
+    }
+    /* trace 队列是 vm_run 起 worker 之前建好的：没有它 = 这个进程没起调度器，
+     * sink 建了也收不到任何 emit（§5.6）。参数错而不是状态拒绝（-32000 表里
+     * 没有这一条，别自创）。 */
+    if (vm->trace_queues_count == 0) {
+        *err = "trace queues not created (vm_run not started)";
+        return -32602;
+    }
+    int rc = trace_sink_start(vm, dir, (int)count, size);
+    if (rc == TRACE_SINK_EXISTS) {
+        *err = "trace sink already started";
+        return -32000;
+    }
+    if (rc != TRACE_SINK_OK) {
+        *err = "trace sink start failed";
+        return -32602;
+    }
+    ibuf_puts(out, "{\"sink_dir\":");
+    ibuf_json_string(out, dir, (int)strlen(dir));
+    ibuf_put(out, "}", 1);
+    if (out->bad) {
+        *err = "out of memory";
+        return -32603;
+    }
+    return 0;
+}
+
+/* 拨组。白名单校验在这里（词表本身只有 trace.c 一份）；on 缺省 true。
+ * 没有 sink 时回 -32000：那是状态拒绝（没东西可拨），不是参数错。 */
+static int inspect_method_trace_groups(VM *vm, const char *params, int params_len, InspectBuf *out,
+                                       const char **err) {
+    unsigned mask = 0;
+    if (params_get_group_mask(params, params_len, "groups", &mask) != 1) {
+        *err = "params.groups must be an array of \"sched\"/\"gc\"/\"all\"";
+        return -32602;
+    }
+    int on = 1;
+    if (params_get_bool(params, params_len, "on", &on) < 0) {
+        *err = "params.on must be a boolean";
+        return -32602;
+    }
+    if (trace_groups_set(vm, mask, on) != 0) {
+        *err = "trace sink not started";
+        return -32000;
+    }
+    TraceStatus st;
+    memset(&st, 0, sizeof st);
+    trace_status_get(vm, &st);
+    ibuf_trace_status(out, &st);
+    if (out->bad) {
+        *err = "out of memory";
+        return -32603;
+    }
+    return 0;
+}
+
+static int inspect_method_trace_status(VM *vm, const char *params, int params_len, InspectBuf *out,
+                                       const char **err) {
+    (void)params;
+    (void)params_len;
+    TraceStatus st;
+    memset(&st, 0, sizeof st);
+    if (!trace_status_get(vm, &st)) {
+        ibuf_puts(out, "{\"sink_dir\":null,\"groups\":[],\"dropped\":0,\"bytes\":0}");
+        return 0;
+    }
+    ibuf_trace_status(out, &st);
+    if (out->bad) {
+        *err = "out of memory";
+        return -32603;
+    }
+    return 0;
+}
+
 static int request_method_is(const InspectRequest *req, const char *name) {
     if (req->method_len < 0)
         return 0;
@@ -1614,8 +1890,11 @@ static int inspect_process_line(VM *vm, Conn *c, const char *line, int len) {
     int id_len = req.id_len;
     if (!req.has_method)
         return inspect_send_error(c, id, id_len, -32602, "missing method");
-    /* 收场窗口（§5.6）：vm->stop != 0 时拒绝表外方法，白名单只有 describe。 */
-    if (!request_method_is(&req, "describe") && atomic_load(&vm->stop) != 0)
+    /* 收场窗口（§5.6）：vm->stop != 0 时拒绝表外方法；白名单只有 describe
+     * 与 oom.last 两个 —— 前者是协议握手，后者正是「人已经不在了才 attach
+     * 上来的人」要问的那个问题，门失效之前也得读得到（§6-23）。 */
+    if (atomic_load(&vm->stop) != 0 && !request_method_is(&req, "describe") &&
+        !request_method_is(&req, "oom.last"))
         return inspect_send_error(c, id, id_len, -32002, "vm is stopping");
     const InspectMethod *m = inspect_find_method(&req);
     if (!m)
@@ -2231,6 +2510,23 @@ static Val inspect_c_heap_objects(VM *vm, Proc *p, Val *args, int nargs) {
     return acc;
 }
 
+/* 最近一份 'oom 报告 → alist：truncated / ts_ms / report（String 或 nil）。
+ * 没发生过 'oom 时 alist 仍在，report 是 nil（与 JSON 侧 {report:null} 同义）
+ * —— 与 proc_info 那种「整块没有 → nil」不同：报告本来就是「可能没有」的字段。 */
+static Val inspect_c_oom_last(VM *vm, Proc *p, Val *args, int nargs) {
+    (void)args;
+    (void)nargs;
+    char text[TA_OOM_REPORT_MAX];
+    int64_t ts_ms = 0;
+    int truncated = 0;
+    int n = vm_oom_report_read(vm, text, (int)sizeof text, &ts_ms, &truncated);
+    Val acc = val_nil();
+    acc = alist_push(p, acc, "truncated", truncated ? val_true() : val_false());
+    acc = alist_push(p, acc, "ts_ms", ts_ms ? val_int(ts_ms) : val_nil());
+    acc = alist_push(p, acc, "report", ts_ms ? val_string(p, text, n) : val_nil());
+    return acc;
+}
+
 static TaFunc inspect_funcs[] = {
     {"serve", inspect_c_serve, 1},
     {"serve_unix", inspect_c_serve_unix, 1},
@@ -2242,7 +2538,8 @@ static TaFunc inspect_funcs[] = {
     {"stats", inspect_c_stats, 0},
     {"heap_stats", inspect_c_heap_stats, 0},
     {"heap_objects", inspect_c_heap_objects, 2},
+    {"oom_last", inspect_c_oom_last, 0},
     {NULL, NULL, 0},
 };
 
-void vm_load_self(VM *vm) { vm_register_module(vm, "inspect", inspect_funcs, 10); }
+void vm_load_self(VM *vm) { vm_register_module(vm, "inspect", inspect_funcs, 11); }

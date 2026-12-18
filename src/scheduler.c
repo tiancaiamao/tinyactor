@@ -539,9 +539,11 @@ static inline int crash_buf_clamp(int n, size_t cap) {
 /* name 为 NULL/空串 = 未命名 actor，报告与旧格式逐字节一致；有名字时插在
  * pid 后面（`** CRASH pid 7 (worker): 'divzero`），"CRASH pid" 与 "'<reason>"
  * 两个既有子串不变 —— 依赖它们的测试与日志解析不受影响。名字由调用方拷进
- * 栈缓冲后再传进来（§7-10：裸指针出不了 procs_lock 临界区）。 */
+ * 栈缓冲后再传进来（§7-10：裸指针出不了 procs_lock 临界区）。
+ * capture != 0 时同一份字节也追进 vm->oom_report（'oom 隔离收场用，
+ * §5.8）；stderr 那份不变 —— 只是多看一眼同一块 buf，不重新格式化。 */
 static void crash_report_write(VM *vm, int pid, const char *name, Val reason, const int *frames,
-                               int depth) {
+                               int depth, int capture) {
     char buf[4096];
     size_t cap = sizeof buf;
     int n = (name && *name)
@@ -577,6 +579,8 @@ static void crash_report_write(VM *vm, int pid, const char *name, Val reason, co
         }
         off += (size_t)w;
     }
+    if (capture)
+        vm_oom_report_append(vm, buf, n);
 }
 
 void proc_die(VM *vm, Proc *p, Val reason) {
@@ -612,7 +616,7 @@ void proc_die(VM *vm, Proc *p, Val reason) {
              * 出去就是 UAF + data race）。 */
             char name[VM_PROC_NAME_MAX + 1];
             vm_proc_name_copy(vm, p->pid, name);
-            crash_report_write(vm, p->pid, name, reason, frames, depth);
+            crash_report_write(vm, p->pid, name, reason, frames, depth, 0);
         }
         /* main_crashed flag itself is set at proc_die entry above */
     }
@@ -754,10 +758,13 @@ void proc_oom_finish(VM *vm, Proc *p) {
     int depth = vm_walk_stack(vm, p, frames, 64);
     char name[VM_PROC_NAME_MAX + 1];
     vm_proc_name_copy(vm, p->pid, name);
-    crash_report_write(vm, p->pid, name, reason, frames, depth);
+    /* 'oom 报告缓冲（§5.8）：只留最近一份 ⇒ 先清掉上一次的，再让下面
+     * 两份报告（崩溃行 + 堆直方图）逐行追进来。时刻就是此刻的墙上钟。 */
+    vm_oom_report_reset(vm);
+    crash_report_write(vm, p->pid, name, reason, frames, depth, 1);
     /* 现场报告：旧 arena 还活着才有得看（下面几行就 free 了）。'oom 的
      * 「为什么」几乎总在「这个 actor 手里攥着什么」里 —— 见 gc.c。 */
-    gc_heap_report(p);
+    gc_heap_report_oom(vm, p);
 
     /* 旧 arena 的遗产：归属资源逐个释放（proc_die 原本在 DOWN 广播后做
      * 这一步，顺序前提是 DOWN 构建会移动堆对象 —— 这里旧堆直接整个

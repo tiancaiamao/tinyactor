@@ -542,6 +542,20 @@ void vm_stats(VM *vm, VmStats *out) {
     out->wait_count = atomic_load(&vm->wait_count);
 }
 
+/* ============================================================
+ * 'oom 报告缓冲（§5.8）—— 只留最近一份
+ *
+ * 写点只有一个（proc_oom_finish：reset 一次，crash 与 gc 两段文本各
+ * append 一次），读点只有内省模块。'oom 路径不是热路径，所以这里的锁与
+ * 拷贝不用计较；热路径（TICK / 分配器 / GC）一次都不碰它。
+ * ============================================================ */
+typedef struct {
+    int len;       /* text 里已存的字节数（从 0 起连续，不一定以 NUL 结尾） */
+    int truncated; /* 满了：后面再来的文本一律不要，只留一个完整的行前缀 */
+    int64_t ts_ms; /* 这次 'oom 的墙上钟；0 = 还没有发生过 */
+    char text[TA_OOM_REPORT_MAX];
+} OomReport;
+
 VM *vm_new(void) {
     VM *vm = calloc(1, sizeof(VM));
 
@@ -559,6 +573,10 @@ VM *vm_new(void) {
     pthread_cond_init(&vm->defer_close_cv, NULL);
     pthread_mutex_init(&vm->sym_lock, NULL);
     pthread_mutex_init(&vm->retired_lock, NULL);
+    /* 'oom 报告缓冲（§5.8）：calloc 出来的 VM 不能自带一把能用的 mutex ——
+     * 全零 mutex 在 macOS 上 lock 是 UB（PTHREAD_MUTEX_INITIALIZER 不是全零）。 */
+    pthread_mutex_init(&vm->oom_mutex, NULL);
+    vm->oom_report = calloc(1, sizeof(OomReport));
 
     /* Process table — pre-allocated to the cap (TA_MAX_PROCS or MAX_PROCS).
      * Slots are only ever indexed by pid; see proc_new. */
@@ -689,6 +707,9 @@ void vm_free(VM *vm) {
     pthread_cond_destroy(&vm->defer_close_cv);
     pthread_mutex_destroy(&vm->sym_lock);
     pthread_mutex_destroy(&vm->retired_lock);
+    pthread_mutex_destroy(&vm->oom_mutex);
+    free(vm->oom_report);
+    vm->oom_report = NULL;
     /* retired buffers displaced by append-time growth (see vm_retire_buf)
      * — freed only now that no thread can hold a pointer */
     for (int i = 0; i < vm->retired_count; i++)
@@ -728,6 +749,78 @@ void vm_free(VM *vm) {
     free(vm->mod_funcs);
     free(vm->mod_nfuncs);
     free(vm);
+}
+
+/* ============================================================
+ * 'oom 报告缓冲的薄入口（写点 = proc_oom_finish，读点 = 内省模块）
+ * ============================================================ */
+
+void vm_oom_report_reset(VM *vm) {
+    OomReport *r = vm->oom_report;
+    if (!r)
+        return;
+    /* 墙上钟（CLOCK_REALTIME）：事后 attach 的人要能把它对到自己日志上的
+     * 时刻；单调钟做不到这件事。 */
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    pthread_mutex_lock(&vm->oom_mutex);
+    r->len = 0;
+    r->truncated = 0;
+    r->ts_ms = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    pthread_mutex_unlock(&vm->oom_mutex);
+}
+
+/* 追加一段文本。写满时按行截：只收下完整的行（文本里最后一个 '\n' 之前），
+ * 绝不把半行留在报告里 —— 报告是给人读的多行文本，截在半行比没有更误导。
+ * 截过之后余下的文本一律丢掉：中间缺一段的拼接比干脆截断更难解释。 */
+void vm_oom_report_append(VM *vm, const char *text, int len) {
+    OomReport *r = vm->oom_report;
+    if (!r || !text || len <= 0)
+        return;
+    pthread_mutex_lock(&vm->oom_mutex);
+    if (!r->truncated) {
+        int room = TA_OOM_REPORT_MAX - r->len;
+        if (len > room) {
+            int cut = -1;
+            for (int i = room - 1; i >= 0; i--)
+                if (text[i] == '\n') {
+                    cut = i + 1;
+                    break;
+                }
+            r->truncated = 1;
+            len = cut; /* -1 = 连一行都收不下：只标截断，不动已存的文本 */
+        }
+        if (len > 0) {
+            memcpy(r->text + r->len, text, (size_t)len);
+            r->len += len;
+        }
+    }
+    pthread_mutex_unlock(&vm->oom_mutex);
+}
+
+int vm_oom_report_read(VM *vm, char *out, int cap, int64_t *ts_ms, int *truncated) {
+    int64_t ts = 0;
+    int tr = 0;
+    int n = 0;
+    OomReport *r = vm->oom_report;
+    if (r) {
+        pthread_mutex_lock(&vm->oom_mutex);
+        n = r->len;
+        if (n > cap)
+            n = cap;
+        if (n < 0)
+            n = 0;
+        if (n > 0)
+            memcpy(out, r->text, (size_t)n);
+        ts = r->ts_ms;
+        tr = r->truncated;
+        pthread_mutex_unlock(&vm->oom_mutex);
+    }
+    if (ts_ms)
+        *ts_ms = ts;
+    if (truncated)
+        *truncated = tr;
+    return n;
 }
 
 /* ============================================================

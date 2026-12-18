@@ -32,8 +32,11 @@
  * TA_BC_VERSION（bytecode 段），守「.tabc 图像 ↔ 装载器」的字节流格式。两者
  * 的产物由不同工具在不同时间生成（cc 编 .so，TA 编译器出 .tabc），陈旧与否
  * 也不同步，所以不共用一个计数器：加一条 opcode 会同时撞两把（指令集变了，
- * 图像编码也变了），改一个模块可见的结构体只撞这把。 */
-#define TA_ABI_VERSION 9
+ * 图像编码也变了），改一个模块可见的结构体只撞这把。
+ *
+ * 10：VM 新增 oom_report/oom_mutex（'oom 报告缓冲）；trace.c 抽出
+ * trace_sink_start / trace_groups_set / trace_status_get + TraceStatus。 */
+#define TA_ABI_VERSION 10
 
 __attribute__((weak)) int ta_abi_version(void) { return TA_ABI_VERSION; }
 
@@ -859,6 +862,12 @@ struct VM {
      * 进程退出漏斗不等它）。main.c 在收尾打印前无条件调一次，vm_free 第一
      * 句再兜一次（幂等）。 */
     void (*inspect_stop_hook)(VM *vm);
+    /* 最近一份 'oom 报告（TA_OOM_REPORT_MAX 字节的文本 + 长度 + 截断标记 +
+     * 墙上钟；结构体在 api.c 私有）。只有 'oom 收场路径写、内省读，热路径
+     * 一次都不碰。oom_mutex 是叶锁（持它期间不取别的锁）。⚠️ vm_new 是
+     * calloc ⇒ 全零 mutex 在 macOS 上 lock 是 UB，必须显式 init。 */
+    void *oom_report;
+    pthread_mutex_t oom_mutex;
 };
 
 /* Actor primitive cfuncs (src/builtin.c); called from ta_host_init. */
@@ -1124,6 +1133,46 @@ void trace_park(int pid);
 int64_t trace_now(void);
 void trace_run_end(int pid, int64_t t0);
 void trace_gc(int pid, int live, int64_t t0);
+
+/* trace 组位图（A/B 两个 bit；trace.c 的 selector 词表与内省共用这一份，
+ * 不另造短名）。"all" 展开成两位都置。 */
+enum { TRACE_GROUP_SCHED = 1, TRACE_GROUP_GC = 2, TRACE_GROUP_ALL = 3 };
+
+/* 组名词表（trace.c 是唯一持有者）：1 = 认得（*mask 填位），0 = 不认得。
+ * cfunc 那边把「不认得」当「业务事件名」放过去（C 层对业务词汇无知），而
+ * 调试协议不能静默接受没生效的名字 ⇒ 内省侧靠这个函数把 trace.groups 的
+ * 未知名挡成 -32602。 */
+int trace_group_lookup(const char *name, unsigned *mask);
+
+/* 下面的入口是既有 TA cfunc（trace.set_sink / enable / disable / set）的
+ * 肉身：cfunc 要 Proc + 堆上的 HeapString，而内省服务线程两样都没有，
+ * 所以薄入口只吃 C 字符串与位掩码（§5.2）。
+ *
+ * trace_sink_start 返回码：0 = 建好；-1 = 参数/环境不行；-2 = 已经有 sink
+ * —— 一进程一次，协议层对「已有 sink」与「其它」的回包不同（-32000 与
+ * -32602），所以两者必须分得开。 */
+#define TRACE_SINK_OK 0
+#define TRACE_SINK_ERR -1
+#define TRACE_SINK_EXISTS -2
+int trace_sink_start(VM *vm, const char *dir, int count, int64_t size);
+/* 拨组：on!=0 → fetch_or，on==0 → fetch_and；没有 sink 返回 -1。
+ * 位操作是原子的 ⇒ 任何线程可调，不需要投递到 worker（§5.6）。 */
+int trace_groups_set(VM *vm, unsigned mask, int on);
+
+#define TA_TRACE_DIR_MAX 256
+/* 只读快照：sink_dir / 当前开着的组位图 / dropped / 当前文件字节。
+ * 返回 1 = 有 sink（out 已填），0 = 没有 sink（out 不动）。
+ * 读 vm->trace_sink 的安全性：它是启动后不变的指针，唯一写者就是调
+ * trace.set 的那条线程（P0 里就是服务线程自己），而 sink 的寿命到
+ * vm_free 的 trace_free —— 那时的服务线程已经由收场钩子 join 掉了
+ * （§5.6 收场三条路径）。并发建两个 sink 的既有窗口见 §5.6 Tier 2。 */
+typedef struct {
+    char dir[TA_TRACE_DIR_MAX]; /* 超长目录名截断 */
+    unsigned groups;
+    uint64_t dropped;
+    uint64_t bytes;
+} TraceStatus;
+int trace_status_get(VM *vm, TraceStatus *out);
 void vm_register_trace_module(VM *vm); /* static host module "trace" */
 
 /* debug */
@@ -1310,6 +1359,21 @@ void gc_collect_converge(Proc *p, Val *extra_root);
  * 只给「arena 静止且完整」的现场调（proc_oom_finish / ta_arena_fatal），
  * 见 docs/oom-isolation-design.md。 */
 void gc_heap_report(Proc *p);
+/* 同上，但同一份字节也追进 vm->oom_report 缓冲（'oom 隔离收场的写入点）。
+ * 两条路子分开是因为 stderr 那份还有别的调用者（ta_inline.h 的
+ * ta_arena_fatal，仓里改不了）：stderr 的字节必须逐字节不变，所以只能多
+ * 一个入口，不能改 gc_heap_report 的签名。 */
+void gc_heap_report_oom(VM *vm, Proc *p);
+
+/* 'oom 报告缓冲（§5.8）：只留最近一份，最多 TA_OOM_REPORT_MAX 字节。
+ * 写点是 proc_oom_finish（reset 一次 + 每段文本 append 一次），读点是
+ * 内省模块。文本按整行存：容量不够时只收得下完整行，绝不截在半行里。 */
+#define TA_OOM_REPORT_MAX 8192
+void vm_oom_report_reset(VM *vm); /* 清空 + 记墙上钟（CLOCK_REALTIME） */
+void vm_oom_report_append(VM *vm, const char *text, int len);
+/* 返回写进 out 的字节数（≤ cap）；0 = 还没有过 'oom。ts_ms/truncated 写
+ * 向两个出参（可为 NULL）。 */
+int vm_oom_report_read(VM *vm, char *out, int cap, int64_t *ts_ms, int *truncated);
 
 /* 上面那份报告里的 walker：**纯读、不分配、不持锁**（锁由调用者拿 —— 它是
  * VM 层快照函数的内部件，不直接给 C 模块用）。arena 里是完整对象还是半成品

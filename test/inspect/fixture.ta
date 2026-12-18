@@ -846,6 +846,145 @@ fn run_stats() {
   0
 }
 
+// ---------------- P1-T3b：'oom 现场（场景 23）+ trace 场景（场景 14）--------
+
+// 一次「进不去的大拷贝」：字符串一路翻倍，到 64 MiB 那一步时旧串（32 MiB，它
+// 就是参数）还活着 ⇒ arena 装不下「旧 + 新」→ 这个 actor 自己 'oom 死掉。
+// 默认 cap 就是 64 MiB（process.run 不带 env，改不了 TA_ACTOR_HEAP）。
+// pairs 一路当参数传：死时还在栈上 → 直方图里除了 string 还有 pair。
+fn grow_oom(s, i, pairs) {
+  if i <= 0 {
+    let _ = pairs
+    0
+  } else {
+    grow_oom(str.concat(s, s), i - 1, pairs)
+  }
+}
+
+fn pairs_of(n, acc) {
+  if n <= 0 {
+    acc
+  } else {
+    pairs_of(n - 1, cons(n, acc))
+  }
+}
+
+// 等一条命令才开打：名字要在它死之前挂上（报告那行才带名字）。
+fn oom_actor(pairs) {
+  let _ = recv()
+  let _ = grow_oom("x", 26, pairs)
+  0
+}
+
+// 打一次 'oom，等槽真的被清掉（= 报告已经写完：proc_oom_finish 在 proc_die
+// 之前就写缓冲）。返回死者的 pid。调用时 fixture 里最多只能有 main 一个活
+// actor（下面按 procs 的第 2 格取死者）。
+fn oom_once(name) {
+  let victim = spawn(fn { 1 + oom_actor(pairs_of(200, nil)) })
+  let pid = pid_at(inspect.procs(0, 60), 1)
+  let _ = inspect.name(pid, name)
+  let _ = send(victim, 'go)
+  let _ = wait_proc_gone(pid)
+  pid
+}
+
+// 场景 23：两次 'oom（不同名字）之后才起服务 —— 「事后才 attach 的人」读
+// oom.last，只该看到最近一份。名字里塞了 `"` 与 `\`：那块文本过 JSON 转义
+// 之后响应仍得是一行合法 JSON。
+fn run_oom(sock) {
+  let p1 = oom_once("boom1")
+  let p2 = oom_once("boom\"2\\x")
+  let _ = inspect.serve_unix(sock)
+  print("READY " <> str.from_int(p1) <> " " <> str.from_int(p2))
+}
+
+// 收场窗口（-32002 门）：一个 blocker 咬住一个 worker，driver 发 SIGTERM →
+// poller 调 vm_request_stop（vm->stop != 0）→ 空转 worker 都退出，卡在 flock
+// 里的那个永不返回 ⇒ vm_threads_stop 永远等不齐 workers_done_mask ⇒ 主线程
+// 停在 vm_run 尾部，进程留在窗口里、inspect 服务线程照旧答。
+// 先打一次 'oom：窗口里除 describe 之外唯一的例外就是 oom.last。
+fn run_stopping(sock) {
+  let path = sock <> ".lock"
+  let me = self()
+  let _ = oom_once("stopvictim")
+  let _holder = spawn(fn { hold_lock_then(path, me) })
+  match recv() {
+    'locked -> {
+      let _ = inspect.serve_unix(sock)
+      let _blocker = spawn(fn { lock_blocker(path) })
+      let bpid = last_pid(inspect.procs(0, 60), -1)
+      // 等 blocker 真的卡进 ccall（claimed）：否则 SIGTERM 先到时 runq 里还
+      // 压着它，worker 直接收场退出，窗口一闪就没了。
+      let _ = wait_claimed(bpid, 400)
+      print("READY " <> str.from_int(bpid))
+      let _ = recv()
+      0
+    }
+    _ -> print("READY -1")
+  }
+}
+
+// procs 列表的最后一个 pid（pid 单调递增 ⇒ 刚 spawn 的那个）。
+fn last_pid(ps, acc) {
+  match ps {
+    cons(h, rest) -> last_pid(rest, match h {
+      n when int?(n) -> n
+      _ -> acc
+    })
+    _ -> acc
+  }
+}
+
+// 场景 14：运行时拨 trace。服务先起（driver 才能 trace.set），之后从 stdin
+// 收 `spawn` 才造事件 —— trace 打开之后才动起来的现场。
+fn trace_cmd_loop() {
+  let cmd = str.trim(read_line(""))
+  if cmd == "spawn" {
+    spawn_parked(6)
+    print("SPAWNED")
+    trace_cmd_loop()
+  } else if cmd == "stop" {
+    let r = inspect.stop()
+    print("STOPPED " <> str.from_int(r))
+  } else {
+    0
+  }
+}
+
+fn run_trace(sock) {
+  let _ = inspect.serve_unix(sock)
+  print("READY")
+  trace_cmd_loop()
+}
+
+// TA 原语 inspect.oom_last() 的正例：没 'oom 过 → report/ts_ms 都是 nil；打过
+// 一次 → report 是含 "** CRASH" 的 String、ts_ms 是 Int、truncated 为 false。
+fn run_oomprims() {
+  let before = inspect.oom_last()
+  let empty_ok = null?(alist_get(before, "report")) && null?(alist_get(before, "ts_ms"))
+    && bool_at(before, "truncated", false)
+  let _ = oom_once("primvictim")
+  let after = inspect.oom_last()
+  let report = match alist_get(after, "report") {
+    s when string?(s) -> s
+    _ -> ""
+  }
+  let ts = match alist_get(after, "ts_ms") {
+    n when int?(n) -> n
+    _ -> 0
+  }
+  let full_ok = str.index_of(report, "** CRASH") >= 0 && str.index_of(report, "'oom") >= 0
+    && str.index_of(report, "arena walk:") >= 0 && str.index_of(report, "(primvictim)") >= 0
+    && ts > 0 && bool_at(after, "truncated", false)
+  if empty_ok && full_ok {
+    print("OOM-OK")
+  } else {
+    print("OOM-BAD empty=" <> bool_str(empty_ok) <> " full=" <> bool_str(full_ok)
+      <> " ts=" <> str.from_int(ts))
+  }
+  0
+}
+
 fn main() {
   let args = os.args()
   let mode = arg_at(args, 1)
@@ -855,6 +994,15 @@ fn main() {
     run_names()
   } else if mode == "stats" {
     run_stats()
+  } else if mode == "oomprims" {
+    run_oomprims()
+  } else if mode == "stopping" {
+    run_stopping(sock)
+  } else if mode == "trace" {
+    run_trace(sock)
+  } else if mode == "oom" {
+    run_oom(sock)
+    command_loop()
   } else if mode == "stack-dead" {
     // 不读命令：run_stack_dead 返回 = main 正常死（批量标 DEAD 的触发点）。
     run_stack_dead(sock)

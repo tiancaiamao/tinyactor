@@ -15,6 +15,11 @@
 # exact:false（场景 22）、210k 对象撞预算提前收手（场景 24）、heap.stats 与
 # proc.list 折出来的合计逐项对账 + vm.stats 同源校验、三个 TA 原语的正例与负例，
 # 以及 heap_walk_hist 遇脏堆/撞预算的直证（test/inspect/walk_dirty_test.c）。
+# P1-T3b：'oom 之后才 attach 的人读 oom.last（场景 23：最近一份 / 没发生过 /
+# 名字带 " 与 \ 仍是一行合法 JSON / 收场窗 -32002 白名单里仍有它 / TA 原语正例）、
+# 运行时拨 trace（场景 14：trace.set / trace.groups / trace.status，未知名 -32602、
+# 一进程一次 -32000、收场后用 tools/trace_decode 解开且只有 sched 那六种事件），
+# 以及 oom 报告缓冲按整行截断的直证（test/inspect/oom_report_test.c）。
 # 负例部分（spec L1-4）：错类型 / 多余参数必须被 tinyactor build 拒绝，输出含
 # E0001/E0002；欠元数是合法部分应用，不作负例。
 #
@@ -49,6 +54,10 @@ fi
 export TA_INSPECT_TAVM="$TAVM"
 export TA_INSPECT_FIXTURE="$FIXTURE"
 export TA_INSPECT_SOCK="$WORK/i.sock"
+# trace 的解码器（场景 14 拿它验 sink 文件）：tools/trace_decode 是普通 C 目标，
+# 不在 TEST_DEPS 里也手跑得了 —— 缺了就现建一次。
+export TA_INSPECT_TRACE_DECODE="$PROJECT_DIR/tools/trace_decode"
+[ -x "$TA_INSPECT_TRACE_DECODE" ] || make -C "$PROJECT_DIR" tools/trace_decode >/dev/null 2>&1
 
 log="$WORK/driver.log"
 # 用例起步就要起 20+ 个 fixture 子进程（stack-stuck / stack-dead 还要等 flock
@@ -63,11 +72,12 @@ cases="describe-shape unknown-method params-error garbage-line half-packet stop-
        exit-without-stop serve-twice serve-fd busy-reject proc-meta proc-paging
        proc-prims proc-stuck proc-stack vm-dump stack-dead stack-churn
        heap-objects heap-trunc heap-stats heap-prims
+       oom-none oom-last oom-stopping oom-prims trace-rpc
        reject-serve-unix-type reject-stop-arg reject-serve-unix-arity
        reject-inspect-name-type reject-inspect-procs-type
        reject-inspect-proc-info-type reject-inspect-name-arity
        reject-inspect-proc-stack-type reject-inspect-heap-objects-type
-       reject-inspect-heap-objects-top-type walk-dirty crash-name"
+       reject-inspect-heap-objects-top-type walk-dirty crash-name oom-report"
 missing=""
 # 编译期负例（spec L1-4）：build 必须失败且诊断含 E0001/E0002。
 for pair in bad-serve-unix-type:reject-serve-unix-type \
@@ -131,6 +141,22 @@ else
   echo "FAIL - crash-name (crash report line does not name the actor)" >>"$log"
 fi
 
+# 'oom 报告缓冲按整行截断的直证（> 8 KiB 的报告在 TA 侧造不出来：真写进缓冲的
+# 两段文本最坏也只有 5.3 KiB 左右）—— 同一个对象目录、同一套链接参数。
+if [ -n "$walk_obj_dir" ] && cc -Wall -Wextra -std=c99 -O2 -I"$PROJECT_DIR" \
+    -o "$WORK/oom_report_test" "$SCRIPT_DIR/inspect/oom_report_test.c" \
+    $(ls "$walk_obj_dir"/*.o | grep -v '/main\.o$') $walk_ldflags \
+    >"$WORK/oom-build.log" 2>&1; then
+  "$WORK/oom_report_test" >>"$log" 2>&1
+  if grep -qF "oom-report ok" "$log"; then
+    echo "PASS - oom-report" >>"$log"
+  else
+    echo "FAIL - oom-report (assertions)" >>"$log"
+  fi
+else
+  echo "FAIL - oom-report (build: $(tail -3 "$WORK/oom-build.log" | tr '\n' ' '))" >>"$log"
+fi
+
 for c in $cases; do
   if ! grep -qF "PASS - $c" "$log"; then
     missing="$missing $c"
@@ -142,7 +168,7 @@ reports="$(sanitizer_reports "$log")"
 if [ "$status" -eq 0 ] && [ -z "$missing" ] && ! grep -qF "FAIL - " "$log" && [ -z "$reports" ]; then
   # 每个用例一行 PASS（driver 的输出本身就是这个形状，缺一条上面已判失败）。
   grep -F "PASS - " "$log"
-  echo -e "${GREEN}✅ PASS${NC} (inspect: 34 cases, protocol + lifecycle + metadata + stack + heap + compile-reject)"
+  echo -e "${GREEN}✅ PASS${NC} (inspect: 39 cases, protocol + lifecycle + metadata + stack + heap + oom.last + trace + compile-reject)"
   PASSED=$((PASSED + 1))
 else
   echo -e "${RED}❌ FAIL${NC} (exit $status, missing:${missing:- none}, sanitizer: $([ -n "$reports" ] && echo yes || echo none))"

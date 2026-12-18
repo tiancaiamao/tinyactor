@@ -60,3 +60,15 @@ external fn inspect.proc_stack(pid : Int) -> a
 external fn inspect.stats() -> a
 external fn inspect.heap_stats() -> a
 external fn inspect.heap_objects(pid : Int, top : Int) -> a
+
+// —— 最近一份 `'oom` 报告（JSON 的 oom.last 同源）。
+//
+//   oom_last() -> a    alist：truncated（Bool）/ ts_ms（Int 或 nil，墙上钟毫秒）/
+//                      report（String 或 nil）。report 是**多行**原文（崩溃行 +
+//                      堆直方图），nil 表示这个进程还没发生过 `'oom`（与 JSON 侧
+//                      {report:null} 同义）—— alist 本身总是在，不要拿它判空。
+//                      只留最近一份；超过 8 KiB 按整行截，此时 truncated 为真。
+//
+// 写入点是 `'oom` 的隔离收场（stderr 那份报告的同一份字节），所以写它的人已经
+// 死了；这里只是把那份文本捞回来。
+external fn inspect.oom_last() -> a

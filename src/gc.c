@@ -3,6 +3,7 @@
  */
 
 #include "ta.h"
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -261,7 +262,7 @@ static int gc_collect_internal(Proc *p, int extra_room, Val *extra_root) {
  * 「攥着什么」线性扫一遍 fromspace 就是全量答案（比采样准），不需要每对象
  * 一份分配点标签。真缺口是崩溃报告答不了这个。
  *
- * 只读、不分配（崩溃现场不能再分配）：栈上数组 + fprintf。
+ * 只读、不分配（崩溃现场不能再分配）：栈上数组 + 一次格式化到栈缓冲。
  * 步进纪律同 resource_release_space / gc_scan_tospace（8 对齐，尺寸唯一
  * 来源 gc_obj_size）。任何一步看着不对就停 —— 诊断路径不能自己变成事故
  * （读越界，或死循环）。
@@ -392,7 +393,28 @@ int heap_walk_hist(const Proc *p, HeapBucket *out, int top_n, HeapTop *top, int 
     return n;
 }
 
-void gc_heap_report(Proc *p) {
+/* 一行报告既到 stderr、又在 vm != NULL 时追进 'oom 报告缓冲（§5.8）。
+ * 用 vsnprintf + fwrite 而不是 fprintf + 另一份副本：stderr 上的字节必须与
+ * 改之前逐字节相同，一次格式化两处是最不容易走形的做法。行长上限远大于
+ * 实际（最长那行是 largest + 44 B 预览 ≈ 80 B）。 */
+static void heap_report_line(VM *vm, const char *fmt, ...) {
+    char line[512];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    if (n <= 0)
+        return;
+    if (n >= (int)sizeof line)
+        n = (int)sizeof line - 1;
+    fwrite(line, 1, (size_t)n, stderr);
+    if (vm)
+        vm_oom_report_append(vm, line, n);
+}
+
+/* vm == NULL 就是原来的 gc_heap_report（只打 stderr）；非 NULL 时同一份字节
+ * 也进 vm->oom_report（'oom 隔离收场的写入点）。 */
+static void heap_report_emit(VM *vm, Proc *p) {
     HeapBucket hist[HEAP_TUPLE];
     HeapTop top[HEAP_REPORT_TOP];
     int truncated = 0;
@@ -418,8 +440,8 @@ void gc_heap_report(Proc *p) {
 
     char size[16];
     heap_size_str(size, total_bytes);
-    fprintf(stderr, "tavm:   arena walk: %s in %d objects (heap since the last GC):\n", size,
-            total_objs);
+    heap_report_line(vm, "tavm:   arena walk: %s in %d objects (heap since the last GC):\n", size,
+                     total_objs);
     /* 按字节降序，每种类型一行（选择排序足够，6 种） */
     for (int row = 0; row < HEAP_TUPLE; row++) {
         int pick = -1;
@@ -429,8 +451,8 @@ void gc_heap_report(Proc *p) {
         if (pick < 0)
             break;
         heap_size_str(size, bytes[pick]);
-        fprintf(stderr, "tavm:     %-8s %10s %8d objs  avg %d B\n", heap_type_name(pick + 1), size,
-                objs[pick], bytes[pick] / objs[pick]);
+        heap_report_line(vm, "tavm:     %-8s %10s %8d objs  avg %d B\n", heap_type_name(pick + 1),
+                         size, objs[pick], bytes[pick] / objs[pick]);
         bytes[pick] = 0; /* 已报，抹掉让下一轮选下一个 */
     }
     /* 最大的几个对象：尺寸 + 类型 + 正文开头 —— 「a big string」与「那 24KB
@@ -439,12 +461,16 @@ void gc_heap_report(Proc *p) {
         if (top[i].size == prev_sz)
             continue; /* 同尺寸重复：一条就够（2722 个 24 B 的 pair 不是 5 条信息） */
         prev_sz = top[i].size;
-        fprintf(stderr, "tavm:     largest: %-8s %7d B%s%s%s\n", heap_type_name(top[i].type),
-                top[i].size, top[i].preview[0] ? " \"" : "", top[i].preview,
-                top[i].preview[0] ? "\"" : "");
+        heap_report_line(vm, "tavm:     largest: %-8s %7d B%s%s%s\n", heap_type_name(top[i].type),
+                         top[i].size, top[i].preview[0] ? " \"" : "", top[i].preview,
+                         top[i].preview[0] ? "\"" : "");
     }
     fflush(stderr);
 }
+
+void gc_heap_report(Proc *p) { heap_report_emit(NULL, p); }
+
+void gc_heap_report_oom(VM *vm, Proc *p) { heap_report_emit(vm, p); }
 
 /* 「一次进不去的大拷贝」现场：死者是空 arena 的 actor，gc_heap_report 走
  * 不出任何东西，而那棵树还在父堆 / off-heap 分片里（拷贝成功才进 arena）。

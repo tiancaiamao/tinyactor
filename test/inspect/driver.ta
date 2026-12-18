@@ -9,8 +9,10 @@
 //       half-packet / stop-eof / exit-without-stop / serve-twice / serve-fd /
 //       busy-reject / proc-meta / proc-paging / proc-prims / proc-stuck /
 //       proc-stack / vm-dump / stack-dead / stack-churn /
-//       heap-objects / heap-trunc / heap-stats / heap-prims（P1-T3 内存账）
-//（crash-name 由 run_inspect_tests.sh 在日志里 grep，见那边的注释）
+//       heap-objects / heap-trunc / heap-stats / heap-prims（P1-T3 内存账）/
+//       oom-none / oom-last / oom-stopping / oom-prims（P1-T3b oom.last）/
+//       trace-rpc（P1-T3b trace.set / trace.groups / trace.status）
+//（crash-name 与 trace 的 decode 由 run_inspect_tests.sh 在日志里看，见那边的注释）
 
 import "tinyactor:lib/file"
 import "tinyactor:lib/json"
@@ -255,6 +257,15 @@ fn method_ok(m) -> Bool {
     && str.length(str_field(m, "summary")) > 0
 }
 
+// method_ok 的带 side 版：P1-T3b 之后方法表里有 mutating（trace.set /
+// trace.groups），其余必填项不变。
+fn method_side_ok(m, side : String) -> Bool {
+  str.length(str_field(m, "name")) > 0
+    && str.eq(str_field(m, "side"), side)
+    && json.is_object(field_of(m, "params"))
+    && str.length(str_field(m, "summary")) > 0
+}
+
 fn describe_shape(resp) {
   let res = field_of(resp, "result")
   let methods = field_of(res, "methods")
@@ -286,8 +297,14 @@ fn describe_shape(resp) {
     && !has_key(method_at(methods, "vm.stats"), "max_limit")
     && method_ok(method_at(methods, "heap.stats"))
     && num_field(method_at(methods, "heap.stats"), "max_limit") == 100
-    && method_ok(method_at(methods, "heap.objects"))
+        && method_ok(method_at(methods, "heap.objects"))
     && num_field(method_at(methods, "heap.objects"), "max_limit") == 32
+    // P1-T3b：oom.last + trace 三条。trace.set / trace.groups 改 runtime 状态，
+    // 是 P1 面里唯一的两个 mutating。
+    && method_ok(method_at(methods, "oom.last"))
+    && method_side_ok(method_at(methods, "trace.set"), "mutating")
+    && method_side_ok(method_at(methods, "trace.groups"), "mutating")
+    && method_ok(method_at(methods, "trace.status"))
 }
 
 fn describe_ok(resp, id) {
@@ -1633,6 +1650,329 @@ fn case_heap_prims(base) {
   }
 }
 
+// ---- P1-T3b：oom.last（场景 23）+ trace（场景 14）----
+
+type Dec { Dec(code, text) }
+
+
+// 数组里有没有这个字符串（json.array_get 缺席回 nil ⇒ 逐项先判类型）。
+fn arr_has(j, want : String, i : Int, n : Int) -> Bool {
+  if i >= n {
+    false
+  } else {
+    let v = elem_at(j, i)
+    if json.is_string(v) {
+      if str.eq(json.string_value(v), want) {
+        true
+      } else {
+        arr_has(j, want, i + 1, n)
+      }
+    } else {
+      arr_has(j, want, i + 1, n)
+    }
+  }
+}
+
+fn groups_has(res, want : String) -> Bool {
+  let gs = field_of(res, "groups")
+  arr_has(gs, want, 0, size_of(gs))
+}
+
+// 没 'oom 过：三个键都在，report/ts_ms 是 null、truncated false。
+fn oom_shape_ok(res) -> Bool {
+  has_key(res, "report") && has_key(res, "ts_ms") && has_key(res, "truncated")
+    && null_at(res, "report") && null_at(res, "ts_ms")
+    && bool_is(res, "truncated", false)
+}
+
+fn case_oom_none(base) {
+  match start("serve", base <> "-on") {
+    Fixture(p, out, sock, ready) -> {
+      let c = connect_retry(sock, 500)
+      let res = result_of(ask(c, 835, "oom.last", "{}"))
+      let code = finish_child(p, c)
+      let ok = str.eq(ready, "READY -1 0 -1") && oom_shape_ok(res) && code == 0
+      finish_case("oom-none", ok,
+        "res=" <> json.write(res) <> " code=" <> str.from_int(code))
+    }
+  }
+}
+
+// 场景 23：两次 'oom（不同名字）之后才 attach 的客户端读 oom.last —— 只该看到
+// 最近一份，且那份是「崩溃行 + 堆直方图」原文（多行文本整段当一个 JSON 串，
+// 名字里的 " 与 \ 过了转义，响应仍是一行）。
+fn case_oom_last(base) {
+  match start("oom", base <> "-oo") {
+    Fixture(p, out, sock, ready) -> {
+      let c = connect_retry(sock, 500)
+      let res = result_of(ask(c, 840, "oom.last", "{}"))
+      let report = str_field(res, "report")
+      let ts = num_field(res, "ts_ms")
+      let now = time.now_ms()
+      let ok_report = bool_is(res, "truncated", false)
+        && str.length(report) > 0 && str.length(report) < 8192
+        && str.index_of(report, "** CRASH") >= 0
+        && str.index_of(report, "'oom") >= 0
+        // 第二个死者（名字带 " 与 \）：只有它该在。
+        && str.index_of(report, "(boom\"2\\x)") >= 0
+        && str.index_of(report, "boom1") < 0
+        && str.index_of(report, "arena walk:") >= 0
+        && str.index_of(report, "string") >= 0
+        && str.index_of(report, "pair") >= 0
+        // 墙上钟：CLOCK_REALTIME，与驱动自己的 now 同源。
+        && ts > 0 && now >= ts && now - ts < 86400000
+      let code = finish_child(p, c)
+      let ok = ok_report && code == 0
+      finish_case("oom-last", ok,
+        "len=" <> str.from_int(str.length(report)) <> " ts=" <> str.from_int(ts)
+          <> " now=" <> str.from_int(now)
+          <> " head=" <> str.substr(report, 0, 80) <> " code=" <> str.from_int(code))
+    }
+  }
+}
+
+// 收场窗口：SIGTERM 之后 vm->stop 是异步置上的，poll proc.list 直到它开始回
+// -32002（= 门关上了）。
+fn wait_gate(c, i : Int) -> Bool {
+  if i <= 0 {
+    false
+  } else {
+    let r = ask_list(c, 850, 0, 1)
+    if num_field(field_of(r, "error"), "code") == -32002 {
+      true
+    } else {
+      let _ = time.sleep(20)
+      wait_gate(c, i - 1)
+    }
+  }
+}
+
+// 门关上之后白名单只剩 describe 与 oom.last：同一份报告仍读得到，proc.list
+// 回 -32002。夹具在这个窗口里收不了场（worker 卡在 flock 里），只能砍树。
+fn case_oom_stopping(base) {
+  match start("stopping", base <> "-os") {
+    Fixture(p, out, sock, ready) -> {
+      let c = connect_retry(sock, 500)
+      let pre = result_of(ask(c, 851, "oom.last", "{}"))
+      let _ = process.kill_tree(p, 15)
+      let gate = wait_gate(c, 300)
+      let in_win = result_of(ask(c, 852, "oom.last", "{}"))
+      let list = ask_list(c, 853, 0, 1)
+      let desc = result_of(ask(c, 854, "describe", "{}"))
+      let _ = process.kill_tree(p, 9)
+      let code = process.wait(p)
+      let _ = net.close(c)
+      let ok = gate && str.length(str_field(pre, "report")) > 0
+        && str.eq(str_field(in_win, "report"), str_field(pre, "report"))
+        && num_field(in_win, "ts_ms") == num_field(pre, "ts_ms")
+        && err_with_id(list, 853, -32002)
+        && num_field(desc, "pid") > 0
+        && code != 0
+      finish_case("oom-stopping", ok,
+        "gate=" <> bool_str(gate) <> " list=" <> json.write(list)
+          <> " inwin=" <> str.substr(str_field(in_win, "report"), 0, 60)
+          <> " code=" <> str.from_int(code))
+    }
+  }
+}
+
+// TA 原语 inspect.oom_last() 的正例（夹具自己断言形状，驱动只看那一行结论）。
+// 编译期负例在语言层不可表达：签名是 `oom_last() -> a`（无入参可传错，返回
+// 全多态 ⇒ `oom_last(1)` 也只是把 a 联合成函数类型，与 stats() 同）。
+fn case_oom_prims(base) {
+  match start("oomprims", base <> "-op") {
+    Fixture(p, out, sock, ready) -> {
+      let code = process.wait(p)
+      let ok = (str.eq(ready, "OOM-OK") || str.eq(str.trim(read_line(out)), "OOM-OK"))
+        && code == 0
+      finish_case("oom-prims", ok,
+        "ready=" <> ready <> " code=" <> str.from_int(code))
+    }
+  }
+}
+
+// trace 事件的目录：trace.set 要一个已存在的目录（与 prof.start 同口径）。
+fn trace_dir(base, tag : String) -> String {
+  let d = base <> "-" <> tag
+  let _ = file.mkdir_p(d)
+  d
+}
+
+// writer 每 1 ms 抽一次队列：bytes 是异步长起来的，别拿固定 sleep 赌。
+fn wait_bytes(c, id : Int, i : Int) -> Int {
+  if i <= 0 {
+    0
+  } else {
+    let st = result_of(ask(c, id, "trace.status", "{}"))
+    let b = num_field(st, "bytes")
+    if b > 0 {
+      b
+    } else {
+      let _ = time.sleep(10)
+      wait_bytes(c, id, i - 1)
+    }
+  }
+}
+
+fn nth_str(xs, i : Int, acc : String) -> String {
+  match list.nth(xs, i) {
+    s when string?(s) -> s
+    _ -> acc
+  }
+}
+
+// sink 目录里第一个 ring 文件（trace-000001.bin）：ledger 叫 trace-spans.bin，
+// 用 "trace-0" 前缀把它挡在外面。
+fn ring_name(names, i : Int, n : Int) -> String {
+  if i >= n {
+    ""
+  } else {
+    let nm = nth_str(names, i, "")
+    if str.index_of(nm, "trace-0") == 0 {
+      nm
+    } else {
+      ring_name(names, i + 1, n)
+    }
+  }
+}
+
+fn ring_path(dir) -> String {
+  dir <> "/" <> ring_name(file.list_dir(dir), 0, list.length(file.list_dir(dir)))
+}
+
+fn read_all(fd, acc) {
+  match net.read_timeout(fd, 8192, 5000) {
+    nil -> read_all(fd, acc)
+    d when string?(d) -> read_all(fd, acc <> d)
+    _ -> acc
+  }
+}
+
+// 跑 tools/trace_decode：Dec(退出码, 解码文本)。stdout 读完再 wait，否则
+// 子进程写满管道就卡住。
+fn decode_run(path) {
+  let dec = env_or("TA_INSPECT_TRACE_DECODE")
+  match process.run(dec, [path]) {
+    result.Ok(p) -> {
+      let text = read_all(process.stdout_r(p), "")
+      Dec(process.wait(p), text)
+    }
+    result.Err(_) -> Dec(-1, "")
+  }
+}
+
+fn dec_code(d) -> Int {
+  match d {
+    Dec(n, t) -> n
+  }
+}
+
+fn dec_text(d) -> String {
+  match d {
+    Dec(n, t) -> t
+  }
+}
+
+fn non_empty_lines(lines, i : Int, n : Int, acc : Int) -> Int {
+  if i >= n {
+    acc
+  } else {
+    let l = str.trim(nth_str(lines, i, ""))
+    non_empty_lines(lines, i + 1, n, if str.length(l) > 0 { acc + 1 } else { acc })
+  }
+}
+
+// 每行解出来的 kind 只允许 sched 那六种 —— 这就是「inspect 不留痕」的判据：
+// 一次会话下来没有 business / unknown / drop。
+fn bad_kinds(lines, i : Int, n : Int, acc : Int) -> Int {
+  if i >= n {
+    acc
+  } else {
+    let line = str.trim(nth_str(lines, i, ""))
+    let k = if str.length(line) == 0 {
+      ""
+    } else {
+      str_field(json_of(line), "kind")
+    }
+    let ok = k == "" || k == "spawn" || k == "send" || k == "die"
+      || k == "run" || k == "park" || k == "gc"
+    bad_kinds(lines, i + 1, n, if ok { acc } else { acc + 1 })
+  }
+}
+
+// 场景 14：attach 之后建 sink、拨组、看状态；未知名与「一进程一次」各自回
+// 该回的错；收场后文件仍解得开（writer 被 trace_free 正常收尾）。
+fn case_trace(base) {
+  let dir = trace_dir(base, "tr")
+  match start("trace", base <> "-t") {
+    Fixture(p, out, sock, ready) -> {
+      let c = connect_retry(sock, 500)
+      // 没有 sink 时 trace.status 的固定形状。
+      let st0 = result_of(ask(c, 900, "trace.status", "{}"))
+      let ok_nosink = null_at(st0, "sink_dir") && size_of(field_of(st0, "groups")) == 0
+        && num_field(st0, "dropped") == 0 && num_field(st0, "bytes") == 0
+      // 没有 sink 就拨组：状态拒绝 -32000（不是参数错）。
+      let e_nosink = ask(c, 901, "trace.groups", "{\"groups\":[\"sched\"],\"on\":true}")
+      let ok_nosink_err = err_with_id(e_nosink, 901, -32000)
+      // dir 不存在 → -32602（不校验就成了「说好了却什么都没有」）；缺 dir 同。
+      let e_nodir = ask(c, 902, "trace.set", "{\"dir\":\"" <> dir <> "/nope\"}")
+      let e_nokey = ask(c, 903, "trace.set", "{}")
+      let ok_nodir = err_with_id(e_nodir, 902, -32602) && err_with_id(e_nokey, 903, -32602)
+      // 建 sink。
+      let set1 = result_of(ask(c, 904, "trace.set", "{\"dir\":\"" <> dir <> "\"}"))
+      let ok_set = str.eq(str_field(set1, "sink_dir"), dir)
+      // 一进程一次（拒绝表）→ -32000。
+      let e_twice = ask(c, 905, "trace.set", "{\"dir\":\"" <> dir <> "\"}")
+      let ok_twice = err_with_id(e_twice, 905, -32000)
+      // 拨组：sched + gc 开着。
+      let g1 = result_of(ask(c, 906, "trace.groups", "{\"groups\":[\"sched\",\"gc\"]}"))
+      let ok_groups = str.eq(str_field(g1, "sink_dir"), dir)
+        && size_of(field_of(g1, "groups")) == 2
+        && groups_has(g1, "sched") && groups_has(g1, "gc")
+      // 未知名 → -32602：selector_to_group 对未知名回 0、trace_enable_fn 把 0
+      // 当成功 ⇒ 不在 inspect 侧校验就会静默接受 ["bogus"]。
+      let e_bogus = ask(c, 907, "trace.groups", "{\"groups\":[\"bogus\"]}")
+      let ok_bogus = err_with_id(e_bogus, 907, -32602)
+      // on:false 关掉 gc → 快照里不再有它，sched 还在。
+      let g2 = result_of(ask(c, 908, "trace.groups", "{\"groups\":[\"gc\"],\"on\":false}"))
+      let ok_off = groups_has(g2, "sched") && !groups_has(g2, "gc")
+      // 灌事件：6 个 parked actor（spawn / run / park）。
+      let _ = send_cmd(p, "spawn")
+      let spawned = str.trim(read_line(out))
+      let bytes = wait_bytes(c, 909, 300)
+      let st1 = result_of(ask(c, 910, "trace.status", "{}"))
+      let ok_status = str.eq(str_field(st1, "sink_dir"), dir) && bytes > 0
+        && groups_has(st1, "sched") && !groups_has(st1, "gc")
+      // 收场：inspect.stop 让服务线程收工，主线程返回 → trace_free 收尾。
+      let _ = send_cmd(p, "stop")
+      let stopped = str.trim(read_line(out))
+      let code = process.wait(p)
+      let _ = net.close(c)
+      let dec = decode_run(ring_path(dir))
+      let text = dec_text(dec)
+      let lines = str.split(text, "\n")
+      let bad = bad_kinds(lines, 0, list.length(lines), 0)
+      let nlines = non_empty_lines(lines, 0, list.length(lines), 0)
+      let ok_dec = dec_code(dec) == 0 && nlines >= 6 && bad == 0
+        && str.index_of(text, "\"kind\":\"spawn\"") >= 0
+        // D9：inspect 自己不留痕（不 emit、不产生自定义事件）。
+        && str.index_of(text, "inspect") < 0
+      let ok = ok_nosink && ok_nosink_err && ok_nodir && ok_set && ok_twice
+        && ok_groups && ok_bogus && ok_off && ok_status && ok_dec
+        && str.eq(spawned, "SPAWNED") && str.eq(stopped, "STOPPED 0") && code == 0
+      finish_case("trace-rpc", ok,
+        "st0=" <> json.write(st0) <> " nosink=" <> json.write(e_nosink)
+          <> " nodir=" <> json.write(e_nodir) <> " set=" <> json.write(set1)
+          <> " twice=" <> json.write(e_twice) <> " g1=" <> json.write(g1)
+          <> " bogus=" <> json.write(e_bogus) <> " g2=" <> json.write(g2)
+          <> " st1=" <> json.write(st1) <> " dec=" <> str.from_int(dec_code(dec))
+          <> " lines=" <> str.from_int(nlines) <> " bad=" <> str.from_int(bad)
+          <> " spawned=" <> spawned <> " stopped=" <> stopped
+          <> " code=" <> str.from_int(code) <> " text=" <> str.substr(text, 0, 200))
+    }
+  }
+}
+
 fn main() {
   let base = env_or("TA_INSPECT_SOCK")
   let total =
@@ -1658,6 +1998,11 @@ fn main() {
     + case_heap_trunc(base)
     + case_heap_stats(base)
     + case_heap_prims(base)
+    + case_oom_none(base)
+    + case_oom_last(base)
+    + case_oom_stopping(base)
+    + case_oom_prims(base)
+    + case_trace(base)
   if total == 0 {
     print("ALL PASS")
   } else {

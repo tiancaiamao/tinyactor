@@ -72,8 +72,6 @@ typedef enum {
     TR_SPAN,
 } TraceKind;
 
-enum { TR_GROUP_SCHED = 1, TR_GROUP_GC = 2, TR_GROUP_ALL = 3 };
-
 struct TraceQueue {
     _Atomic uint64_t claim;     /* 生产者预留到的字节位置 */
     _Atomic uint64_t published; /* 写完 payload 后 release，写者 consume */
@@ -91,7 +89,11 @@ struct TraceSink {
     FILE *ledger;
     char *fname;
     char *ledger_name;
-    uint64_t seq, file_bytes;
+    uint64_t seq;
+    /* 当前文件已写字节。writer 线程独占写，内省模块（trace.status）在
+     * 另一条线程上读 ⇒ 必须原子（relaxed 就够：它只是个计数，不守任何
+     * 不变量）。原本是普通 uint64，内省模块读它就是 data race。 */
+    _Atomic uint64_t file_bytes;
     int64_t epoch_ns, mono_ns;
     int64_t budget, max_payload;
     _Atomic unsigned groups;
@@ -190,7 +192,9 @@ static void emit_rec(TraceKind kind, const void *payload, uint32_t len, unsigned
     TraceQueue *q = tls_queue;
     if (!q)
         return;
-    TraceSink *s = atomic_load_explicit(&q->sink, memory_order_relaxed);
+    /* acquire：sink 的字段（f/budget/mono_ns…）是建 sink 的那条线程写完
+     * 才 release 发指针的，relaxed 读就会和那些写构成 data race（TSAN 实报）。 */
+    TraceSink *s = atomic_load_explicit(&q->sink, memory_order_acquire);
     if (!s || (group && !(atomic_load_explicit(&s->groups, memory_order_relaxed) & group)))
         return;
     enqueue(s, payload, len, kind);
@@ -198,29 +202,29 @@ static void emit_rec(TraceKind kind, const void *payload, uint32_t len, unsigned
 
 void trace_spawn(int parent, int child) {
     int32_t v[3] = {parent, child, 0};
-    emit_rec(TR_SPAWN, v, sizeof v, TR_GROUP_SCHED);
+    emit_rec(TR_SPAWN, v, sizeof v, TRACE_GROUP_SCHED);
 }
 
 void trace_send(int from, int to) {
     int32_t v[3] = {from, to, 0};
-    emit_rec(TR_SEND, v, sizeof v, TR_GROUP_SCHED);
+    emit_rec(TR_SEND, v, sizeof v, TRACE_GROUP_SCHED);
 }
 
 void trace_die(int pid, int reason) {
     int32_t v[3] = {pid, reason, 0};
-    emit_rec(TR_DIE, v, sizeof v, TR_GROUP_SCHED);
+    emit_rec(TR_DIE, v, sizeof v, TRACE_GROUP_SCHED);
 }
 
 void trace_park(int pid) {
     int32_t v[3] = {pid, 0, 0};
-    emit_rec(TR_PARK, v, sizeof v, TR_GROUP_SCHED);
+    emit_rec(TR_PARK, v, sizeof v, TRACE_GROUP_SCHED);
 }
 
 int64_t trace_now(void) {
     TraceQueue *q = tls_queue;
     if (!q)
         return 0;
-    TraceSink *s = atomic_load_explicit(&q->sink, memory_order_relaxed);
+    TraceSink *s = atomic_load_explicit(&q->sink, memory_order_acquire);
     return s ? mono_ns() - s->mono_ns : 0;
 }
 
@@ -237,14 +241,14 @@ void trace_run_end(int pid, int64_t t0) {
     if (!t0)
         return;
     int32_t v[3] = {pid, 0, elapsed_ns(t0)};
-    emit_rec(TR_RUN, v, sizeof v, TR_GROUP_SCHED);
+    emit_rec(TR_RUN, v, sizeof v, TRACE_GROUP_SCHED);
 }
 
 void trace_gc(int pid, int live, int64_t t0) {
     if (!t0)
         return;
     int32_t v[3] = {pid, live, elapsed_ns(t0)};
-    emit_rec(TR_GC, v, sizeof v, TR_GROUP_GC);
+    emit_rec(TR_GC, v, sizeof v, TRACE_GROUP_GC);
 }
 
 /* ---- 写者线程 ---- */
@@ -263,7 +267,7 @@ static void write_header(FILE *f, int64_t epoch_ns, int64_t mono_ns, uint64_t se
 
 static void write_file_header(TraceSink *s) {
     write_header(s->f, s->epoch_ns, s->mono_ns, s->seq);
-    s->file_bytes = TRACE_HEADER;
+    atomic_store_explicit(&s->file_bytes, TRACE_HEADER, memory_order_relaxed);
 }
 
 static void rotate_file(TraceSink *s) {
@@ -289,12 +293,16 @@ static void rotate_file(TraceSink *s) {
 static void write_record(TraceSink *s, const unsigned char *rec, uint32_t len) {
     if (!s->f)
         return;
-    if (s->file_bytes + len > s->file_size)
+    uint64_t used = atomic_load_explicit(&s->file_bytes, memory_order_relaxed);
+    if (used + len > s->file_size) {
         rotate_file(s);
+        /* 新文件的 header 已把计数重置过，必须重新读，不能沿用旧的 used。 */
+        used = atomic_load_explicit(&s->file_bytes, memory_order_relaxed);
+    }
     if (!s->f)
         return;
     fwrite(rec, 1, len, s->f);
-    s->file_bytes += len;
+    atomic_store_explicit(&s->file_bytes, used + len, memory_order_relaxed);
 }
 
 /* Append-only span ledger: never rotates, so B/E metadata outlives the ring. */
@@ -504,61 +512,49 @@ void trace_free(VM *vm) {
     tls_queue = NULL;
 }
 
-/* ---- TA→C external fn（静态宿主模块 trace）---- */
+/* ---- 薄入口：既有 cfunc 的肉身（§5.2）----
+ * 内省服务线程两样东西都没有 —— 没有 Proc（值在堆上要它才能分配）、没有
+ * 堆上的 HeapString（参数是 TA 值）⇒ 把「建 sink / 拨组 / 看状态」退化成
+ * 只吃 C 字符串与位掩码的入口，既有 cfunc 变成薄封装。 */
 
-static int selector_to_group(const char *s) {
-    if (!strcmp(s, "all"))
-        return TR_GROUP_ALL;
-    if (!strcmp(s, "sched"))
-        return TR_GROUP_SCHED;
-    if (!strcmp(s, "gc"))
-        return TR_GROUP_GC;
-    return 0; /* 业务事件名 / 未知名字由 TA 侧处理，C 层对业务词汇无知 */
-}
-
-static Val trace_set_sink_fn(VM *vm, Proc *p, Val *args, int nargs) {
-    (void)p;
-    (void)nargs;
-    if (!val_is_string(args[0]) || !val_is_int(args[1]) || !val_is_int(args[2]))
-        return val_int(-1);
-    HeapString *path = val_get_string(args[0]);
-    int count = (int)val_get_int(args[1]);
-    int64_t size = val_get_int(args[2]);
+int trace_sink_start(VM *vm, const char *dir, int count, int64_t size) {
+    if (!dir || !*dir)
+        return TRACE_SINK_ERR;
     if (count <= 0)
         count = TRACE_DEFAULT_COUNT;
     if (size <= 0)
         size = TRACE_DEFAULT_SIZE;
     if (count > 1024 || size > ((int64_t)1 << 30) ||
         size < TRACE_HEADER + TRACE_REC_HDR + TRACE_RUNTIME_PAYLOAD)
-        return val_int(-1);
-    if (mkdir(path->data, 0777) != 0 && errno != EEXIST)
-        return val_int(-1);
+        return TRACE_SINK_ERR;
+    if (mkdir(dir, 0777) != 0 && errno != EEXIST)
+        return TRACE_SINK_ERR;
     if (!vm->trace_queues_count)
-        return val_int(-1); /* vm_run 还没建 worker 队列 */
+        return TRACE_SINK_ERR; /* vm_run 还没建 worker 队列 */
 
     if (vm->trace_sink)
-        return val_int(-1); /* 一进程一次：替换 sink 与无锁 emit 无法安全并发 */
+        return TRACE_SINK_EXISTS; /* 一进程一次：替换 sink 与无锁 emit 无法安全并发 */
 
     TraceSink *s = calloc(1, sizeof(TraceSink));
     if (!s)
-        return val_int(-1);
-    s->dir = strndup(path->data, (size_t)path->len);
+        return TRACE_SINK_ERR;
+    s->dir = strdup(dir);
     if (!s->dir) {
         free(s);
-        return val_int(-1);
+        return TRACE_SINK_ERR;
     }
     size_t ledger_len = strlen(s->dir) + sizeof TRACE_LEDGER_NAME + 2;
     s->ledger_name = malloc(ledger_len);
     if (!s->ledger_name) {
         sink_free(s);
-        return val_int(-1);
+        return TRACE_SINK_ERR;
     }
     snprintf(s->ledger_name, ledger_len, "%s/%s", s->dir, TRACE_LEDGER_NAME);
     unlink(s->ledger_name);
     s->ledger = fopen(s->ledger_name, "ab");
     if (!s->ledger) {
         sink_free(s);
-        return val_int(-1);
+        return TRACE_SINK_ERR;
     }
     s->epoch_ns = real_ns();
     s->mono_ns = mono_ns();
@@ -576,18 +572,69 @@ static Val trace_set_sink_fn(VM *vm, Proc *p, Val *args, int nargs) {
     rotate_file(s);
     if (!s->f) {
         sink_free(s);
-        return val_int(-1);
+        return TRACE_SINK_ERR;
     }
     for (int i = 0; i < s->nqueues; i++)
         if (s->queues[i])
             atomic_store_explicit(&s->queues[i]->sink, s, memory_order_release);
     if (pthread_create(&s->writer, NULL, trace_writer, s) != 0) {
         sink_free(s);
-        return val_int(-1);
+        return TRACE_SINK_ERR;
     }
     s->writer_started = 1;
     vm->trace_sink = s;
-    return val_int(0);
+    return TRACE_SINK_OK;
+}
+
+int trace_groups_set(VM *vm, unsigned mask, int on) {
+    TraceSink *s = vm->trace_sink;
+    if (!s)
+        return -1; /* 没有 sink：无从拨 */
+    if (on)
+        atomic_fetch_or_explicit(&s->groups, mask, memory_order_relaxed);
+    else
+        atomic_fetch_and_explicit(&s->groups, ~mask, memory_order_relaxed);
+    return 0;
+}
+
+int trace_status_get(VM *vm, TraceStatus *out) {
+    TraceSink *s = vm->trace_sink;
+    if (!s)
+        return 0;
+    memset(out, 0, sizeof *out);
+    snprintf(out->dir, sizeof out->dir, "%s", s->dir);
+    out->groups = atomic_load_explicit(&s->groups, memory_order_relaxed);
+    out->dropped = atomic_load_explicit(&s->dropped, memory_order_relaxed);
+    out->bytes = atomic_load_explicit(&s->file_bytes, memory_order_relaxed);
+    return 1;
+}
+
+/* ---- TA→C external fn（静态宿主模块 trace）---- */
+
+int trace_group_lookup(const char *name, unsigned *mask) {
+    if (!strcmp(name, "all")) {
+        *mask = TRACE_GROUP_ALL;
+        return 1;
+    }
+    if (!strcmp(name, "sched")) {
+        *mask = TRACE_GROUP_SCHED;
+        return 1;
+    }
+    if (!strcmp(name, "gc")) {
+        *mask = TRACE_GROUP_GC;
+        return 1;
+    }
+    return 0; /* 业务事件名 / 未知名字：词表之外的都不认得 */
+}
+
+static Val trace_set_sink_fn(VM *vm, Proc *p, Val *args, int nargs) {
+    (void)p;
+    (void)nargs;
+    if (!val_is_string(args[0]) || !val_is_int(args[1]) || !val_is_int(args[2]))
+        return val_int(-1);
+    HeapString *path = val_get_string(args[0]);
+    int rc = trace_sink_start(vm, path->data, (int)val_get_int(args[1]), val_get_int(args[2]));
+    return val_int(rc == TRACE_SINK_OK ? 0 : -1);
 }
 
 static Val trace_enable_fn(VM *vm, Proc *p, Val *args, int nargs) {
@@ -601,14 +648,10 @@ static Val trace_enable_fn(VM *vm, Proc *p, Val *args, int nargs) {
         return val_int(0);
     memcpy(name, sel->data, (size_t)sel->len);
     name[sel->len] = 0;
-    int g = selector_to_group(name);
-    if (!g)
+    unsigned bit = 0;
+    if (!trace_group_lookup(name, &bit))
         return val_int(0); /* 业务名：TA 侧 gate，不是 C 的错 */
-    TraceSink *s = vm->trace_sink;
-    if (!s)
-        return val_int(-1);
-    atomic_fetch_or_explicit(&s->groups, (unsigned)g, memory_order_relaxed);
-    return val_int(0);
+    return val_int(trace_groups_set(vm, bit, 1) == 0 ? 0 : -1);
 }
 
 static Val trace_disable_fn(VM *vm, Proc *p, Val *args, int nargs) {
@@ -622,22 +665,15 @@ static Val trace_disable_fn(VM *vm, Proc *p, Val *args, int nargs) {
         return val_int(0);
     memcpy(name, sel->data, (size_t)sel->len);
     name[sel->len] = 0;
-    int g = selector_to_group(name);
-    if (!g)
+    unsigned bit = 0;
+    if (!trace_group_lookup(name, &bit))
         return val_int(0);
-    TraceSink *s = vm->trace_sink;
-    if (!s)
-        return val_int(-1);
-    atomic_fetch_and_explicit(&s->groups, ~(unsigned)g, memory_order_relaxed);
-    return val_int(0);
+    return val_int(trace_groups_set(vm, bit, 0) == 0 ? 0 : -1);
 }
 
 static Val trace_set_fn(VM *vm, Proc *p, Val *args, int nargs) {
     (void)p;
     (void)nargs;
-    TraceSink *s = vm->trace_sink;
-    if (!s)
-        return val_int(-1);
     unsigned groups = 0;
     Val selectors = args[0];
     while (val_is_pair(selectors)) {
@@ -648,12 +684,20 @@ static Val trace_set_fn(VM *vm, Proc *p, Val *args, int nargs) {
             if (sel->len < (int)sizeof name) {
                 memcpy(name, sel->data, (size_t)sel->len);
                 name[sel->len] = 0;
-                groups |= (unsigned)selector_to_group(name);
+                unsigned bit = 0;
+                if (trace_group_lookup(name, &bit))
+                    groups |= bit;
             }
         }
         selectors = val_get_cdr(selectors);
     }
-    atomic_store_explicit(&s->groups, groups, memory_order_relaxed);
+    /* 「设成这几组」不是「再开这几组」：先清全组再置位 —— 与原来的
+     * atomic_store(&s->groups, groups) 等价（包括空表/全未知名那种输入：
+     * 旧码会把组清空，这里也是）。没有 sink 时 groups_set 返回 -1。 */
+    if (trace_groups_set(vm, TRACE_GROUP_ALL, 0) != 0)
+        return val_int(-1);
+    if (groups)
+        trace_groups_set(vm, groups, 1);
     return val_int(0);
 }
 
@@ -668,9 +712,11 @@ static Val trace_is_enabled_fn(VM *vm, Proc *p, Val *args, int nargs) {
         return val_false();
     memcpy(name, sel->data, (size_t)sel->len);
     name[sel->len] = 0;
-    int g = selector_to_group(name);
+    unsigned bit = 0;
+    if (!trace_group_lookup(name, &bit))
+        return val_false();
     unsigned groups = atomic_load_explicit(&vm->trace_sink->groups, memory_order_relaxed);
-    return (g && (groups & (unsigned)g) == (unsigned)g) ? val_true() : val_false();
+    return (groups & bit) == bit ? val_true() : val_false();
 }
 
 static Val trace_dropped_fn(VM *vm, Proc *p, Val *args, int nargs) {
