@@ -3,14 +3,15 @@
  *
  * 定位（docs/inspect-design.md §5.1.1）：VM 只出「拿得到数据」的函数与一个
  * 收场钩子；线程、socket、协议、JSON 编解码、TA 值与全部命令都在本模块。
- * 首次 inspect.* 引用时宿主 dlopen 并调 vm_load_self，注册六个 cfunc：
+ * 首次 inspect.* 引用时宿主 dlopen 并调 vm_load_self，注册七个 cfunc：
  *   inspect.serve(fd)       接管已连接 fd（清 O_NONBLOCK），0 / -1
  *   inspect.serve_unix(path) 起 Unix socket 服务，0 / -1
  *   inspect.stop()           停服务线程并清理，永远 0（幂等）
  *   inspect.name(pid, s)    给 actor 起名（≤32 B，覆盖；无此 pid → -1）
  *   inspect.procs(off, lim) 槽下标分页枚举 pid → List(Int)（必须带页）
  *   inspect.proc_info(pid)  单个 actor 的元数据 alist；无此 pid → nil
- * 后三个把下面 proc.list / proc.info 用的同一批 VM 层快照函数变成 TA 值。
+ *   inspect.proc_stack(pid) 单个 actor 的调用栈 alist；无此 pid → nil
+ * 后四个把 proc.list / proc.info / proc.stack 用的同一批 VM 层快照函数变成 TA 值。
  * serve / serve_unix 成功时向 VM 登记收场钩子（ta.h 的 inspect_stop_hook）；
  * 进程退出时 main.c 与 vm_free 各调一次，本模块的 stop 幂等所以安全。
  *
@@ -745,11 +746,19 @@ static int inspect_method_proc_list(VM *vm, const char *params, int params_len, 
                                     const char **err);
 static int inspect_method_proc_info(VM *vm, const char *params, int params_len, InspectBuf *out,
                                     const char **err);
+static int inspect_method_proc_stack(VM *vm, const char *params, int params_len, InspectBuf *out,
+                                     const char **err);
+static int inspect_method_vm_dump(VM *vm, const char *params, int params_len, InspectBuf *out,
+                                  const char **err);
 
 /* proc.list 的分页口径（§5.5）：默认 100 行、上限 1000 行/页。上限存在的理由
  * 是锁：一页最多 1000 行 ⇒ 每行一次 p->mbox_lock 进出的上限也就是 1000。 */
 #define INSPECT_PAGE_DEFAULT 100
 #define INSPECT_PAGE_MAX 1000
+/* vm.dump 每行还要多走一次栈（两次进锁 + 至多 64 帧），页上限压到 100：
+ * 默认 20、上限 100（§5.5 的「vm.dump 带栈」那条）。 */
+#define INSPECT_DUMP_DEFAULT 20
+#define INSPECT_DUMP_MAX 100
 
 static const InspectMethod inspect_methods[] = {
     {"describe", "readonly", "{}", "命令表（协议握手 + 自描述）", inspect_method_describe, 0},
@@ -758,6 +767,12 @@ static const InspectMethod inspect_methods[] = {
      INSPECT_PAGE_MAX},
     {"proc.info", "readonly", "{\"pid\":\"int\"}",
      "单个 actor 的元数据全量（best-effort；pin 不到的字段回 null）", inspect_method_proc_info, 0},
+    {"proc.stack", "readonly", "{\"pid\":\"int\"}",
+     "单个 actor 的调用栈（best-effort；只有 pin 得住的状态给帧，其余 exact:false + 空帧）",
+     inspect_method_proc_stack, 0},
+    {"vm.dump", "readonly", "{\"offset\":\"int?\",\"limit\":\"int?\"}",
+     "分页列出 actor 并带各自的调用栈（best-effort，不是一致快照；limit 默认 20、上限 100）",
+     inspect_method_vm_dump, INSPECT_DUMP_MAX},
     {NULL, NULL, NULL, NULL, NULL, 0},
 };
 
@@ -887,11 +902,12 @@ static void ibuf_proc_extra_fields(InspectBuf *b, const ProcMeta *m) {
 
 /* 取一个分页命令的两个整数参数（offset / limit）。两者都是槽下标语义。
  * 出界一律夹住而不是报错（§5.5 只把「参数不是整数」算参数错）：limit 夹进
- * 1..INSPECT_PAGE_MAX（0/负数没有「什么都不返回」的用处），offset 夹到 >= 0。 */
-static int page_params(const char *params, int params_len, int64_t *off, int64_t *lim,
-                       const char **err) {
+ * 1..max_limit（0/负数没有「什么都不返回」的用处），offset 夹到 >= 0。
+ * 默认值与上限是每个命令自己的口径（proc.list 100/1000、vm.dump 20/100）。 */
+static int page_params(const char *params, int params_len, int def_limit, int max_limit,
+                       int64_t *off, int64_t *lim, const char **err) {
     *off = 0;
-    *lim = INSPECT_PAGE_DEFAULT;
+    *lim = def_limit;
     if (params_get_int(params, params_len, "offset", off) < 0) {
         *err = "offset must be an integer";
         return -32602;
@@ -906,19 +922,42 @@ static int page_params(const char *params, int params_len, int64_t *off, int64_t
         *off = 0x7fffffff;
     if (*lim < 1)
         *lim = 1;
-    if (*lim > INSPECT_PAGE_MAX)
-        *lim = INSPECT_PAGE_MAX;
+    if (*lim > max_limit)
+        *lim = max_limit;
     return 0;
 }
 
-static int inspect_method_proc_list(VM *vm, const char *params, int params_len, InspectBuf *out,
-                                    const char **err) {
-    int64_t off, lim;
-    int rc = page_params(params, params_len, &off, &lim, err);
-    if (rc != 0)
-        return rc;
+/* 帧名：图内名字表（vm_fn_name）在装载期写一次、运行期只读 ⇒ 解析不需要
+ * 锁，放在出锁之后做（§5.4 的「响应出锁再拼」）。名字表缺失（v1 镜像）就是
+ * NULL，退成 fn#<id>（与 prof.c 同款，不另造规则）。fallback 由调用方给缓冲。 */
+static const char *inspect_fn_name(const VM *vm, int fid, char *fallback, size_t cap) {
+    const char *nm = vm_fn_name(vm, fid);
+    if (nm)
+        return nm;
+    snprintf(fallback, cap, "fn#%d", fid);
+    return fallback;
+}
 
-    ibuf_puts(out, "{\"procs\":[");
+/* 栈帧数组（§5.5 的形状）：叶在前，depth 帧（≤ VM_PROC_STACK_MAX）。 */
+static void ibuf_frames(InspectBuf *b, const VM *vm, const ProcStack *st) {
+    ibuf_puts(b, ",\"frames\":[");
+    for (int i = 0; i < st->depth; i++) {
+        if (i > 0)
+            ibuf_put(b, ",", 1);
+        char fb[32];
+        const char *nm = inspect_fn_name(vm, st->frames[i], fb, sizeof fb);
+        ibuf_json_string(b, nm, (int)strlen(nm));
+    }
+    ibuf_put(b, "]", 1);
+}
+
+/* 一页的公共骨架（proc.list / vm.dump 共用同一份字段表）：扫槽 → 每行
+ * proc 元数据，want_stack 时再拼上 exact/frames（vm.dump）。行的字段表只有
+ * ibuf_proc_fields 那一份，不许在这里抄第二遍。
+ * *next_out 交给调用方写 next_offset；*stack_truncated = 这一页里有 actor 的
+ * 栈撞了 64 帧上限（vm.dump 的 truncated 口径之一）。返回 0 或 RPC 错误码。 */
+static int inspect_proc_page(VM *vm, InspectBuf *out, int64_t off, int64_t lim, int want_stack,
+                             int *next_out, int *stack_truncated, const char **err) {
     int cur = (int)off;
     int budget = (int)lim;
     int next = -1;
@@ -933,11 +972,27 @@ static int inspect_method_proc_list(VM *vm, const char *params, int params_len, 
              * 快照（§7-11），少一行比出一行假数据好。 */
             if (!vm_proc_meta(vm, pids[i], &m))
                 continue;
+            ProcStack st;
+            int have_st = 0;
+            if (want_stack) {
+                /* 快照函数自己取锁（§5.1.1 的分工）：lib 这边不碰锁。两个快照
+                 * 之间死透了 → 与上面 meta 跳行同口径。 */
+                if (!vm_proc_stack(vm, pids[i], &st))
+                    continue;
+                have_st = 1;
+                if (st.truncated)
+                    *stack_truncated = 1;
+            }
             if (!first)
                 ibuf_put(out, ",", 1);
             first = 0;
             ibuf_put(out, "{", 1);
             ibuf_proc_fields(out, &m);
+            if (have_st) {
+                ibuf_puts(out, ",\"exact\":");
+                ibuf_bool(out, st.exact);
+                ibuf_frames(out, vm, &st);
+            }
             ibuf_put(out, "}", 1);
         }
         budget -= n;
@@ -945,6 +1000,28 @@ static int inspect_method_proc_list(VM *vm, const char *params, int params_len, 
             break;
         cur = next;
     }
+    *next_out = next;
+    if (out->bad) {
+        *err = "out of memory";
+        return -32603;
+    }
+    return 0;
+}
+
+static int inspect_method_proc_list(VM *vm, const char *params, int params_len, InspectBuf *out,
+                                    const char **err) {
+    int64_t off, lim;
+    int rc =
+        page_params(params, params_len, INSPECT_PAGE_DEFAULT, INSPECT_PAGE_MAX, &off, &lim, err);
+    if (rc != 0)
+        return rc;
+
+    ibuf_puts(out, "{\"procs\":[");
+    int next = -1;
+    int stack_truncated = 0;
+    rc = inspect_proc_page(vm, out, off, lim, 0, &next, &stack_truncated, err);
+    if (rc != 0)
+        return rc;
     /* next_offset 是「下一条要扫的槽下标」，扫到底 = null（§5.5）：这样既不用
      * 为了 total 扫全表，也不假装是一致快照。 */
     ibuf_puts(out, "],\"next_offset\":");
@@ -952,9 +1029,76 @@ static int inspect_method_proc_list(VM *vm, const char *params, int params_len, 
         ibuf_puts(out, "null");
     else
         ibuf_long(out, next);
-    /* 分页本身不是截断（客户端拿 next_offset 续扫就行），所以恒 false ——
-     * 字段留着只是为了每个响应形状统一。 */
+    /* 分页本身不是截断（客户端拿 next_offset 续扫就行），proc.list 也不读栈，
+     * 所以恒 false —— 字段留着只是为了每个响应形状统一。 */
     ibuf_puts(out, ",\"truncated\":false}");
+    if (out->bad) {
+        *err = "out of memory";
+        return -32603;
+    }
+    return 0;
+}
+
+static int inspect_method_proc_stack(VM *vm, const char *params, int params_len, InspectBuf *out,
+                                     const char **err) {
+    int64_t pid = -1;
+    if (params_get_int(params, params_len, "pid", &pid) != 1) {
+        *err = "pid is required and must be an integer";
+        return -32602;
+    }
+    ProcStack st;
+    /* 槽为空才是 -32602（§7-2）；槽还在但 state 是 dead → 照常给 state + 栈。 */
+    if (pid < 0 || pid > 0x7fffffff || !vm_proc_stack(vm, (int)pid, &st)) {
+        *err = "no such pid";
+        return -32602;
+    }
+    ibuf_puts(out, "{\"pid\":");
+    ibuf_long(out, st.pid);
+    const char *s = proc_state_name(st.state);
+    ibuf_puts(out, ",\"state\":");
+    ibuf_json_string(out, s, (int)strlen(s));
+    /* exact:false（RUNNING / WAIT_IO / pin 复核失败）不是错误：帧就是空，
+     * state 给真值，客户端照 §5.3 的表知道这条栈不能信。 */
+    ibuf_puts(out, ",\"exact\":");
+    ibuf_bool(out, st.exact);
+    ibuf_puts(out, ",\"depth\":");
+    ibuf_long(out, st.depth);
+    ibuf_puts(out, ",\"truncated\":");
+    ibuf_bool(out, st.truncated);
+    ibuf_frames(out, vm, &st);
+    ibuf_put(out, "}", 1);
+    if (out->bad) {
+        *err = "out of memory";
+        return -32603;
+    }
+    return 0;
+}
+
+static int inspect_method_vm_dump(VM *vm, const char *params, int params_len, InspectBuf *out,
+                                  const char **err) {
+    int64_t off, lim;
+    int rc =
+        page_params(params, params_len, INSPECT_DUMP_DEFAULT, INSPECT_DUMP_MAX, &off, &lim, err);
+    if (rc != 0)
+        return rc;
+
+    ibuf_puts(out, "{\"procs\":[");
+    int next = -1;
+    int stack_truncated = 0;
+    rc = inspect_proc_page(vm, out, off, lim, 1, &next, &stack_truncated, err);
+    if (rc != 0)
+        return rc;
+    ibuf_puts(out, "],\"next_offset\":");
+    if (next < 0)
+        ibuf_puts(out, "null");
+    else
+        ibuf_long(out, next);
+    /* truncated 的口径（§7-11 + §6-8）：页没扫完（next_offset 非 null，与
+     * proc.list 的续页信号同一个）**或**这一页里有栈撞了 64 帧上限 —— 两种都
+     * 是「你看到的东西不全」，都不是错误。 */
+    ibuf_puts(out, ",\"truncated\":");
+    ibuf_bool(out, next >= 0 || stack_truncated);
+    ibuf_put(out, "}", 1);
     if (out->bad) {
         *err = "out of memory";
         return -32603;
@@ -1602,6 +1746,37 @@ static Val inspect_c_proc_info(VM *vm, Proc *p, Val *args, int nargs) {
     return acc;
 }
 
+/* 单个 actor 的栈 → alist（(key . value) 列表，形状同 proc_info）；无此 pid
+ * （槽为空）→ nil。frames 是 List(String)（叶在前、≤64 帧）；exact:false
+ * （RUNNING / WAIT_IO / pin 复核失败）时 frames = nil、depth = 0 —— 与 JSON
+ * 侧的空数组同一个意思。 */
+static Val inspect_c_proc_stack(VM *vm, Proc *p, Val *args, int nargs) {
+    if (nargs < 1 || !val_is_int(args[0]))
+        return val_nil();
+    int64_t pid = val_get_int(args[0]);
+    ProcStack st;
+    if (pid < 0 || pid > 0x7fffffff || !vm_proc_stack(vm, (int)pid, &st))
+        return val_nil();
+
+    Val frames = val_nil();
+    for (int i = st.depth - 1; i >= 0; i--) {
+        char fb[32];
+        const char *nm = inspect_fn_name(vm, st.frames[i], fb, sizeof fb);
+        frames = val_pair(p, val_string(p, nm, (int)strlen(nm)), frames);
+    }
+
+    /* 从尾往头 cons，所以这里的书写顺序就是 alist 的呈现顺序（pid 在最前）。 */
+    Val acc = val_nil();
+    acc = alist_push(p, acc, "frames", frames);
+    acc = alist_push(p, acc, "truncated", st.truncated ? val_true() : val_false());
+    acc = alist_push(p, acc, "depth", val_int(st.depth));
+    acc = alist_push(p, acc, "exact", st.exact ? val_true() : val_false());
+    acc = alist_push(p, acc, "state",
+                     val_symbol((uint32_t)vm_intern_symbol(vm, proc_state_name(st.state))));
+    acc = alist_push(p, acc, "pid", val_int(st.pid));
+    return acc;
+}
+
 static TaFunc inspect_funcs[] = {
     {"serve", inspect_c_serve, 1},
     {"serve_unix", inspect_c_serve_unix, 1},
@@ -1609,7 +1784,8 @@ static TaFunc inspect_funcs[] = {
     {"name", inspect_c_name, 2},
     {"procs", inspect_c_procs, 2},
     {"proc_info", inspect_c_proc_info, 1},
+    {"proc_stack", inspect_c_proc_stack, 1},
     {NULL, NULL, 0},
 };
 
-void vm_load_self(VM *vm) { vm_register_module(vm, "inspect", inspect_funcs, 6); }
+void vm_load_self(VM *vm) { vm_register_module(vm, "inspect", inspect_funcs, 7); }

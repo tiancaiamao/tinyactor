@@ -8,6 +8,9 @@
 # P1-T2 元数据面：proc.list / proc.info 的字段真值分布（wait_recv / wait_io /
 # running）、名字表、分页（131 个 actor）、三个原语的正例与编译期负例、以及
 # 「调度器被 ccall 卡住时仍能答」与「崩溃报告那一行带 actor 名」。
+# P1-T2b 栈面：proc.stack 的帧序/64 帧截断/exact 真值（parked 冻结栈、RUNNING
+# 与 WAIT_IO 只给元数据）、vm.dump 的分页与行形状、main 崩死后 DEAD actor 仍可
+# 读栈（场景 9）、24 actor churn 下的并发站桩，以及 proc_stack 的编译期负例。
 # 负例部分（spec L1-4）：错类型 / 多余参数必须被 tinyactor build 拒绝，输出含
 # E0001/E0002；欠元数是合法部分应用，不作负例。
 #
@@ -44,14 +47,18 @@ export TA_INSPECT_FIXTURE="$FIXTURE"
 export TA_INSPECT_SOCK="$WORK/i.sock"
 
 log="$WORK/driver.log"
-run_with_timeout 60 "$PROJECT_DIR/tinyactor" run "$SCRIPT_DIR/inspect/driver.ta" >"$log" 2>&1
+# 用例起步就要起 20+ 个 fixture 子进程（stack-stuck / stack-dead 还要等 flock
+# 冻池），但都不是慢在计算上：默认给 180s，本机紧时用 TA_INSPECT_TIMEOUT 抬。
+run_with_timeout "${TA_INSPECT_TIMEOUT:-180}" "$PROJECT_DIR/tinyactor" run "$SCRIPT_DIR/inspect/driver.ta" >"$log" 2>&1
 status=$?
 
 cases="describe-shape unknown-method params-error garbage-line half-packet stop-eof
        exit-without-stop serve-twice serve-fd busy-reject proc-meta proc-paging
-       proc-prims proc-stuck reject-serve-unix-type reject-stop-arg
-       reject-serve-unix-arity reject-inspect-name-type reject-inspect-procs-type
-       reject-inspect-proc-info-type reject-inspect-name-arity crash-name"
+       proc-prims proc-stuck proc-stack vm-dump stack-dead stack-churn
+       reject-serve-unix-type reject-stop-arg reject-serve-unix-arity
+       reject-inspect-name-type reject-inspect-procs-type
+       reject-inspect-proc-info-type reject-inspect-name-arity
+       reject-inspect-proc-stack-type crash-name"
 missing=""
 # 编译期负例（spec L1-4）：build 必须失败且诊断含 E0001/E0002。
 for pair in bad-serve-unix-type:reject-serve-unix-type \
@@ -60,6 +67,7 @@ for pair in bad-serve-unix-type:reject-serve-unix-type \
             bad-inspect-name-type:reject-inspect-name-type \
             bad-inspect-procs-type:reject-inspect-procs-type \
             bad-inspect-proc-info-type:reject-inspect-proc-info-type \
+            bad-inspect-proc-stack-type:reject-inspect-proc-stack-type \
             bad-inspect-name-arity:reject-inspect-name-arity; do
   f="${pair%%:*}"
   label="${pair#*:}"
@@ -92,7 +100,7 @@ reports="$(sanitizer_reports "$log")"
 if [ "$status" -eq 0 ] && [ -z "$missing" ] && ! grep -qF "FAIL - " "$log" && [ -z "$reports" ]; then
   # 每个用例一行 PASS（driver 的输出本身就是这个形状，缺一条上面已判失败）。
   grep -F "PASS - " "$log"
-  echo -e "${GREEN}✅ PASS${NC} (inspect: 22 cases, protocol + lifecycle + metadata + compile-reject)"
+  echo -e "${GREEN}✅ PASS${NC} (inspect: 27 cases, protocol + lifecycle + metadata + stack + compile-reject)"
   PASSED=$((PASSED + 1))
 else
   echo -e "${RED}❌ FAIL${NC} (exit $status, missing:${missing:- none}, sanitizer: $([ -n "$reports" ] && echo yes || echo none))"

@@ -7,7 +7,8 @@
 //
 // 用例：describe-shape / unknown-method / params-error / garbage-line /
 //       half-packet / stop-eof / exit-without-stop / serve-twice / serve-fd /
-//       busy-reject / proc-meta / proc-paging / proc-prims / proc-stuck
+//       busy-reject / proc-meta / proc-paging / proc-prims / proc-stuck /
+//       proc-stack / vm-dump / stack-dead / stack-churn
 //（crash-name 由 run_inspect_tests.sh 在日志里 grep，见那边的注释）
 
 import "tinyactor:lib/file"
@@ -228,6 +229,31 @@ fn err_with_null_id(resp, code) {
     && has_error_message(resp)
 }
 
+fn method_named(methods, name : String, i : Int, n : Int) -> json.Json {
+  if i >= n {
+    json.parse("null")
+  } else {
+    let m = elem_at(methods, i)
+    if str.eq(str_field(m, "name"), name) {
+      m
+    } else {
+      method_named(methods, name, i + 1, n)
+    }
+  }
+}
+
+fn method_at(methods, name : String) -> json.Json {
+  method_named(methods, name, 0, size_of(methods))
+}
+
+// 方法表一行的必填项；P1 整个面都是只读（side 一律 readonly）。
+fn method_ok(m) -> Bool {
+  str.length(str_field(m, "name")) > 0
+    && str.eq(str_field(m, "side"), "readonly")
+    && json.is_object(field_of(m, "params"))
+    && str.length(str_field(m, "summary")) > 0
+}
+
 fn describe_shape(resp) {
   let res = field_of(resp, "result")
   let methods = field_of(res, "methods")
@@ -238,11 +264,21 @@ fn describe_shape(resp) {
     && str.length(str_field(res, "version")) > 0
     && num_field(res, "pid") > 0
     && num_field(res, "workers") >= 1
-    && size_of(methods) >= 1
+    && size_of(methods) >= 5
     && str.eq(str_field(m0, "name"), "describe")
     && str.eq(str_field(m0, "side"), "readonly")
     && json.is_object(field_of(m0, "params"))
     && str.length(str_field(m0, "summary")) > 0
+    // P1-T2b：四条数据面方法都得在表里（各自带 params/summary），max_limit 只
+    // 给分页的两条（proc.list 1000、vm.dump 100）；按 pid 取的两条没有上限。
+    && method_ok(method_at(methods, "proc.list"))
+    && num_field(method_at(methods, "proc.list"), "max_limit") == 1000
+    && method_ok(method_at(methods, "proc.info"))
+    && !has_key(method_at(methods, "proc.info"), "max_limit")
+    && method_ok(method_at(methods, "proc.stack"))
+    && !has_key(method_at(methods, "proc.stack"), "max_limit")
+    && method_ok(method_at(methods, "vm.dump"))
+    && num_field(method_at(methods, "vm.dump"), "max_limit") == 100
 }
 
 fn describe_ok(resp, id) {
@@ -813,6 +849,426 @@ fn case_stuck(base) {
   }
 }
 
+// ---- P1-T2b：proc.stack / vm.dump / 栈 pin ----
+
+fn ask_stack(c : Int, id : Int, pid : Int) -> json.Json {
+  ask(c, id, "proc.stack", "{\"pid\":" <> str.from_int(pid) <> "}")
+}
+
+fn ask_dump(c : Int, id : Int, off : Int, lim : Int) -> json.Json {
+  ask(c, id, "vm.dump",
+    "{\"offset\":" <> str.from_int(off) <> ",\"limit\":" <> str.from_int(lim) <> "}")
+}
+
+fn frame_str(r, i : Int) -> String {
+  match elem_at(field_of(r, "frames"), i) {
+    v when json.is_string(v) -> json.string_value(v)
+    _ -> "<nonstr>"
+  }
+}
+
+// proc.stack 结果的通用形状：字段齐（不带 wait_fd/watchers）、frames 是深度一致
+// 的字符串数组、exact 与空栈配对（冻结现场至少一帧，没现场就 0 帧）、深度不超
+// 过 VM 的 64 帧上限、truncated 只在撞了上限时才出现。
+fn stack_shape_ok(r) -> Bool {
+  json.is_object(r)
+    && has_key(r, "pid") && has_key(r, "state") && has_key(r, "exact")
+    && has_key(r, "depth") && has_key(r, "truncated") && has_key(r, "frames")
+    && !has_key(r, "wait_fd") && !has_key(r, "watchers")
+    && json.is_array(field_of(r, "frames"))
+    && num_field(r, "depth") == size_of(field_of(r, "frames"))
+    && num_field(r, "depth") >= 0 && num_field(r, "depth") <= 64
+    && str.length(str_field(r, "state")) > 0
+    && (bool_is(r, "truncated", true) || bool_is(r, "truncated", false))
+    && (!bool_is(r, "truncated", true) || num_field(r, "depth") == 64)
+    && ((bool_is(r, "exact", true) && num_field(r, "depth") >= 1)
+      || (bool_is(r, "exact", false) && num_field(r, "depth") == 0))
+}
+
+fn frames_str_ok(r, i : Int, n : Int) -> Bool {
+  if i >= n {
+    true
+  } else {
+    str.length(frame_str(r, i)) > 0 && frames_str_ok(r, i + 1, n)
+  }
+}
+
+fn frames_contain(r, name : String, i : Int, n : Int) -> Bool {
+  if i >= n {
+    false
+  } else if str.eq(frame_str(r, i), name) {
+    true
+  } else {
+    frames_contain(r, name, i + 1, n)
+  }
+}
+
+fn frames_have_lambda(r, i : Int, n : Int) -> Bool {
+  if i >= n {
+    false
+  } else if str.index_of(frame_str(r, i), ">lambda#") >= 0 {
+    true
+  } else {
+    frames_have_lambda(r, i + 1, n)
+  }
+}
+
+// stack 模式（fixture 在打 READY 前把六种现场都等到位，不跟调度竞速）。
+fn case_stack(base) {
+  match start("stack", base <> "-S") {
+    Fixture(p, out, sock, ready) -> {
+      let c = connect_retry(sock, 500)
+      let procs = procs_of(ask_list(c, 100, 0, 100))
+      let n = size_of(procs)
+      let p_sel = pid_by_name(procs, "select")
+      let p_chain = pid_by_name(procs, "chain")
+      let p_deep = pid_by_name(procs, "deep")
+      let p_waiter = pid_by_name(procs, "waiter")
+      let p_spin = pid_by_name(procs, "spin")
+      let p_stuck = pid_by_name(procs, "stuck")
+
+      // 1) 命名链（非尾调用）：叶帧具名在最前、中间帧在次、父帧是
+      //    `父>lambda#N` 形式（lambda 体里的非尾调用留帧）。
+      let r_chain = result_of(ask_stack(c, 110, p_chain))
+      let chain_ok = stack_shape_ok(r_chain)
+        && str.eq(str_field(r_chain, "state"), "wait_recv")
+        && bool_is(r_chain, "exact", true)
+        && bool_is(r_chain, "truncated", false)
+        && num_field(r_chain, "depth") == 3
+        && str.eq(frame_str(r_chain, 0), "park_leaf")
+        && str.eq(frame_str(r_chain, 1), "stack_mid")
+        && str.index_of(frame_str(r_chain, 2), "run_stack>lambda#") == 0
+
+      // 2) 选择性接收：邮箱里留着不匹配的 'other（mbox_count == 1）没被取走；
+      //    连采两次现场必须一致，而且消息还在（读栈只拿锁，不动邮箱）。
+      let s_sel1 = ask_stack(c, 111, p_sel)
+      let s_sel2 = ask_stack(c, 112, p_sel)
+      let r_sel = result_of(s_sel1)
+      let info_sel = result_of(ask_info(c, 113, p_sel))
+      let sel_ok = stack_shape_ok(r_sel)
+        && str.eq(str_field(r_sel, "state"), "wait_recv")
+        && bool_is(r_sel, "exact", true)
+        && bool_is(r_sel, "truncated", false)
+        && num_field(r_sel, "depth") >= 2
+        && str.index_of(frame_str(r_sel, 0), "select_loop>lambda#") == 0
+        && frames_contain(r_sel, "select_loop", 0, num_field(r_sel, "depth"))
+        && frames_have_lambda(r_sel, 0, num_field(r_sel, "depth"))
+        && frames_str_ok(r_sel, 0, num_field(r_sel, "depth"))
+        && json.write(result_of(s_sel1)) == json.write(result_of(s_sel2))
+        && num_field(info_sel, "mbox_count") == 1
+
+      // 3) 深递归：撞 64 帧上限 ⇒ depth == 64、truncated:true；现场确实冻结所以
+      //    exact:true（truncated 说的是「帧被截了」，不是「现场不可信」）。
+      let r_deep = result_of(ask_stack(c, 114, p_deep))
+      let deep_ok = stack_shape_ok(r_deep)
+        && str.eq(str_field(r_deep, "state"), "wait_recv")
+        && bool_is(r_deep, "exact", true)
+        && bool_is(r_deep, "truncated", true)
+        && num_field(r_deep, "depth") == 64
+        && str.eq(frame_str(r_deep, 0), "deep_park")
+        && frames_str_ok(r_deep, 0, 64)
+
+      // 4) WAIT_IO：只给元数据（state + exact:false + 空帧），wait_fd 留在
+      //    proc.info 里、不进栈结果。
+      let r_io = result_of(ask_stack(c, 115, p_waiter))
+      let info_io = result_of(ask_info(c, 116, p_waiter))
+      let io_ok = stack_shape_ok(r_io)
+        && str.eq(str_field(r_io, "state"), "wait_io")
+        && bool_is(r_io, "exact", false)
+        && bool_is(r_io, "truncated", false)
+        && num_field(r_io, "depth") == 0
+        && int_at(info_io, "wait_fd")
+
+      // 5) RUNNING（自旋 / 卡在 ccall 里）：exact:false + 空帧，连采两次一致，
+      //    且不许把服务线程卡住（ccall 那条的 claimed 必须为真才是真现场）。
+      let s_spin1 = ask_stack(c, 117, p_spin)
+      let s_spin2 = ask_stack(c, 118, p_spin)
+      let r_spin = result_of(s_spin1)
+      let s_stuck1 = ask_stack(c, 119, p_stuck)
+      let s_stuck2 = ask_stack(c, 120, p_stuck)
+      let r_stuck = result_of(s_stuck1)
+      let info_stuck = result_of(ask_info(c, 121, p_stuck))
+      let running_ok = stack_shape_ok(r_spin) && stack_shape_ok(r_stuck)
+        && str.eq(str_field(r_spin, "state"), "running")
+        && bool_is(r_spin, "exact", false) && num_field(r_spin, "depth") == 0
+        && str.eq(str_field(r_stuck, "state"), "running")
+        && bool_is(r_stuck, "exact", false) && num_field(r_stuck, "depth") == 0
+        && str.eq(str_field(info_stuck, "state"), "running")
+        && bool_is(info_stuck, "claimed", true)
+        && json.write(r_spin) == json.write(result_of(s_spin2))
+        && json.write(r_stuck) == json.write(result_of(s_stuck2))
+
+      // 6) 空槽 / 参数错：-32602，同 proc.info 的口径。
+      let e_empty = ask_stack(c, 122, 999)
+      let e_nopid = ask(c, 123, "proc.stack", "{}")
+      let e_str = ask(c, 124, "proc.stack", "{\"pid\":\"x\"}")
+
+      // stack 模式留了自旋 actor：worker 不可能干净 join，直接砍树（同 proc-meta）。
+      let _ = process.kill_tree(p, 9)
+      let code = process.wait(p)
+      let _ = net.close(c)
+      let ok = str.eq(token_str(ready, 0), "READY") && token_int(ready, 1) >= 0
+        && n >= 7 && p_chain >= 1 && p_deep >= 1
+        && chain_ok && sel_ok && deep_ok && io_ok && running_ok
+        && err_with_id(e_empty, 122, -32602)
+        && err_with_id(e_nopid, 123, -32602)
+        && err_with_id(e_str, 124, -32602)
+      finish_case("proc-stack", ok,
+        "ready=" <> ready <> " n=" <> str.from_int(n)
+          <> " chain=" <> json.write(r_chain) <> " sel=" <> json.write(r_sel)
+          <> " deep=" <> json.write(r_deep) <> " io=" <> json.write(r_io)
+          <> " spin=" <> json.write(r_spin) <> " stuck=" <> json.write(r_stuck)
+          <> " empty=" <> json.write(e_empty) <> " nopid=" <> json.write(e_nopid)
+          <> " str=" <> json.write(e_str) <> " code=" <> str.from_int(code))
+    }
+  }
+}
+
+// vm.dump 的一行 = proc.list 的 8 个字段 + exact/frames（不带 wait_fd/watchers）。
+fn dump_row_ok(row) -> Bool {
+  let frames = field_of(row, "frames")
+  row_shape_ok(row)
+    && has_key(row, "exact") && has_key(row, "frames")
+    && json.is_bool(field_of(row, "exact"))
+    && json.is_array(frames)
+    && size_of(frames) <= 64
+    && (if bool_is(row, "exact", true) {
+      size_of(frames) >= 1
+    } else {
+      size_of(frames) == 0
+    })
+}
+
+fn dump_rows_ok(procs, i : Int, n : Int) -> Bool {
+  if i >= n {
+    true
+  } else {
+    dump_row_ok(elem_at(procs, i)) && dump_rows_ok(procs, i + 1, n)
+  }
+}
+
+// many 模式：131 个槽（0 = 等 stdin 的 main，1..130 = drain_forever 挂起）。
+fn case_dump(base) {
+  match start("many", base <> "-D") {
+    Fixture(p, out, sock, ready) -> {
+      let c = connect_retry(sock, 500)
+      // 缺省 limit = 20：131 行扫不完 ⇒ next_offset:20、truncated:true。
+      let d0 = ask(c, 200, "vm.dump", "{}")
+      let r0 = result_of(d0)
+      // 显式小页 3 行：行形状 + exact/frames 真值。
+      let r1 = result_of(ask_dump(c, 201, 0, 3))
+      // limit 超上限 100 是「夹」不是报错。
+      let r2 = result_of(ask_dump(c, 202, 0, 5000))
+      // 末页：offset 100 limit 50 ⇒ 31 行、next_offset:null、truncated:false。
+      let r3 = result_of(ask_dump(c, 204, 100, 50))
+      let r4 = result_of(ask_dump(c, 205, 1000, 10))
+      // 出界一律夹住：负 offset → 0、limit < 1 → 1（§5.5 只把「不是整数」算错）。
+      let r_neg = result_of(ask_dump(c, 211, -1, 10))
+      let r_limneg = result_of(ask_dump(c, 212, 0, -1))
+      // next_offset 必须与 proc.list 同参数逐点一致（同一套页游标）。
+      let l_20 = result_of(ask_list(c, 206, 0, 20))
+      let l_100 = result_of(ask_list(c, 207, 0, 100))
+      let l_tail = result_of(ask_list(c, 208, 100, 50))
+      let l_end = result_of(ask_list(c, 209, 1000, 10))
+      let l_all = result_of(ask_list(c, 213, 0, 100))
+      // 参数错：只有「不是整数」才是 -32602。
+      let e_str = ask(c, 210, "vm.dump", "{\"limit\":\"x\"}")
+      let e_off = ask(c, 214, "vm.dump", "{\"offset\":[]}")
+      let code = finish_child(p, c)
+
+      let rows0 = field_of(r0, "procs")
+      let rows1 = field_of(r1, "procs")
+      let rows2 = field_of(r2, "procs")
+      let rows3 = field_of(r3, "procs")
+      let ok = str.eq(ready, "READY")
+        && json.is_null(field_of(d0, "error"))
+        // 缺省 20 行
+        && size_of(rows0) == 20
+        && num_field(r0, "next_offset") == 20
+        && bool_is(r0, "truncated", true)
+        && dump_rows_ok(rows0, 0, 20)
+        // 第 1 行是 main：wait_io ⇒ exact:false + 空帧；第 2 行起是 drain_forever
+        // 挂起 ⇒ exact:true + 一帧具名。
+        && size_of(rows1) == 3
+        && num_field(r1, "next_offset") == 3
+        && bool_is(r1, "truncated", true)
+        && dump_rows_ok(rows1, 0, 3)
+        && str.eq(str_field(elem_at(rows1, 0), "state"), "wait_io")
+        && bool_is(elem_at(rows1, 0), "exact", false)
+        && bool_is(elem_at(rows1, 1), "exact", true)
+        && size_of(field_of(elem_at(rows1, 1), "frames")) == 1
+        && str.eq(frame_str(elem_at(rows1, 1), 0), "drain_forever")
+        // limit 夹到 100
+        && size_of(rows2) == 100
+        && num_field(r2, "next_offset") == 100
+        && bool_is(r2, "truncated", true)
+        && dump_rows_ok(rows2, 0, 100)
+        // 末页：翻到底 ⇒ next_offset:null、truncated:false
+        && size_of(rows3) == 31
+        && null_at(r3, "next_offset")
+        && bool_is(r3, "truncated", false)
+        && num_field(elem_at(rows3, 0), "pid") == 100
+        && num_field(elem_at(rows3, 30), "pid") == 130
+        && dump_rows_ok(rows3, 0, 31)
+        && size_of(field_of(r4, "procs")) == 0
+        && null_at(r4, "next_offset")
+        && bool_is(r4, "truncated", false)
+        // 与 proc.list 同一套游标 + 同一页序
+        && num_field(r0, "next_offset") == num_field(l_20, "next_offset")
+        && num_field(r2, "next_offset") == num_field(l_100, "next_offset")
+        && null_at(r3, "next_offset") && null_at(l_tail, "next_offset")
+        && null_at(r4, "next_offset") && null_at(l_end, "next_offset")
+        && num_field(elem_at(rows2, 99), "pid")
+          == num_field(elem_at(field_of(l_all, "procs"), 99), "pid")
+        // 负 offset 夹到 0（同一页头），limit < 1 夹到 1
+        && size_of(field_of(r_neg, "procs")) == 10
+        && num_field(r_neg, "next_offset") == 10
+        && num_field(elem_at(field_of(r_neg, "procs"), 0), "pid") == 0
+        && size_of(field_of(r_limneg, "procs")) == 1
+        && num_field(r_limneg, "next_offset") == 1
+        && err_with_id(e_str, 210, -32602)
+        && err_with_id(e_off, 214, -32602)
+        && code == 0
+      finish_case("vm-dump", ok,
+        "ready=" <> ready <> " d0=" <> str.from_int(size_of(rows0))
+          <> "/" <> str.from_int(num_field(r0, "next_offset"))
+          <> " r1=" <> json.write(r1) <> " r2=" <> str.from_int(size_of(rows2))
+          <> " r3=" <> str.from_int(size_of(rows3)) <> "/" <> str.from_int(num_field(r3, "next_offset"))
+          <> " r4=" <> str.from_int(size_of(field_of(r4, "procs")))
+          <> " l20=" <> str.from_int(num_field(l_20, "next_offset"))
+          <> " neg=" <> str.from_int(size_of(field_of(r_neg, "procs")))
+          <> " limneg=" <> str.from_int(size_of(field_of(r_limneg, "procs")))
+          <> " e_str=" <> json.write(e_str) <> " e_off=" <> json.write(e_off)
+          <> " code=" <> str.from_int(code))
+    }
+  }
+}
+
+// 场景 9：main 崩死后被批量标 DEAD 的 parked actor，槽还在、栈还读得到。
+fn dead_pair(procs) -> Bool {
+  let n = size_of(procs)
+  let a = row_by_name(procs, "dchain", 0, n)
+  let b = row_by_name(procs, "ddeep", 0, n)
+  str.eq(str_field(a, "state"), "dead") && str.eq(str_field(b, "state"), "dead")
+}
+
+fn wait_dead(c : Int, tries : Int, id : Int) -> json.Json {
+  let rows = ask_list(c, id, 0, 100)
+  if dead_pair(procs_of(rows)) {
+    rows
+  } else if tries <= 0 {
+    rows
+  } else {
+    let _ = time.sleep(50)
+    wait_dead(c, tries - 1, id + 1)
+  }
+}
+
+fn case_dead(base) {
+  match start("stack-dead", base <> "-X") {
+    Fixture(p, out, sock, ready) -> {
+      let c = connect_retry(sock, 500)
+      // main 一崩，proc_die 就在 procs_lock 下把两条 parked 标 DEAD（既没清槽、
+      // 也没放 mem）；64 个 blocker 咬住整个池子，所以 vm->stop 不置位、服务线程
+      // 照旧答 proc.list / proc.stack / vm.dump（否则除 describe 都回 -32002）。
+      let rows = wait_dead(c, 60, 600)
+      let procs = procs_of(rows)
+      let n = size_of(procs)
+      let p_chain = pid_by_name(procs, "dchain")
+      let p_deep = pid_by_name(procs, "ddeep")
+      let r_chain = result_of(ask_stack(c, 700, p_chain))
+      let r_deep = result_of(ask_stack(c, 701, p_deep))
+      let info_chain = result_of(ask_info(c, 702, p_chain))
+      // 同一页 vm.dump 里 dead 行也要带真栈。
+      let dres = result_of(ask_dump(c, 703, 0, 100))
+      let drow = row_by_name(field_of(dres, "procs"), "dchain", 0, 100)
+      let stuck_rows = count_stuck_rows(procs, 0, n, 0)
+      let _ = process.kill_tree(p, 9)
+      let code = process.wait(p)
+      let _ = net.close(c)
+      let chain_ok = stack_shape_ok(r_chain)
+        && str.eq(str_field(r_chain, "state"), "dead")
+        && bool_is(r_chain, "exact", true)
+        && bool_is(r_chain, "truncated", false)
+        && num_field(r_chain, "depth") == 3
+        && str.eq(frame_str(r_chain, 0), "park_leaf")
+        && str.eq(frame_str(r_chain, 1), "stack_mid")
+        && str.index_of(frame_str(r_chain, 2), "run_stack_dead>lambda#") == 0
+      let deep_ok = stack_shape_ok(r_deep)
+        && str.eq(str_field(r_deep, "state"), "dead")
+        && bool_is(r_deep, "exact", true)
+        && bool_is(r_deep, "truncated", true)
+        && num_field(r_deep, "depth") == 64
+        && str.eq(frame_str(r_deep, 0), "deep_park")
+      let ok = str.eq(ready, "READY") && p_chain >= 1 && p_deep >= 1
+        && dead_pair(procs)
+        && str.eq(str_field(info_chain, "state"), "dead")
+        && chain_ok && deep_ok
+        && dump_row_ok(drow)
+        && str.eq(str_field(drow, "state"), "dead")
+        && bool_is(drow, "exact", true)
+        && size_of(field_of(drow, "frames")) == 3
+        // 池子确实被 blocker 咬住（这是 vm->stop 不置位的前提，不是巧合）。
+        && stuck_rows >= 1
+      finish_case("stack-dead", ok,
+        "ready=" <> ready <> " chain=" <> json.write(r_chain)
+          <> " deep=" <> json.write(r_deep) <> " info=" <> json.write(info_chain)
+          <> " drow=" <> json.write(drow) <> " stuck=" <> str.from_int(stuck_rows)
+          <> " code=" <> str.from_int(code))
+    }
+  }
+}
+
+// 并发 churn：24 个 actor 每 1ms 醒一次再挂，同时不停问 proc.stack / vm.dump。
+// churn 中可能正好抓到运行态或降级，所以只查不变量（形状 + exact 与空栈配对
+// + 深度一致），不查某个具体 state。
+fn churn_stack_scan(c : Int, procs, i : Int, n : Int, id : Int, acc : Int) -> Int {
+  if i >= n {
+    acc
+  } else {
+    let pid = num_field(elem_at(procs, i), "pid")
+    let r = ask_stack(c, id, pid)
+    let bad = if json.is_null(field_of(r, "error")) && stack_shape_ok(result_of(r)) { 0 } else { 1 }
+    churn_stack_scan(c, procs, i + 1, n, id + 1, acc + bad)
+  }
+}
+
+fn churn_dump_ok(procs, want : Int) -> Bool {
+  json.is_array(procs) && size_of(procs) == want && dump_rows_ok(procs, 0, want)
+}
+
+fn churn_rounds(c : Int, procs, round : Int, rounds : Int, id : Int, acc : Int) -> Int {
+  if round >= rounds {
+    acc
+  } else {
+    let n = size_of(procs)
+    let bad = churn_stack_scan(c, procs, 0, n, id, 0)
+    let lim = 10 + (round % 25)
+    let d = ask_dump(c, id + 500, 0, lim)
+    let dbad = if json.is_null(field_of(d, "error")) && churn_dump_ok(procs_of(d), lim) { 0 } else { 1 }
+    churn_rounds(c, procs, round + 1, rounds, id + 200, acc + bad + dbad)
+  }
+}
+
+fn case_churn(base) {
+  match start("churn", base <> "-C") {
+    Fixture(p, out, sock, ready) -> {
+      let c = connect_retry(sock, 500)
+      let procs = procs_of(ask_list(c, 100, 0, 100))
+      let n = size_of(procs)
+      // 10 轮 × (25 次 proc.stack + 1 次 vm.dump) 压在 churn 窗口上。
+      let bad = churn_rounds(c, procs, 0, 10, 1000, 0)
+      let after = procs_of(ask_list(c, 9000, 0, 100))
+      let code = finish_child(p, c)
+      let ok = str.eq(ready, "READY") && n == 25 && bad == 0
+        && size_of(after) == 25 && code == 0
+      finish_case("stack-churn", ok,
+        "n=" <> str.from_int(n) <> " bad=" <> str.from_int(bad)
+          <> " after=" <> str.from_int(size_of(after)) <> " code=" <> str.from_int(code))
+    }
+  }
+}
+
 fn main() {
   let base = env_or("TA_INSPECT_SOCK")
   let total =
@@ -830,6 +1286,10 @@ fn main() {
     + case_paging(base)
     + case_prims(base)
     + case_stuck(base)
+    + case_stack(base)
+    + case_dump(base)
+    + case_dead(base)
+    + case_churn(base)
   if total == 0 {
     print("ALL PASS")
   } else {

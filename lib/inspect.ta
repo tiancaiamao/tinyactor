@@ -24,9 +24,15 @@ external fn inspect.stop() -> Int
 //   procs(off, lim) -> List(Int)  槽下标分页枚举 pid；lim 夹进 1..1000
 //                              （必须带页：全量 cons 出来会把调用者打成 'oom）
 //   proc_info(pid) -> a        单个 actor 的元数据 alist；无此 pid → nil
+//   proc_stack(pid) -> a       单个 actor 的调用栈 alist：exact / depth /
+//                              truncated / state / frames（List(String)，叶在前，
+//                              ≤64 帧）；无此 pid → nil。只有 pin 得住的状态
+//                              （wait_recv / dead）exact 为 true，其余 exact:false
+//                              且 frames 是 nil（设计 §5.3 的表，不是错误）
 //
 // pid 是 Int（不是 Pid）：本模块是调试面，只吃裸下标。要拿到 pid，用
 // procs；要自己的 pid，spawn 时自己记。
 external fn inspect.name(pid : Int, s : String) -> Int
 external fn inspect.procs(offset : Int, limit : Int) -> a
 external fn inspect.proc_info(pid : Int) -> a
+external fn inspect.proc_stack(pid : Int) -> a

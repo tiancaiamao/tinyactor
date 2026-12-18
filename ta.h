@@ -33,7 +33,7 @@
  * 的产物由不同工具在不同时间生成（cc 编 .so，TA 编译器出 .tabc），陈旧与否
  * 也不同步，所以不共用一个计数器：加一条 opcode 会同时撞两把（指令集变了，
  * 图像编码也变了），改一个模块可见的结构体只撞这把。 */
-#define TA_ABI_VERSION 7
+#define TA_ABI_VERSION 8
 
 __attribute__((weak)) int ta_abi_version(void) { return TA_ABI_VERSION; }
 
@@ -276,6 +276,21 @@ typedef struct {
     int watchers_truncated;   /* 真实 watcher 数超过上限 → 1 */
     int watchers[VM_PROC_WATCHERS_MAX];
 } ProcMeta;
+
+/* 单个 actor 的栈快照（§5.3/§5.4）。与 ProcMeta 同款：调用方拿到的是普通 C
+ * 数据，锁已经在 VM 层取完了。frames 存的是图内 fn_id、不是名字 ——
+ * fn_names/fn_names_count 只在装载期（install_frame_hooks，线程起来之前）写
+ * 一次，运行期只读，所以 vm_fn_name 不需要锁、名字解析放在出锁之后做。
+ * frames[0] = 叶帧（停住的那个函数），帧序与 vm_walk_stack 一致。 */
+#define VM_PROC_STACK_MAX 64
+typedef struct {
+    int pid;
+    int state;     /* ProcState；exact=0 时也给真值 */
+    int exact;     /* 1 = 按 §5.3 的 pin 规则站得住的真栈；0 = 没读栈 */
+    int depth;     /* frames 里的有效帧数（≤ VM_PROC_STACK_MAX；exact=0 → 0） */
+    int truncated; /* 真实栈深超过上限 ⇒ 1（depth 封在 64） */
+    int frames[VM_PROC_STACK_MAX];
+} ProcStack;
 
 /* The C-callback arena (issue #160): the bump allocator a running C module's
  * allocations land in while the GC gate is closed, so the managed heap stays
@@ -966,6 +981,14 @@ int vm_proc_scan(VM *vm, int offset, int max, int *out_pids, int *out_next);
 /* 单个 actor 的元数据快照（字段可读性照 §5.5 的表，越权字段置 has_* = 0）。
  * 返回 1 = 有值，0 = 槽为空（从来没有 / 已清槽）。 */
 int vm_proc_meta(VM *vm, int pid, ProcMeta *out);
+
+/* 单个 actor 的栈快照：pin 规则严格照 §5.3 那张表 ——
+ *   WAIT_RECV：持 procs_lock 核槽 == p → 取 p->mbox_lock → 复核 state → 走栈；
+ *   DEAD（槽还在）：持 procs_lock 核槽 == p → 直接走栈（不拿 mbox_lock）；
+ *   WAIT_IO / RUNNING：不读栈（exact=0、depth=0，state 给真值）。
+ * 锁只按既有边 procs_lock → mbox_lock 取，不碰 wait_lock；一次只走一个 proc。
+ * 返回 1 = 槽里有 actor，0 = 槽为空（与 vm_proc_meta 同口径）。 */
+int vm_proc_stack(VM *vm, int pid, ProcStack *out);
 
 /* scheduler API — process lifecycle, mailbox, run queue (scheduler.c) */
 void runq_enqueue(VM *vm, int pid);

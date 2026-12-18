@@ -21,6 +21,13 @@
 //                 跑完打一行 NAMES-OK / NAMES-BAD，不连 socket
 //   stuck <sock>  1 个持锁 actor + 64 个卡在 flock 里的 actor（冻住整个 worker
 //                 池），验证调度器被卡死时 inspect 仍答得出来；打 `READY`
+//
+// P1-T2b 的栈场景：
+//   stack <sock>       链式 parked / 选择性接收 / 深递归 / WAIT_IO / 死循环 /
+//                      ccall 卡住 六种现场；打 `READY <cfd>`
+//   stack-dead <sock>  main 崩死（1/0；只有崩死走 proc_die 批量标 DEAD 那段，正常
+//                      返回只置 entry_done）后 parked actor 栈仍可读（场景 9）
+//   churn <sock>       24 个不停 park / 超时唤醒的 actor（并发 churn 压测）
 
 import "tinyactor:lib/file"
 import "tinyactor:lib/inspect"
@@ -156,6 +163,25 @@ fn sym_running(v) {
   match v {
     'running -> true
     _ -> false
+  }
+}
+
+fn sym_wait_recv(v) {
+  match v {
+    'wait_recv -> true
+    _ -> false
+  }
+}
+
+// 列表头当字符串取：空表/类型不符回哨兵（不触发 checked_payload abort）。
+fn head_str(ps) {
+  match ps {
+    cons(h, _) ->
+      match h {
+        s when string?(s) -> s
+        _ -> "<nonstr>"
+      }
+    _ -> "<none>"
   }
 }
 
@@ -344,6 +370,23 @@ fn run_names() {
   let n6 = field_str(inspect.proc_info(0), "name")
   let paged = head_is_zero(inspect.procs(0, 1)) && null?(inspect.procs(500000, 5))
   let no_such = null?(inspect.proc_info(999))
+  // P1-T2b：单 actor 栈原语（alist：exact / depth / truncated / state /
+  // frames）。等 names_child 真的挂到 recv 上（WAIT_RECV）才走得到栈。
+  let _ = wait_parked(cpid, 400)
+  let st = inspect.proc_stack(cpid)
+  let st_exact = match alist_get(st, "exact") {
+    true -> true
+    _ -> false
+  }
+  let st_trunc = match alist_get(st, "truncated") {
+    false -> true
+    _ -> false
+  }
+  let st_state = sym_wait_recv(alist_get(st, "state"))
+  let st_depth = alist_get(st, "depth")
+  let st_top = head_str(alist_get(st, "frames"))
+  // 无此 pid（空槽）→ nil，不是错误。
+  let st_missing = null?(inspect.proc_stack(999))
   let _ = send(child_pid, 'bye)
   let _ = recv()
   let gone = null?(inspect.proc_info(cpid))
@@ -364,6 +407,8 @@ fn run_names() {
     && no_such
     && gone
     && r7 == -1
+    && st_exact && st_trunc && st_state && st_depth == 1
+    && str.eq(st_top, "names_child") && st_missing
   if ok {
     print("NAMES-OK")
   } else {
@@ -379,6 +424,199 @@ fn run_names() {
   0
 }
 
+// ---------------- P1-T2b 栈场景 ----------------
+
+fn park_leaf() {
+  let _ = recv()
+  0
+}
+
+// 非尾调用：调用者的帧要留着（尾调用会被复用掉，帧序就少一层）。
+fn stack_mid() {
+  1 + park_leaf()
+}
+
+// 非尾递归撑栈深：每层留一个帧，n = 80 用来撞 64 帧上限。
+fn deep_park(n) {
+  if n <= 0 {
+    let _ = recv()
+    0
+  } else {
+    1 + deep_park(n - 1)
+  }
+}
+
+// 选择性接收：邮箱里的 'other 不匹配、留在邮箱里不取，actor 仍挂在 WAIT_RECV。
+fn select_loop() {
+  let _ = receive {
+    'wake -> 0
+  }
+  select_loop()
+}
+
+fn spin_forever() {
+  spin_forever()
+}
+
+fn wait_parked(pid, tries) {
+  if tries <= 0 {
+    0
+  } else {
+    match alist_get(inspect.proc_info(pid), "state") {
+      'wait_recv -> 0
+      _ -> {
+        let _ = time.sleep(5)
+        wait_parked(pid, tries - 1)
+      }
+    }
+  }
+}
+
+// 等「parked 且邮箱里正好 want 条」：选择性接收的 actor 要先真的跑到 recv 才挂上。
+fn wait_mbox(pid, want, tries) {
+  if tries <= 0 {
+    0
+  } else {
+    let info = inspect.proc_info(pid)
+    match alist_get(info, "state") {
+      'wait_recv when alist_get(info, "mbox_count") == want -> 0
+      _ -> {
+        let _ = time.sleep(5)
+        wait_mbox(pid, want, tries - 1)
+      }
+    }
+  }
+}
+
+// 等 actor 卡进 ccall（claimed:true，停在 flock 里）：RUNNING 现场要真实。
+fn wait_claimed(pid, tries) {
+  if tries <= 0 {
+    0
+  } else {
+    let info = inspect.proc_info(pid)
+    match alist_get(info, "claimed") {
+      true -> 0
+      _ -> {
+        let _ = time.sleep(5)
+        wait_claimed(pid, tries - 1)
+      }
+    }
+  }
+}
+
+// 槽位 = spawn 顺序：1 链式 / 2 选择性接收 / 3 深递归 / 4 WAIT_IO /
+// 5 死循环 / 6 持锁 holder / 7 ccall 卡住的 blocker。
+fn run_stack(sock) {
+  let lockpath = sock <> ".lock"
+  let wpath = sock <> ".w"
+  let lfd = match net.listen_unix(wpath) {
+    fd when int?(fd) && fd >= 0 -> fd
+    _ -> -1
+  }
+  let cfd = match net.connect_unix(wpath) {
+    fd when int?(fd) && fd >= 0 -> fd
+    _ -> -1
+  }
+  let me = self()
+  let sel = spawn(fn { 1 + select_loop() })
+  let _ = spawn(fn { 1 + stack_mid() })
+  let _ = spawn(fn { 1 + deep_park(80) })
+  let _ = spawn(fn { wait_io_forever(cfd) })
+  let _ = spawn(fn { spin_forever() })
+  let _holder = spawn(fn { hold_lock_then(lockpath, me) })
+  if lfd < 0 {
+    print("READY -1")
+  } else {
+    match recv() {
+      'locked -> {
+        let _ = spawn(fn { lock_blocker(lockpath) })
+        let ps = inspect.procs(0, 60)
+        let _ = inspect.name(pid_at(ps, 1), "select")
+        let _ = inspect.name(pid_at(ps, 2), "chain")
+        let _ = inspect.name(pid_at(ps, 3), "deep")
+        let _ = inspect.name(pid_at(ps, 4), "waiter")
+        let _ = inspect.name(pid_at(ps, 5), "spin")
+        let _ = inspect.name(pid_at(ps, 7), "stuck")
+        // 不匹配的消息：select 会扫过它、不取、重新挂起（mbox 非空 + WAIT_RECV）。
+        let _ = send(sel, 'other)
+        // READY 之前把六种现场都等到位：驱动拿到 READY 就不用跟调度竞速。
+        let _ = wait_mbox(pid_at(ps, 1), 1, 400)
+        let _ = wait_parked(pid_at(ps, 2), 400)
+        let _ = wait_parked(pid_at(ps, 3), 400)
+        let _ = wait_claimed(pid_at(ps, 7), 400)
+        let _ = inspect.serve_unix(sock)
+        print("READY " <> str.from_int(cfd))
+      }
+      _ -> print("READY -1")
+    }
+  }
+}
+
+// 场景 9：main 崩死 → proc_die 在 procs_lock 下把 WAIT_RECV 的 actor 批量标
+// DEAD（不拿 mbox_lock、不清槽、不释放 mem）⇒ 槽还在、栈还读得到。
+// 只靠 main 死还不够：worker 一旦空转就会按「entry 没了 → vm_request_stop」
+// 收场（scheduler.c:1375），那以后除 describe 都回 -32002。所以先备 64 个
+// flock blocker（同 stuck 模式）：main 死时 runq 里还压着它们，每个 worker
+// （含 main 那条）都会抓到一个卡进 ccall ⇒ 没人走到收场分支，vm->stop 保持 0，
+// 服务线程照答 proc.list / proc.stack / vm.dump。
+fn run_stack_dead(sock) {
+  let lockpath = sock <> ".lock"
+  let _ = inspect.serve_unix(sock)
+  let _ = spawn(fn { 1 + stack_mid() })
+  let _ = spawn(fn { 1 + deep_park(80) })
+  let ps = inspect.procs(0, 60)
+  let _ = inspect.name(pid_at(ps, 1), "dchain")
+  let _ = inspect.name(pid_at(ps, 2), "ddeep")
+  let _ = wait_parked(pid_at(ps, 1), 400)
+  let _ = wait_parked(pid_at(ps, 2), 400)
+  let me = self()
+  let _holder = spawn(fn { hold_lock_then(lockpath, me) })
+  match recv() {
+    'locked -> {
+      print("READY")
+      // 同一片里 spawn 完 64 个 blocker 立刻崩：不等预算耗尽，blocker 已在
+      // runq 里，任何 worker 都不会看到空 runq（→ 不会走到收场分支）。
+      spawn_blockers(lockpath, 64)
+      1 / 0
+    }
+    _ -> print("READY")
+  }
+}
+
+// 并发 churn：每个 actor 挂 1ms → 超时唤醒 → 再挂。proc.stack / vm.dump 与
+// 「挂起 ↔ 唤醒」的翻转抢同一个窗口。
+fn churn_loop() {
+  let _ = recv_after(1)
+  churn_loop()
+}
+
+fn spawn_churn(n) {
+  if n <= 0 {
+    0
+  } else {
+    let _ = spawn(fn { churn_loop() })
+    spawn_churn(n - 1)
+  }
+}
+
+// spawn 回 Pid、inspect.name 要 Int：名字按槽下标（= spawn 顺序）补打。
+fn name_churn(n) {
+  if n <= 0 {
+    0
+  } else {
+    let ps = inspect.procs(0, 60)
+    let _ = inspect.name(pid_at(ps, n), "churn" <> str.from_int(n))
+    name_churn(n - 1)
+  }
+}
+
+fn run_churn(sock) {
+  let _ = inspect.serve_unix(sock)
+  spawn_churn(24)
+  name_churn(24)
+  print("READY")
+}
+
 fn main() {
   let args = os.args()
   let mode = arg_at(args, 1)
@@ -386,6 +624,9 @@ fn main() {
   // names 模式只跑 TA 侧断言，不连 socket、不等命令，打完一行就退出。
   if mode == "names" {
     run_names()
+  } else if mode == "stack-dead" {
+    // 不读命令：run_stack_dead 返回 = main 正常死（批量标 DEAD 的触发点）。
+    run_stack_dead(sock)
   } else {
     if mode == "fd" {
       run_fd(sock)
@@ -395,6 +636,10 @@ fn main() {
       run_many(sock)
     } else if mode == "stuck" {
       run_stuck(sock)
+    } else if mode == "stack" {
+      run_stack(sock)
+    } else if mode == "churn" {
+      run_churn(sock)
     } else {
       run_serve(sock)
     }

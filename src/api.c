@@ -408,6 +408,67 @@ int vm_proc_meta(VM *vm, int pid, ProcMeta *out) {
     return 1;
 }
 
+/* 走栈本体：只在已经 pin 住时才调（WAIT_RECV 持 mbox_lock 复核通过 / DEAD 在
+ * procs_lock 下且槽 == p）。缓冲多给一格：只有 n == MAX+1 才说明确实还有第 65
+ * 帧 —— 正好 64 层的栈不该被误报成 truncated。 */
+static void proc_stack_walk(VM *vm, const Proc *p, ProcStack *out) {
+    /* 没装钩子（v1 镜像，§7-3）或 proc_new 的中间态 mem == NULL（§7-1，照
+     * prof_collect 的判空）：没有帧可走，exact 留在 0，别假装是一条空栈。 */
+    if (!vm->walk_stack || !p->mem)
+        return;
+    int tmp[VM_PROC_STACK_MAX + 1];
+    int n = vm_walk_stack(vm, p, tmp, VM_PROC_STACK_MAX + 1);
+    if (n < 0)
+        n = 0;
+    out->exact = 1;
+    out->truncated = n > VM_PROC_STACK_MAX;
+    if (n > VM_PROC_STACK_MAX)
+        n = VM_PROC_STACK_MAX;
+    out->depth = n;
+    for (int i = 0; i < n; i++)
+        out->frames[i] = tmp[i];
+}
+
+int vm_proc_stack(VM *vm, int pid, ProcStack *out) {
+    memset(out, 0, sizeof *out);
+    if (!vm || pid < 0 || pid >= vm->procs_cap)
+        return 0;
+    out->pid = pid;
+
+    /* 「读槽指针 → 定状态 → 走栈」必须在同一个 procs_lock 临界区里（§5.4）：
+     * 放锁之后这个 Proc 就可能被清槽并 free，指针不能带出去。 */
+    pthread_mutex_lock(&vm->procs_lock);
+    Proc *p = vm->procs[pid];
+    if (!p) {
+        pthread_mutex_unlock(&vm->procs_lock);
+        return 0;
+    }
+    int st = atomic_load(&p->state);
+    out->state = st;
+    if (st == PROC_WAIT_RECV) {
+        /* WAIT_RECV 的 pin = 持 p->mbox_lock 且复核 state == WAIT_RECV：两条
+         * 唤醒路（mbox_deliver 投递 / recv_after 超时到期）都持这把锁翻
+         * RUNNING ⇒ 复核通过后没有 owner，也就没人做 GC / oom / free，
+         * sp/pc/base/mem 静止。procs_lock → mbox_lock 是既有边（proc_die），
+         * 不是新锁序。 */
+        pthread_mutex_lock(&p->mbox_lock);
+        st = atomic_load(&p->state);
+        if (st == PROC_WAIT_RECV)
+            proc_stack_walk(vm, p, out);
+        else
+            out->state = st; /* 两核之间被唤醒：降级成 exact=0，不读半截 */
+        pthread_mutex_unlock(&p->mbox_lock);
+    } else if (st == PROC_DEAD) {
+        /* DEAD 行的 pin = 「持 procs_lock 且槽 == p」（§5.4-2）：proc_die 在这
+         * 把锁下清槽、且早于 free(p->mem) ⇒ 本临界区整个排在清槽之前。死者没
+         * 有 owner，不拿 mbox_lock。 */
+        proc_stack_walk(vm, p, out);
+    }
+    /* WAIT_IO / RUNNING：不读栈（§5.3）—— exact 保持 0、depth 0，state 给真值。 */
+    pthread_mutex_unlock(&vm->procs_lock);
+    return 1;
+}
+
 VM *vm_new(void) {
     VM *vm = calloc(1, sizeof(VM));
 
