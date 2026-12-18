@@ -5,8 +5,11 @@
 # 夹具）成字节码，再让 test/inspect/driver.ta 用 lib/net + lib/json 经真实 UDS
 # 走 JSON-RPC 行协议：describe 形状、-32601/-32602/-32603、半包、stop 后 EOF、
 # 不调 stop 直接退出的收场钩子、serve 两次 -1、serve(fd)、忙拒 -32000。
-# 另跑三条编译期负例（spec L1-4：错类型 / 多余参数必须被 tinyactor build
-# 拒绝，输出含 E0001/E0002；欠元数是合法部分应用，不作负例）。
+# P1-T2 元数据面：proc.list / proc.info 的字段真值分布（wait_recv / wait_io /
+# running）、名字表、分页（131 个 actor）、三个原语的正例与编译期负例、以及
+# 「调度器被 ccall 卡住时仍能答」与「崩溃报告那一行带 actor 名」。
+# 负例部分（spec L1-4）：错类型 / 多余参数必须被 tinyactor build 拒绝，输出含
+# E0001/E0002；欠元数是合法部分应用，不作负例。
 #
 # 脚本不写死 dylib 名：tavm 按编译期的 MOD_SUFFIX 懒装载对应变体，所以
 # ASAN=1 / TSAN=1 构建跑的是同一份脚本。
@@ -44,12 +47,20 @@ log="$WORK/driver.log"
 run_with_timeout 60 "$PROJECT_DIR/tinyactor" run "$SCRIPT_DIR/inspect/driver.ta" >"$log" 2>&1
 status=$?
 
-cases="describe-shape unknown-method params-error garbage-line half-packet stop-eof exit-without-stop serve-twice serve-fd busy-reject reject-serve-unix-type reject-stop-arg reject-serve-unix-arity"
+cases="describe-shape unknown-method params-error garbage-line half-packet stop-eof
+       exit-without-stop serve-twice serve-fd busy-reject proc-meta proc-paging
+       proc-prims proc-stuck reject-serve-unix-type reject-stop-arg
+       reject-serve-unix-arity reject-inspect-name-type reject-inspect-procs-type
+       reject-inspect-proc-info-type reject-inspect-name-arity crash-name"
 missing=""
 # 编译期负例（spec L1-4）：build 必须失败且诊断含 E0001/E0002。
 for pair in bad-serve-unix-type:reject-serve-unix-type \
             bad-stop-arg:reject-stop-arg \
-            bad-serve-unix-arity:reject-serve-unix-arity; do
+            bad-serve-unix-arity:reject-serve-unix-arity \
+            bad-inspect-name-type:reject-inspect-name-type \
+            bad-inspect-procs-type:reject-inspect-procs-type \
+            bad-inspect-proc-info-type:reject-inspect-proc-info-type \
+            bad-inspect-name-arity:reject-inspect-name-arity; do
   f="${pair%%:*}"
   label="${pair#*:}"
   if "$PROJECT_DIR/tinyactor" build "$SCRIPT_DIR/inspect/$f.ta" "$WORK/$f.tabc" \
@@ -62,6 +73,14 @@ for pair in bad-serve-unix-type:reject-serve-unix-type \
   fi
 done
 
+# 命名 actor 崩掉时，stderr 的崩溃报告那一行必须点名（driver 的 proc-meta 起了
+# 名叫 crashy 的 actor 触发 divzero；子进程 stderr 继承自 driver，落在 $log）。
+if grep -qF "(crashy): 'divzero" "$log"; then
+  echo "PASS - crash-name" >>"$log"
+else
+  echo "FAIL - crash-name (crash report line does not name the actor)" >>"$log"
+fi
+
 for c in $cases; do
   if ! grep -qF "PASS - $c" "$log"; then
     missing="$missing $c"
@@ -73,7 +92,7 @@ reports="$(sanitizer_reports "$log")"
 if [ "$status" -eq 0 ] && [ -z "$missing" ] && ! grep -qF "FAIL - " "$log" && [ -z "$reports" ]; then
   # 每个用例一行 PASS（driver 的输出本身就是这个形状，缺一条上面已判失败）。
   grep -F "PASS - " "$log"
-  echo -e "${GREEN}✅ PASS${NC} (inspect: 13 cases, protocol + lifecycle + compile-reject)"
+  echo -e "${GREEN}✅ PASS${NC} (inspect: 22 cases, protocol + lifecycle + metadata + compile-reject)"
   PASSED=$((PASSED + 1))
 else
   echo -e "${RED}❌ FAIL${NC} (exit $status, missing:${missing:- none}, sanitizer: $([ -n "$reports" ] && echo yes || echo none))"

@@ -3,10 +3,14 @@
  *
  * 定位（docs/inspect-design.md §5.1.1）：VM 只出「拿得到数据」的函数与一个
  * 收场钩子；线程、socket、协议、JSON 编解码、TA 值与全部命令都在本模块。
- * 首次 inspect.* 引用时宿主 dlopen 并调 vm_load_self，注册三个 cfunc：
+ * 首次 inspect.* 引用时宿主 dlopen 并调 vm_load_self，注册六个 cfunc：
  *   inspect.serve(fd)       接管已连接 fd（清 O_NONBLOCK），0 / -1
  *   inspect.serve_unix(path) 起 Unix socket 服务，0 / -1
  *   inspect.stop()           停服务线程并清理，永远 0（幂等）
+ *   inspect.name(pid, s)    给 actor 起名（≤32 B，覆盖；无此 pid → -1）
+ *   inspect.procs(off, lim) 槽下标分页枚举 pid → List(Int)（必须带页）
+ *   inspect.proc_info(pid)  单个 actor 的元数据 alist；无此 pid → nil
+ * 后三个把下面 proc.list / proc.info 用的同一批 VM 层快照函数变成 TA 值。
  * serve / serve_unix 成功时向 VM 登记收场钩子（ta.h 的 inspect_stop_hook）；
  * 进程退出时 main.c 与 vm_free 各调一次，本模块的 stop 幂等所以安全。
  *
@@ -668,6 +672,60 @@ static int json_object_is_empty(const char *s, int n) {
     return 1;
 }
 
+/* 从 params 对象里取一个扁平整数字段（§5.5 的命令参数都是这个形状）。
+ * 返回 1 = 取到；0 = 没有这个字段（params 缺失/空对象）；-1 = 字段存在但不是
+ * 整数（调用方回 -32602）。JSON 里 1.5 / 1e3 是 number 却不是整数，按 -1 处理。 */
+static int params_get_int(const char *s, int n, const char *key, int64_t *out) {
+    if (n <= 0 || s[0] != '{')
+        return 0;
+    int klen = (int)strlen(key);
+    JParser p = {s, n, 1};
+    for (;;) {
+        jp_ws(&p);
+        if (p.pos >= p.n || p.s[p.pos] == '}')
+            return 0;
+        int kstart = p.pos;
+        if (jp_scan_string(&p) != 0)
+            return 0;
+        char kname[16];
+        int kl = json_decode_string(p.s + kstart, p.pos - kstart, kname, (int)sizeof kname - 1);
+        jp_ws(&p);
+        if (p.pos >= p.n || p.s[p.pos] != ':')
+            return 0;
+        p.pos++;
+        jp_ws(&p);
+        int vstart = p.pos;
+        if (jp_scan_value(&p, 1) != 0)
+            return 0;
+        int vlen = p.pos - vstart;
+        const char *v = p.s + vstart;
+        if (kl == klen && memcmp(kname, key, (size_t)klen) == 0) {
+            char num[24];
+            if (vlen <= 0 || vlen >= (int)sizeof num)
+                return -1;
+            for (int i = 0; i < vlen; i++) {
+                char c = v[i];
+                if (i == 0 && c == '-')
+                    continue;
+                if (c < '0' || c > '9')
+                    return -1;
+            }
+            memcpy(num, v, (size_t)vlen);
+            num[vlen] = '\0';
+            *out = strtoll(num, NULL, 10);
+            return 1;
+        }
+        jp_ws(&p);
+        if (p.pos >= p.n)
+            return 0;
+        if (p.s[p.pos] == ',') {
+            p.pos++;
+            continue;
+        }
+        return 0; /* '}'：信封语法已由 parse_request 校验过，这里只管找字段 */
+    }
+}
+
 /* --------------------------------------------------------------- 方法表 */
 
 /* 方法描述表是数据表（§5.5）：describe 的结果从这张表生成，加命令只加一行；
@@ -678,14 +736,29 @@ typedef struct {
     const char *params;  /* 参数形状摘要（"{}" = 必须为空对象） */
     const char *summary; /* 给模型看的一句话说明（中文） */
     int (*handle)(VM *vm, const char *params, int params_len, InspectBuf *out, const char **err);
+    int max_limit; /* 分页上限；0 = 不分页（describe 里只在 >0 时才出现这个字段） */
 } InspectMethod;
 
 static int inspect_method_describe(VM *vm, const char *params, int params_len, InspectBuf *out,
                                    const char **err);
+static int inspect_method_proc_list(VM *vm, const char *params, int params_len, InspectBuf *out,
+                                    const char **err);
+static int inspect_method_proc_info(VM *vm, const char *params, int params_len, InspectBuf *out,
+                                    const char **err);
+
+/* proc.list 的分页口径（§5.5）：默认 100 行、上限 1000 行/页。上限存在的理由
+ * 是锁：一页最多 1000 行 ⇒ 每行一次 p->mbox_lock 进出的上限也就是 1000。 */
+#define INSPECT_PAGE_DEFAULT 100
+#define INSPECT_PAGE_MAX 1000
 
 static const InspectMethod inspect_methods[] = {
-    {"describe", "readonly", "{}", "命令表（协议握手 + 自描述）", inspect_method_describe},
-    {NULL, NULL, NULL, NULL, NULL},
+    {"describe", "readonly", "{}", "命令表（协议握手 + 自描述）", inspect_method_describe, 0},
+    {"proc.list", "readonly", "{\"offset\":\"int?\",\"limit\":\"int?\"}",
+     "按槽下标分页列出 actor（best-effort，不是一致快照；含 dead）", inspect_method_proc_list,
+     INSPECT_PAGE_MAX},
+    {"proc.info", "readonly", "{\"pid\":\"int\"}",
+     "单个 actor 的元数据全量（best-effort；pin 不到的字段回 null）", inspect_method_proc_info, 0},
+    {NULL, NULL, NULL, NULL, NULL, 0},
 };
 
 static int inspect_method_describe(VM *vm, const char *params, int params_len, InspectBuf *out,
@@ -707,11 +780,206 @@ static int inspect_method_describe(VM *vm, const char *params, int params_len, I
         ibuf_json_string(out, m->side, (int)strlen(m->side));
         ibuf_puts(out, ",\"params\":");
         ibuf_puts(out, m->params);
+        if (m->max_limit > 0) {
+            char ml[32];
+            snprintf(ml, sizeof ml, ",\"max_limit\":%d", m->max_limit);
+            ibuf_puts(out, ml);
+        }
         ibuf_puts(out, ",\"summary\":");
         ibuf_json_string(out, m->summary, (int)strlen(m->summary));
         ibuf_put(out, "}", 1);
     }
     ibuf_puts(out, "]}");
+    if (out->bad) {
+        *err = "out of memory";
+        return -32603;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------ proc.* 行与字段 */
+
+static const char *proc_state_name(int st) {
+    switch (st) {
+    case PROC_RUNNING:
+        return "running";
+    case PROC_WAIT_RECV:
+        return "wait_recv";
+    case PROC_WAIT_IO:
+        return "wait_io";
+    case PROC_DEAD:
+        return "dead";
+    default:
+        return "unknown";
+    }
+}
+
+/* 有值出数、没值出 null —— 「没值」的判据在 VM 层（ProcMeta 的 has_*），这里
+ * 只负责照 §5.5 的可读性表把它写成一个合法的 JSON 值。 */
+static void ibuf_int_or_null(InspectBuf *b, int has, long long v) {
+    char tmp[32];
+    if (!has) {
+        ibuf_puts(b, "null");
+        return;
+    }
+    snprintf(tmp, sizeof tmp, "%lld", v);
+    ibuf_puts(b, tmp);
+}
+
+static void ibuf_long(InspectBuf *b, long long v) {
+    char tmp[32];
+    snprintf(tmp, sizeof tmp, "%lld", v);
+    ibuf_puts(b, tmp);
+}
+
+static void ibuf_bool(InspectBuf *b, int v) { ibuf_puts(b, v ? "true" : "false"); }
+
+/* proc.list / proc.info 共有的那几个字段（§5.5）：调用方负责外面的 {}。
+ * name 无 ← null；arena/heap_used pin 不到 ← null（客户端看到 null 就知道
+ * 这个 actor 正在跑，那份读数是 it 的切面不是一致的）。 */
+static void ibuf_proc_fields(InspectBuf *b, const ProcMeta *m) {
+    ibuf_puts(b, "\"pid\":");
+    ibuf_long(b, m->pid);
+    ibuf_puts(b, ",\"name\":");
+    if (m->name[0])
+        ibuf_json_string(b, m->name, (int)strlen(m->name));
+    else
+        ibuf_puts(b, "null");
+    const char *st = proc_state_name(m->state);
+    ibuf_puts(b, ",\"state\":");
+    ibuf_json_string(b, st, (int)strlen(st));
+    ibuf_puts(b, ",\"claimed\":");
+    ibuf_bool(b, m->claimed);
+    ibuf_puts(b, ",\"mbox_count\":");
+    ibuf_long(b, m->mbox_count);
+    ibuf_puts(b, ",\"mbox_bytes\":");
+    ibuf_long(b, m->mbox_bytes);
+    ibuf_puts(b, ",\"arena\":");
+    ibuf_int_or_null(b, m->has_heap, m->arena);
+    ibuf_puts(b, ",\"heap_used\":");
+    ibuf_int_or_null(b, m->has_heap, m->heap_used);
+}
+
+/* proc.info 比 proc.list 多出来的那几个字段（§5.5）：wait_fd 只对 WAIT_IO
+ * 有值，gc_trigger/gc_pending/stack_depth 只对 pin 住的状态有值。 */
+static void ibuf_proc_extra_fields(InspectBuf *b, const ProcMeta *m) {
+    ibuf_puts(b, ",\"wait_fd\":");
+    ibuf_int_or_null(b, m->has_wait_fd, m->wait_fd);
+    ibuf_puts(b, ",\"watchers\":[");
+    for (int i = 0; i < m->watcher_count; i++) {
+        if (i > 0)
+            ibuf_put(b, ",", 1);
+        ibuf_long(b, m->watchers[i]);
+    }
+    ibuf_puts(b, "],\"watchers_truncated\":");
+    ibuf_bool(b, m->watchers_truncated);
+    ibuf_puts(b, ",\"wait_deadline_ms\":");
+    ibuf_long(b, m->wait_deadline_ms);
+    ibuf_puts(b, ",\"recv_deadline_ms\":");
+    ibuf_long(b, m->recv_deadline_ms);
+    ibuf_puts(b, ",\"gc_trigger\":");
+    ibuf_int_or_null(b, m->has_heap, m->gc_trigger);
+    ibuf_puts(b, ",\"gc_pending\":");
+    ibuf_int_or_null(b, m->has_heap, m->gc_pending);
+    ibuf_puts(b, ",\"stack_depth\":");
+    ibuf_int_or_null(b, m->has_heap, m->stack_depth);
+}
+
+/* 取一个分页命令的两个整数参数（offset / limit）。两者都是槽下标语义。
+ * 出界一律夹住而不是报错（§5.5 只把「参数不是整数」算参数错）：limit 夹进
+ * 1..INSPECT_PAGE_MAX（0/负数没有「什么都不返回」的用处），offset 夹到 >= 0。 */
+static int page_params(const char *params, int params_len, int64_t *off, int64_t *lim,
+                       const char **err) {
+    *off = 0;
+    *lim = INSPECT_PAGE_DEFAULT;
+    if (params_get_int(params, params_len, "offset", off) < 0) {
+        *err = "offset must be an integer";
+        return -32602;
+    }
+    if (params_get_int(params, params_len, "limit", lim) < 0) {
+        *err = "limit must be an integer";
+        return -32602;
+    }
+    if (*off < 0)
+        *off = 0;
+    if (*off > 0x7fffffff)
+        *off = 0x7fffffff;
+    if (*lim < 1)
+        *lim = 1;
+    if (*lim > INSPECT_PAGE_MAX)
+        *lim = INSPECT_PAGE_MAX;
+    return 0;
+}
+
+static int inspect_method_proc_list(VM *vm, const char *params, int params_len, InspectBuf *out,
+                                    const char **err) {
+    int64_t off, lim;
+    int rc = page_params(params, params_len, &off, &lim, err);
+    if (rc != 0)
+        return rc;
+
+    ibuf_puts(out, "{\"procs\":[");
+    int cur = (int)off;
+    int budget = (int)lim;
+    int next = -1;
+    int first = 1;
+    while (budget > 0) {
+        int pids[VM_PROC_SCAN_BATCH];
+        int want = budget < VM_PROC_SCAN_BATCH ? budget : VM_PROC_SCAN_BATCH;
+        int n = vm_proc_scan(vm, cur, want, pids, &next);
+        for (int i = 0; i < n; i++) {
+            ProcMeta m;
+            /* 扫到快照之间被清槽（actor 死了）：这一行跳过 —— 分页不是一致
+             * 快照（§7-11），少一行比出一行假数据好。 */
+            if (!vm_proc_meta(vm, pids[i], &m))
+                continue;
+            if (!first)
+                ibuf_put(out, ",", 1);
+            first = 0;
+            ibuf_put(out, "{", 1);
+            ibuf_proc_fields(out, &m);
+            ibuf_put(out, "}", 1);
+        }
+        budget -= n;
+        if (next < 0)
+            break;
+        cur = next;
+    }
+    /* next_offset 是「下一条要扫的槽下标」，扫到底 = null（§5.5）：这样既不用
+     * 为了 total 扫全表，也不假装是一致快照。 */
+    ibuf_puts(out, "],\"next_offset\":");
+    if (next < 0)
+        ibuf_puts(out, "null");
+    else
+        ibuf_long(out, next);
+    /* 分页本身不是截断（客户端拿 next_offset 续扫就行），所以恒 false ——
+     * 字段留着只是为了每个响应形状统一。 */
+    ibuf_puts(out, ",\"truncated\":false}");
+    if (out->bad) {
+        *err = "out of memory";
+        return -32603;
+    }
+    return 0;
+}
+
+static int inspect_method_proc_info(VM *vm, const char *params, int params_len, InspectBuf *out,
+                                    const char **err) {
+    int64_t pid = -1;
+    if (params_get_int(params, params_len, "pid", &pid) != 1) {
+        *err = "pid is required and must be an integer";
+        return -32602;
+    }
+    ProcMeta m;
+    /* 槽为空（从来没有 / 已清槽）→ -32602：这是「参数错」里唯一的一种（§7-9），
+     * 别的读不到都回 null，不回错误。 */
+    if (pid < 0 || pid > 0x7fffffff || !vm_proc_meta(vm, (int)pid, &m)) {
+        *err = "no such pid";
+        return -32602;
+    }
+    ibuf_put(out, "{", 1);
+    ibuf_proc_fields(out, &m);
+    ibuf_proc_extra_fields(out, &m);
+    ibuf_put(out, "}", 1);
     if (out->bad) {
         *err = "out of memory";
         return -32603;
@@ -1231,11 +1499,117 @@ static Val inspect_c_stop(VM *vm, Proc *p, Val *args, int nargs) {
     return val_int(0);
 }
 
+/* ------------------------------------------------- proc.* 的 TA 侧原语 */
+
+/* 名字：inspect.name(pid, s) -> Int。≤32 B（超长截断）、重复命名覆盖、
+ * 无此 pid（槽为空）→ -1 静默忽略。非 Int/非 String 参数按 -1（惰性 C 模块
+ * 的 typed-but-total 约定，同 serve/serve_unix）。 */
+static Val inspect_c_name(VM *vm, Proc *p, Val *args, int nargs) {
+    (void)p;
+    if (nargs < 2 || !val_is_int(args[0]) || !val_is_string(args[1]))
+        return val_int(-1);
+    int64_t pid = val_get_int(args[0]);
+    if (pid < 0 || pid > 0x7fffffff)
+        return val_int(-1);
+    HeapString *hs = val_get_string(args[1]);
+    if (!hs)
+        return val_int(-1);
+    return val_int(vm_proc_name_set(vm, (int)pid, hs->data, hs->len) == 0 ? 0 : -1);
+}
+
+/* 槽下标分页枚举 → List(Int)。必须带页：1M 个 actor 全 cons 出来会把调用者
+ * 自己打成 'oom，所以 limit 和 JSON 侧一样夹进 1..INSPECT_PAGE_MAX。 */
+static Val inspect_c_procs(VM *vm, Proc *p, Val *args, int nargs) {
+    if (nargs < 2 || !val_is_int(args[0]) || !val_is_int(args[1]))
+        return val_nil();
+    int64_t off = val_get_int(args[0]);
+    int64_t lim = val_get_int(args[1]);
+    if (off < 0)
+        off = 0;
+    if (off > 0x7fffffff)
+        off = 0x7fffffff;
+    if (lim < 1)
+        lim = 1;
+    if (lim > INSPECT_PAGE_MAX)
+        lim = INSPECT_PAGE_MAX;
+    int want_total = (int)lim;
+    int *pids = malloc(sizeof(int) * (size_t)want_total);
+    if (!pids)
+        return val_nil();
+    int n = 0;
+    int cur = (int)off;
+    int next = -1;
+    while (n < want_total) {
+        int want = want_total - n;
+        if (want > VM_PROC_SCAN_BATCH)
+            want = VM_PROC_SCAN_BATCH;
+        int got = vm_proc_scan(vm, cur, want, pids + n, &next);
+        n += got;
+        if (next < 0)
+            break;
+        cur = next;
+    }
+    /* 倒着 cons：正着 cons 会把列表顺序翻过来。 */
+    Val acc = val_nil();
+    for (int i = n - 1; i >= 0; i--)
+        acc = val_pair(p, val_int(pids[i]), acc);
+    free(pids);
+    return acc;
+}
+
+/* alist 的一格：(key . value) cons 到 acc 前面。键都是短 ASCII 常量。 */
+static Val alist_push(Proc *p, Val acc, const char *key, Val value) {
+    return val_pair(p, val_pair(p, val_string(p, key, (int)strlen(key)), value), acc);
+}
+
+/* 单个 actor 的元数据 → alist（形状同 str.pairs 的 (key . value) 列表）；
+ * 无此 pid → nil。字段集与 proc.info 一一对应，pin 不到的字段就是 nil ——
+ * 和 JSON 侧的 null 是同一个意思（§5.5 的可读性表）。 */
+static Val inspect_c_proc_info(VM *vm, Proc *p, Val *args, int nargs) {
+    if (nargs < 1 || !val_is_int(args[0]))
+        return val_nil();
+    int64_t pid = val_get_int(args[0]);
+    ProcMeta m;
+    if (pid < 0 || pid > 0x7fffffff || !vm_proc_meta(vm, (int)pid, &m))
+        return val_nil();
+
+    Val ws = val_nil();
+    for (int i = m.watcher_count - 1; i >= 0; i--)
+        ws = val_pair(p, val_int(m.watchers[i]), ws);
+
+    /* 从尾往头 cons，所以这里的书写顺序就是 alist 的呈现顺序（pid 在最前）。 */
+    Val acc = val_nil();
+    acc = alist_push(p, acc, "stack_depth", m.has_heap ? val_int(m.stack_depth) : val_nil());
+    acc = alist_push(p, acc, "gc_pending", m.has_heap ? val_int(m.gc_pending) : val_nil());
+    acc = alist_push(p, acc, "gc_trigger", m.has_heap ? val_int(m.gc_trigger) : val_nil());
+    acc = alist_push(p, acc, "recv_deadline_ms", val_int(m.recv_deadline_ms));
+    acc = alist_push(p, acc, "wait_deadline_ms", val_int(m.wait_deadline_ms));
+    acc = alist_push(p, acc, "watchers_truncated", m.watchers_truncated ? val_true() : val_false());
+    acc = alist_push(p, acc, "watchers", ws);
+    acc = alist_push(p, acc, "wait_fd", m.has_wait_fd ? val_int(m.wait_fd) : val_nil());
+    acc = alist_push(p, acc, "heap_used", m.has_heap ? val_int(m.heap_used) : val_nil());
+    acc = alist_push(p, acc, "arena", m.has_heap ? val_int(m.arena) : val_nil());
+    acc = alist_push(p, acc, "mbox_bytes", val_int(m.mbox_bytes));
+    acc = alist_push(p, acc, "mbox_count", val_int(m.mbox_count));
+    acc = alist_push(p, acc, "claimed", m.claimed ? val_true() : val_false());
+    /* state 用 interned symbol（'wait_recv 之类）：TA 侧的惯用比较是
+     * `state == 'wait_recv`，JSON 侧才是字符串。 */
+    acc = alist_push(p, acc, "state",
+                     val_symbol((uint32_t)vm_intern_symbol(vm, proc_state_name(m.state))));
+    acc = alist_push(p, acc, "name",
+                     m.name[0] ? val_string(p, m.name, (int)strlen(m.name)) : val_nil());
+    acc = alist_push(p, acc, "pid", val_int(m.pid));
+    return acc;
+}
+
 static TaFunc inspect_funcs[] = {
     {"serve", inspect_c_serve, 1},
     {"serve_unix", inspect_c_serve_unix, 1},
     {"stop", inspect_c_stop, 0},
+    {"name", inspect_c_name, 2},
+    {"procs", inspect_c_procs, 2},
+    {"proc_info", inspect_c_proc_info, 1},
     {NULL, NULL, 0},
 };
 
-void vm_load_self(VM *vm) { vm_register_module(vm, "inspect", inspect_funcs, 3); }
+void vm_load_self(VM *vm) { vm_register_module(vm, "inspect", inspect_funcs, 6); }

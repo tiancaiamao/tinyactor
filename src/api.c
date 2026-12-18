@@ -205,6 +205,209 @@ static int ta_max_procs_env(void) {
 static Val cfunc_print(VM *vm, Proc *p, Val *args, int nargs);
 static Val cfunc_not(VM *vm, Proc *p, Val *args, int nargs);
 
+/* ============================================================
+ * actor 元数据：名字表 + 槽分页 + 单 proc 快照
+ * （ta.h 的声明、docs/inspect-design.md §5.2/§5.4/§5.5/§7-10）
+ *
+ * 都在 VM 层、加锁在内：调用方（服务线程 / TA cfunc）拿到的只是普通 C 结构
+ * 或 C 串，不需要知道任何锁 —— 这样 lib 侧就不可能自己拼出一套错的锁序。
+ * ============================================================ */
+
+/* 查下标。只存已命名项，所以线性扫描是对的（一个进程里几十个名字，
+ * 不是 1M）。调用方必须已持 vm->procs_lock。 */
+static int proc_name_index(VM *vm, int pid) {
+    for (int i = 0; i < vm->proc_names_count; i++)
+        if (vm->proc_names[i].pid == pid)
+            return i;
+    return -1;
+}
+
+int vm_proc_name_set(VM *vm, int pid, const char *s, int len) {
+    if (!s || len < 0)
+        return -1;
+    if (len > VM_PROC_NAME_MAX)
+        len = VM_PROC_NAME_MAX; /* 超长截断，不报错（§7-10） */
+    char *copy = malloc((size_t)len + 1);
+    if (!copy)
+        return -1;
+    memcpy(copy, s, (size_t)len);
+    copy[len] = '\0';
+
+    pthread_mutex_lock(&vm->procs_lock);
+    /* 没有这个槽就没有名字可挂：所有命令都按槽回答，给幽灵 pid 建条目只会
+     * 让表白涨（§7-10 的「无此 pid → -1 静默忽略」）。 */
+    if (pid < 0 || pid >= vm->procs_cap || vm->procs[pid] == NULL) {
+        pthread_mutex_unlock(&vm->procs_lock);
+        free(copy);
+        return -1;
+    }
+    int idx = proc_name_index(vm, pid);
+    if (idx >= 0) {
+        free(vm->proc_names[idx].name); /* 重复命名 = 覆盖，旧串立刻还掉 */
+        vm->proc_names[idx].name = copy;
+        pthread_mutex_unlock(&vm->procs_lock);
+        return 0;
+    }
+    if (vm->proc_names_count >= vm->proc_names_cap) {
+        int cap = vm->proc_names_cap ? vm->proc_names_cap * 2 : 8;
+        ProcName *ns = realloc(vm->proc_names, (size_t)cap * sizeof *ns);
+        if (!ns) {
+            pthread_mutex_unlock(&vm->procs_lock);
+            free(copy);
+            return -1;
+        }
+        vm->proc_names = ns;
+        vm->proc_names_cap = cap;
+    }
+    vm->proc_names[vm->proc_names_count].pid = pid;
+    vm->proc_names[vm->proc_names_count].name = copy;
+    vm->proc_names_count++;
+    pthread_mutex_unlock(&vm->procs_lock);
+    return 0;
+}
+
+const char *vm_proc_name_get(VM *vm, int pid) {
+    /* 不再取锁：调用方必须已经持 procs_lock（ta.h 里写明了返回指针只在那个
+     * 临界区内有效 —— 表会 realloc）。在这里加一次锁反而多一条锁边，而且
+     * 指针拿出去照样失效。 */
+    int idx = proc_name_index(vm, pid);
+    return idx >= 0 ? vm->proc_names[idx].name : NULL;
+}
+
+void vm_proc_name_clear(VM *vm, int pid) {
+    /* 不加锁：**调用方必须已持 procs_lock**（proc_die 在清槽那个临界区里调，
+     * 删名字必须和清槽同一段临界区 —— 放到解锁之后，中间新起的同 pid actor
+     * 刚起的名字会被这里误删）。自取锁还会把自己锁死。 */
+    int idx = proc_name_index(vm, pid);
+    if (idx >= 0) {
+        free(vm->proc_names[idx].name);
+        /* 尾部填充：名字表是无序集合，没有「顺序」可言，swap 删最省事。 */
+        vm->proc_names[idx] = vm->proc_names[vm->proc_names_count - 1];
+        vm->proc_names_count--;
+    }
+}
+
+void vm_proc_name_copy(VM *vm, int pid, char *out) {
+    out[0] = '\0';
+    pthread_mutex_lock(&vm->procs_lock);
+    const char *nm = vm_proc_name_get(vm, pid);
+    if (nm)
+        snprintf(out, VM_PROC_NAME_MAX + 1, "%s", nm);
+    pthread_mutex_unlock(&vm->procs_lock);
+}
+
+int vm_proc_scan(VM *vm, int offset, int max, int *out_pids, int *out_next) {
+    if (out_next)
+        *out_next = -1;
+    if (max <= 0 || offset < 0)
+        return 0;
+    if (max > VM_PROC_SCAN_BATCH)
+        max = VM_PROC_SCAN_BATCH;
+    int n = 0;
+    int idx = offset;
+    /* 一批 ≤64 槽一个临界区（§5.4 的锁粒度纪律）：拷出去的是 pid（= 槽下标），
+     * 不是 Proc* —— 出锁之后那个 Proc 就可能被清槽并 free。 */
+    while (n < max && idx < vm->procs_cap) {
+        int end = idx + VM_PROC_SCAN_BATCH;
+        if (end > vm->procs_cap)
+            end = vm->procs_cap;
+        pthread_mutex_lock(&vm->procs_lock);
+        while (idx < end && n < max) {
+            if (vm->procs[idx] != NULL)
+                out_pids[n++] = idx; /* 槽非 NULL 就列，state 可以是 dead */
+            idx++;
+        }
+        pthread_mutex_unlock(&vm->procs_lock);
+    }
+    if (out_next)
+        *out_next = (n < max && idx >= vm->procs_cap) ? -1 : idx;
+    return n;
+}
+
+int vm_proc_meta(VM *vm, int pid, ProcMeta *out) {
+    memset(out, 0, sizeof *out);
+    if (!vm || pid < 0 || pid >= vm->procs_cap)
+        return 0;
+    out->pid = pid;
+    out->wait_fd = -1;
+    out->wait_deadline_ms = -1;
+    out->recv_deadline_ms = -1;
+
+    Proc *p = vm_proc_lookup(vm, pid);
+    if (!p)
+        return 0;
+
+    /* 第一段：**单独**持 wait_lock 读 wait_fd。绝不能取成
+     * wait_lock → procs_lock/mbox_lock（§5.4）：锁图上已有
+     * procs_lock → mbox_lock → wait_lock，反过来就成环，一个持着 mbox_lock
+     * 的投递方能把整台调度器的唤醒路径卡死。
+     * 同一临界区里复核 state == PROC_WAIT_IO 才读：三条唤醒路都在 wait_lock
+     * 下翻 RUNNING ⇒ 复核通过就没人正在写它；owner 的 vm_watch_fd 发生在
+     * vm_wait_register 取 wait_lock 之前 ⇒ 有 hb 边。 */
+    pthread_mutex_lock(&vm->wait_lock);
+    if (atomic_load(&p->state) == PROC_WAIT_IO) {
+        int fd = p->wait_fd;
+        if (fd >= 0) {
+            out->wait_fd = fd;
+            out->has_wait_fd = 1;
+        }
+    }
+    pthread_mutex_unlock(&vm->wait_lock);
+
+    pthread_mutex_lock(&vm->procs_lock);
+    /* 两段之间可能被清槽：槽里已经不是 p 了，这次读数作废。 */
+    if (vm->procs[pid] != p) {
+        pthread_mutex_unlock(&vm->procs_lock);
+        return 0;
+    }
+    /* 「持 procs_lock 且槽 == p」就是 DEAD 行的 pin（§5.4-2）：proc_die 在
+     * 这把锁下清槽，而 free(p->mem) 与 mem_size/heap_ptr/gc_pending 的重写
+     * 都在清槽之后 ⇒ 整个临界区排在清槽之前，那几笔写碰不到我们。 */
+    pthread_mutex_lock(&p->mbox_lock);
+    /* 同锁内复核 state：WAIT_RECV 的 pin 正是「持 mbox_lock 且
+     * state == WAIT_RECV」（两条唤醒路都要这把锁），复核通过后 sp /
+     * mem_size / heap_ptr / gc_* 都静止。mbox_count 是普通 int，本来就只能
+     * 在这把锁下读（§7-8）。 */
+    int st = atomic_load(&p->state);
+    out->state = st;
+    out->mbox_count = p->mbox_count;
+    if (st == PROC_WAIT_RECV || st == PROC_DEAD) {
+        out->has_heap = 1;
+        out->arena = p->mem_size;
+        out->heap_used = p->heap_ptr;
+        out->gc_trigger = p->gc_trigger;
+        out->gc_pending = (int)p->gc_pending;
+        out->stack_depth = -p->sp; /* 已发布的栈深（Val 槽数）；帧要走栈 */
+    }
+    pthread_mutex_unlock(&p->mbox_lock);
+
+    out->claimed = atomic_load(&p->owner) != 0;
+    out->mbox_bytes = atomic_load(&p->mbox_bytes);
+    out->wait_deadline_ms = atomic_load(&p->wait_deadline_ms);
+    out->recv_deadline_ms = atomic_load(&p->recv_deadline_ms);
+
+    /* watchers 只能在这段 procs_lock 里拷：watcher_add 的契约是调用方持它，
+     * 里面的 realloc 在锁外读就是 UAF。上限 32 条，超出的只报 truncated。 */
+    int wc = p->watcher_count;
+    if (wc < 0)
+        wc = 0;
+    out->watchers_truncated = wc > VM_PROC_WATCHERS_MAX;
+    if (wc > VM_PROC_WATCHERS_MAX)
+        wc = VM_PROC_WATCHERS_MAX;
+    if (wc > 0 && p->watchers) {
+        for (int i = 0; i < wc; i++)
+            out->watchers[i] = p->watchers[i];
+    }
+    out->watcher_count = wc;
+
+    /* 名字：裸指针出不了这个临界区（表会 realloc），拷进调用方的缓冲。 */
+    const char *nm = vm_proc_name_get(vm, pid);
+    if (nm)
+        snprintf(out->name, sizeof out->name, "%s", nm);
+    pthread_mutex_unlock(&vm->procs_lock);
+    return 1;
+}
+
 VM *vm_new(void) {
     VM *vm = calloc(1, sizeof(VM));
 
@@ -228,6 +431,8 @@ VM *vm_new(void) {
     vm->procs_cap = ta_max_procs_env();
     vm->procs = calloc(vm->procs_cap, sizeof(Proc *));
     vm->procs_count = 0;
+    /* 名字表（proc_names/count/cap）随上面的 calloc 归零 = 空表：它按需增长，
+     * 没有要预先分配的东西（§7-10 明确不许 calloc(procs_cap, …)）。 */
     atomic_init(&vm->next_pid, 0);
     atomic_init(&vm->next_ref, 0);
     atomic_init(&vm->active_procs, 0);
@@ -334,6 +539,14 @@ void vm_free(VM *vm) {
         free(p->gc_to);
         free(p);
     }
+    /* 名字表兜底：正常路径上条目已随 proc_die 删掉，剩下的这些是收场时
+     * 还活着的 actor 的名字。 */
+    for (int i = 0; i < vm->proc_names_count; i++)
+        free(vm->proc_names[i].name);
+    free(vm->proc_names);
+    vm->proc_names = NULL;
+    vm->proc_names_count = 0;
+    vm->proc_names_cap = 0;
     free(vm->procs);
     pthread_mutex_destroy(&vm->rq_lock);
     pthread_cond_destroy(&vm->rq_cond);

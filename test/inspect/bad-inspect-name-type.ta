@@ -1,0 +1,8 @@
+// 负例：name(pid, s) 的名字必须是 String；传 Int 必须在编译期被类型检查拒绝
+// （P1-T2 新加的 TA 外部声明，spec L1-4）。
+import "tinyactor:lib/inspect"
+
+fn main() {
+  let _ = inspect.name(0, 123)
+  0
+}

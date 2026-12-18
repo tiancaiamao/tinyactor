@@ -33,7 +33,7 @@
  * 的产物由不同工具在不同时间生成（cc 编 .so，TA 编译器出 .tabc），陈旧与否
  * 也不同步，所以不共用一个计数器：加一条 opcode 会同时撞两把（指令集变了，
  * 图像编码也变了），改一个模块可见的结构体只撞这把。 */
-#define TA_ABI_VERSION 6
+#define TA_ABI_VERSION 7
 
 __attribute__((weak)) int ta_abi_version(void) { return TA_ABI_VERSION; }
 
@@ -232,6 +232,50 @@ typedef struct {
 } TaFunc;
 
 typedef enum { PROC_RUNNING, PROC_WAIT_RECV, PROC_WAIT_IO, PROC_DEAD } ProcState;
+
+/* ---- actor 元数据快照（docs/inspect-design.md §5.2/§5.5）----
+ * 名字表：只存**已命名**的 actor（`vm_proc_name_set` 才建条目）。不许按 pid
+ * 索引 procs_cap —— 1M actor 时那就是 8 MB 的空指针数组，而绝大多数 actor
+ * 一辈子没有名字。名字本身是 strdup 的 C 串（≤ VM_PROC_NAME_MAX 字节）。 */
+#define VM_PROC_NAME_MAX 32
+/* `watchers` 快照的条数上限（§5.5）：Proc.watchers 无 cap，被 1000 个
+ * monitor() 看着的 actor 会让一个响应在锁内无界增长。 */
+#define VM_PROC_WATCHERS_MAX 32
+
+typedef struct {
+    int pid;
+    char *name;
+} ProcName;
+
+/* 单个 actor 的元数据快照：调用方拿到的就是一个普通 C 结构，**锁已经在
+ * VM 层取完了**（§5.1.1 的分工：lib 与服务线程不需要知道任何锁）。
+ *
+ * has_* 三态标志对应 §5.5 的「字段可读性」表：读它们有 data race 风险的
+ * 字段只在 pin 住的状态给真值，其余状态回 0（JSON 出 null、TA 出 nil）。
+ *   has_heap  → arena/heap_used/gc_trigger/gc_pending/stack_depth（WAIT_RECV/DEAD）
+ *   has_wait_fd → wait_fd（仅 WAIT_IO）
+ * 客户端看到 null 就知道「这个 actor 正在跑」，那不是一个一致的观测。 */
+typedef struct {
+    int pid;
+    char name[VM_PROC_NAME_MAX + 1]; /* 空串 = 未命名（表里没有条目） */
+    int state;                       /* ProcState；PROC_DEAD 的行是「槽还在」的死者 */
+    int claimed;                     /* (Proc.owner != 0) —— 三态原子，不是 worker 号 */
+    int mbox_count;                  /* 持 p->mbox_lock 短读（普通 int 字段） */
+    int64_t mbox_bytes;              /* 原子，随便读 */
+    int has_heap;
+    int arena;      /* = Proc.mem_size */
+    int heap_used;  /* = Proc.heap_ptr（bump top，含垃圾，不是活集） */
+    int gc_trigger; /* 触发收集的 heap_ptr 阈值 */
+    int gc_pending; /* 攒下的收集请求（与 gc_gate 共用一个字，位域） */
+    int stack_depth; /* 已发布的栈深（Val 槽数 = -Proc.sp）；帧要走栈，不在本任务 */
+    int has_wait_fd;
+    int wait_fd; /* 仅 WAIT_IO：单独持 wait_lock 读出来的 */
+    int64_t wait_deadline_ms;
+    int64_t recv_deadline_ms; /* -1 = 未武装 */
+    int watcher_count;        /* 实际拷出的条数（≤ VM_PROC_WATCHERS_MAX） */
+    int watchers_truncated;   /* 真实 watcher 数超过上限 → 1 */
+    int watchers[VM_PROC_WATCHERS_MAX];
+} ProcMeta;
 
 /* The C-callback arena (issue #160): the bump allocator a running C module's
  * allocations land in while the GC gate is closed, so the managed heap stays
@@ -580,6 +624,13 @@ struct VM {
     int procs_count, procs_cap;
     Proc *retired; /* dead procs deferred to vm_free (proc_die list) */
 
+    /* 名字表（§5.2 / §7-10）：只存已命名 actor 的动态数组 {pid, strdup 串}。
+     * 由 procs_lock 保护 —— proc.list / proc.info / proc_die 的删条目本来就在
+     * 那个临界区里，不另立一把锁（也就不会给锁图加边）。条目在 proc_die 清槽
+     * 的同一段持锁区里删（长跑 lifetime 下不涨），vm_free 清表兜底。 */
+    ProcName *proc_names;
+    int proc_names_count, proc_names_cap;
+
     int *runq; /* ready queue (pid array, circular buffer) */
     int rq_head, rq_tail, rq_cap;
     atomic_int rq_count;
@@ -888,6 +939,33 @@ void vm_close_fd(VM *vm, int fd);
 /* procs_lock 下的短锁读（见 scheduler.c proc_lookup）：poller 线程等
  * worker 之外的上下文必须经此读 procs[]，不能裸读指针数组。 */
 Proc *vm_proc_lookup(VM *vm, int pid);
+
+/* ---- actor 元数据（§5.2）：加锁在内，调用方拿到的是普通 C 数据 ---- */
+
+/* 名字表写入（≤ VM_PROC_NAME_MAX 字节，超长截断；重复命名 = 覆盖并 free 旧串）。
+ * 返回 0 成功；-1 = 没有这个 pid（槽为空）—— 名字没有意义，静默忽略。 */
+int vm_proc_name_set(VM *vm, int pid, const char *s, int len);
+/* ⚠️ 返回的指针指向表内内存，**只在持 procs_lock 的临界区内有效**（表会
+ * realloc、条目会被别的线程 free）。要带出去就 strncpy 进栈缓冲。无 → NULL。 */
+const char *vm_proc_name_get(VM *vm, int pid);
+/* 删条目。**调用方必须已持 procs_lock**（proc_die 在清槽那个临界区里调）；
+ * 不存在 = no-op。 */
+void vm_proc_name_clear(VM *vm, int pid);
+/* 把名字拷进调用方的栈缓冲（容量 VM_PROC_NAME_MAX + 1）；无名字 → 空串。
+ * 崩溃报告路径用它：拿着 vm_proc_name_get 的裸指针去打印就是 UAF。 */
+void vm_proc_name_copy(VM *vm, int pid, char *out);
+
+/* 槽位分页枚举：offset/limit 都是**槽下标**语义，不是行序号。一页至多
+ * VM_PROC_SCAN_BATCH(=64) 个槽一批地拷出 pid（拷 pid 不拷 Proc*：出锁之后
+ * Proc 指针就可能被清槽并 free）。out_pids 至少 max 个元素。
+ * out_next = 下一条要扫的槽下标；扫到底回 -1（对应 JSON 的 next_offset:null）。
+ * 返回写进 out_pids 的 pid 个数（槽非 NULL 就列，state 可以是 dead）。 */
+#define VM_PROC_SCAN_BATCH 64
+int vm_proc_scan(VM *vm, int offset, int max, int *out_pids, int *out_next);
+
+/* 单个 actor 的元数据快照（字段可读性照 §5.5 的表，越权字段置 has_* = 0）。
+ * 返回 1 = 有值，0 = 槽为空（从来没有 / 已清槽）。 */
+int vm_proc_meta(VM *vm, int pid, ProcMeta *out);
 
 /* scheduler API — process lifecycle, mailbox, run queue (scheduler.c) */
 void runq_enqueue(VM *vm, int pid);

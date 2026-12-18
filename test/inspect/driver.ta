@@ -7,7 +7,8 @@
 //
 // 用例：describe-shape / unknown-method / params-error / garbage-line /
 //       half-packet / stop-eof / exit-without-stop / serve-twice / serve-fd /
-//       busy-reject
+//       busy-reject / proc-meta / proc-paging / proc-prims / proc-stuck
+//（crash-name 由 run_inspect_tests.sh 在日志里 grep，见那边的注释）
 
 import "tinyactor:lib/file"
 import "tinyactor:lib/json"
@@ -288,7 +289,8 @@ fn case_unknown(base) {
   match start("serve", base <> "-u") {
     Fixture(p, out, sock, ready) -> {
       let cfd = connect_retry(sock, 500)
-      let _ = send_line(cfd, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"proc.list\",\"params\":{}}")
+      // proc.list 在 P1-T2 已经存在了，未知方法必须用一个真的不存在的名字。
+      let _ = send_line(cfd, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"proc.nope\",\"params\":{}}")
       let r1 = json_of(read_line(cfd))
       let _ = send_line(cfd, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"nope\"}")
       let r2 = json_of(read_line(cfd))
@@ -516,6 +518,301 @@ fn case_busy(base) {
   }
 }
 
+// ---- P1-T2：proc.list / proc.info / TA 原语 ----
+
+fn ask(c : Int, id : Int, method : String, params : String) -> json.Json {
+  let _ = send_line(c, "{\"jsonrpc\":\"2.0\",\"id\":" <> str.from_int(id)
+    <> ",\"method\":\"" <> method <> "\",\"params\":" <> params <> "}")
+  json_of(read_line(c))
+}
+
+fn ask_list(c : Int, id : Int, off : Int, lim : Int) -> json.Json {
+  ask(c, id, "proc.list",
+    "{\"offset\":" <> str.from_int(off) <> ",\"limit\":" <> str.from_int(lim) <> "}")
+}
+
+fn ask_info(c : Int, id : Int, pid : Int) -> json.Json {
+  ask(c, id, "proc.info", "{\"pid\":" <> str.from_int(pid) <> "}")
+}
+
+fn result_of(resp) -> json.Json { field_of(resp, "result") }
+
+fn procs_of(resp) -> json.Json { field_of(result_of(resp), "procs") }
+
+// 键在不在（json.object_get 缺失回 nil；显式 null 也是一条存在的键）。
+fn has_key(j, key : String) -> Bool {
+  if json.is_object(j) {
+    !null?(json.object_get(j, key))
+  } else {
+    false
+  }
+}
+
+fn bool_is(j, key : String, want : Bool) -> Bool {
+  match field_of(j, key) {
+    v when json.is_bool(v) -> json.bool_value(v) == want
+    _ -> false
+  }
+}
+
+fn null_at(j, key : String) -> Bool { json.is_null(field_of(j, key)) }
+
+fn int_at(j, key : String) -> Bool { json.is_int(field_of(j, key)) }
+
+fn row_by_name(procs, name : String, i : Int, n : Int) -> json.Json {
+  if i >= n {
+    json.parse("null")
+  } else {
+    let row = elem_at(procs, i)
+    if str.eq(str_field(row, "name"), name) {
+      row
+    } else {
+      row_by_name(procs, name, i + 1, n)
+    }
+  }
+}
+
+fn pid_by_name(procs, name : String) -> Int {
+  num_field(row_by_name(procs, name, 0, size_of(procs)), "pid")
+}
+
+// proc.list 的一行必须是这 8 个字段，且**不含** wait_fd / watchers。
+fn row_shape_ok(row) -> Bool {
+  has_key(row, "pid") && has_key(row, "name") && has_key(row, "state")
+    && has_key(row, "claimed") && has_key(row, "mbox_count") && has_key(row, "mbox_bytes")
+    && has_key(row, "arena") && has_key(row, "heap_used")
+    && !has_key(row, "wait_fd") && !has_key(row, "watchers")
+}
+
+fn case_meta(base) {
+  match start("meta", base <> "-m") {
+    Fixture(p, out, sock, ready) -> {
+      let cfd_w = token_int(ready, 1)
+      let c = connect_retry(sock, 500)
+      let rows = ask_list(c, 100, 0, 100)
+      let procs = procs_of(rows)
+      let i_main = pid_by_name(procs, "meta-main")
+      let i_recv = pid_by_name(procs, "recvr")
+      let i_io = pid_by_name(procs, "waiter")
+      let i_stuck = pid_by_name(procs, "stuck")
+      let row_recv = row_by_name(procs, "recvr", 0, size_of(procs))
+      // pid 3 是没起名的 holder（持锁后 park）→ name 必须是 null。
+      let r_holder = result_of(ask_info(c, 101, 3))
+      // 三种状态的字段可读性（§5.5 的表）
+      let r_recv = result_of(ask_info(c, 102, i_recv))
+      let r_io = result_of(ask_info(c, 103, i_io))
+      let r_stuck = result_of(ask_info(c, 104, i_stuck))
+      // 空槽 → -32602（从来没有过的 slot 999 / 死掉的 5 / 缺 pid / 非法 pid）
+      // 5 = crashy 的槽位：fixture 等它死透才打 READY，这里必然已经空。
+      let e_empty = ask_info(c, 106, 999)
+      let e_dead = ask_info(c, 107, 5)
+      let e_nopid = ask(c, 108, "proc.info", "{}")
+      let e_float = ask(c, 109, "proc.info", "{\"pid\":1.5}")
+      let e_neg = ask_info(c, 110, -1)
+      let e_offtype = ask(c, 111, "proc.list", "{\"offset\":\"x\"}")
+      let e_limtype = ask(c, 112, "proc.list", "{\"limit\":[1]}")
+      let after = procs_of(ask_list(c, 113, 0, 100))
+      // meta 模式故意留一个永远卡在 flock 的 actor：收场要 join worker，所以
+      // 这个夹具不可能干净退出，跟 proc-stuck 一样直接砍进程树。
+      let _ = process.kill_tree(p, 9)
+      let code = process.wait(p)
+      let _ = net.close(c)
+
+      let ok_recv = str.eq(str_field(r_recv, "state"), "wait_recv")
+        && str.eq(str_field(r_recv, "name"), "recvr")
+        && int_at(r_recv, "arena") && int_at(r_recv, "heap_used")
+        && int_at(r_recv, "gc_trigger") && int_at(r_recv, "gc_pending")
+        && int_at(r_recv, "stack_depth")
+        && null_at(r_recv, "wait_fd")
+        && num_field(r_recv, "mbox_count") == 0 && num_field(r_recv, "mbox_bytes") == 0
+        && bool_is(r_recv, "claimed", false)
+        && num_field(r_recv, "wait_deadline_ms") == -1
+        && num_field(r_recv, "recv_deadline_ms") == -1
+        && size_of(field_of(r_recv, "watchers")) == 32
+        && bool_is(r_recv, "watchers_truncated", true)
+      let ok_io = str.eq(str_field(r_io, "state"), "wait_io")
+        && str.eq(str_field(r_io, "name"), "waiter")
+        && num_field(r_io, "wait_fd") == cfd_w
+        && num_field(r_io, "wait_deadline_ms") > 0
+        && null_at(r_io, "arena") && null_at(r_io, "heap_used")
+        && null_at(r_io, "gc_trigger") && null_at(r_io, "gc_pending")
+        && null_at(r_io, "stack_depth")
+        && bool_is(r_io, "claimed", false)
+        && size_of(field_of(r_io, "watchers")) == 0
+        && bool_is(r_io, "watchers_truncated", false)
+      let ok_stuck = str.eq(str_field(r_stuck, "state"), "running")
+        && bool_is(r_stuck, "claimed", true)
+        && num_field(r_stuck, "mbox_count") == 3
+        && num_field(r_stuck, "mbox_bytes") > 0
+        && null_at(r_stuck, "arena") && null_at(r_stuck, "heap_used")
+        && null_at(r_stuck, "gc_trigger") && null_at(r_stuck, "gc_pending")
+        && null_at(r_stuck, "stack_depth") && null_at(r_stuck, "wait_fd")
+        && size_of(field_of(r_stuck, "watchers")) == 0
+      let rows_ok = json.is_array(procs) && size_of(procs) == 5
+        && row_shape_ok(elem_at(procs, 0))
+        && row_shape_ok(row_recv)
+        && row_shape_ok(elem_at(procs, 3))
+        && !has_key(result_of(rows), "total")
+        && null_at(result_of(rows), "next_offset")
+        && bool_is(result_of(rows), "truncated", false)
+      let ok_names = i_main == 0 && i_recv == 1 && i_io == 2 && i_stuck == 4
+        && str.eq(str_field(row_recv, "state"), "wait_recv")
+        // 3 号没起名：proc.info 与 proc.list 的 name 都是 null（不是缺键）。
+        && has_key(r_holder, "name") && null_at(r_holder, "name")
+        && has_key(elem_at(procs, 3), "name") && null_at(elem_at(procs, 3), "name")
+        && str.eq(str_field(r_holder, "state"), "wait_recv")
+      let list_matches_info = num_field(row_by_name(procs, "stuck", 0, 5), "mbox_count") == 3
+        && num_field(row_by_name(procs, "stuck", 0, 5), "mbox_bytes")
+          == num_field(r_stuck, "mbox_bytes")
+      let ok_errors = err_with_id(e_empty, 106, -32602)
+        && err_with_id(e_dead, 107, -32602)
+        && err_with_id(e_nopid, 108, -32602)
+        && err_with_id(e_float, 109, -32602)
+        && err_with_id(e_neg, 110, -32602)
+        && err_with_id(e_offtype, 111, -32602)
+        && err_with_id(e_limtype, 112, -32602)
+        && size_of(after) == 5
+      let ok = ok_recv && ok_io && ok_stuck && rows_ok && ok_names && list_matches_info
+        && ok_errors
+      finish_case("proc-meta", ok,
+        "recv=" <> json.write(r_recv) <> " io=" <> json.write(r_io)
+          <> " stuck=" <> json.write(r_stuck) <> " holder=" <> json.write(r_holder)
+          <> " list=" <> json.write(rows) <> " empty=" <> json.write(e_empty)
+          <> " dead=" <> json.write(e_dead) <> " nopid=" <> json.write(e_nopid)
+          <> " float=" <> json.write(e_float) <> " neg=" <> json.write(e_neg)
+          <> " offtype=" <> json.write(e_offtype) <> " limtype=" <> json.write(e_limtype)
+          <> " cfd=" <> str.from_int(cfd_w) <> " after=" <> str.from_int(size_of(after))
+          <> " code=" <> str.from_int(code))
+    }
+  }
+}
+
+fn case_paging(base) {
+  match start("many", base <> "-y") {
+    Fixture(p, out, sock, ready) -> {
+      let c = connect_retry(sock, 500)
+      // limit 缺省 = 100：131 个 actor 只出一页
+      let d = ask(c, 300, "proc.list", "{}")
+      let dres = result_of(d)
+      let p1 = ask_list(c, 301, 0, 50)
+      let p2 = ask_list(c, 302, 50, 50)
+      let p3 = ask_list(c, 303, 100, 50)
+      let p4 = ask_list(c, 304, 1000, 10)
+      let p5 = ask_list(c, 305, 0, 5000)
+      let code = finish_child(p, c)
+      let s1 = procs_of(p1)
+      let s2 = procs_of(p2)
+      let s3 = procs_of(p3)
+      let ok = size_of(field_of(dres, "procs")) == 100
+        && num_field(dres, "next_offset") == 100
+        && size_of(s1) == 50 && num_field(result_of(p1), "next_offset") == 50
+        && num_field(elem_at(s1, 0), "pid") == 0
+        && size_of(s2) == 50 && num_field(result_of(p2), "next_offset") == 100
+        && num_field(elem_at(s2, 0), "pid") == 50
+        && size_of(s3) == 31 && null_at(result_of(p3), "next_offset")
+        && num_field(elem_at(s3, 0), "pid") == 100
+        && num_field(elem_at(s3, 30), "pid") == 130
+        && size_of(procs_of(p4)) == 0 && null_at(result_of(p4), "next_offset")
+        // limit 超上限 1000 是「夹」不是报错：没有 error 字段，行数照实给
+        && json.is_null(field_of(p5, "error"))
+        && size_of(procs_of(p5)) == 131 && null_at(result_of(p5), "next_offset")
+        && code == 0
+      finish_case("proc-paging", ok,
+        "d=" <> str.from_int(size_of(field_of(dres, "procs")))
+          <> " p1=" <> str.from_int(size_of(s1)) <> "/" <> str.from_int(num_field(result_of(p1), "next_offset"))
+          <> " p2=" <> str.from_int(size_of(s2)) <> "/" <> str.from_int(num_field(result_of(p2), "next_offset"))
+          <> " p3=" <> str.from_int(size_of(s3)) <> " p4=" <> str.from_int(size_of(procs_of(p4)))
+          <> " p5=" <> str.from_int(size_of(procs_of(p5))) <> " code=" <> str.from_int(code))
+    }
+  }
+}
+
+// names 模式不连 socket：fixture 自己在 TA 侧跑完 inspect.* 三个原语的断言。
+fn case_prims(base) {
+  match start("names", base <> "-n") {
+    Fixture(p, out, sock, ready) -> {
+      let code = process.wait(p)
+      let ok = str.eq(ready, "NAMES-OK") && code == 0
+      finish_case("proc-prims", ok, "line=" <> ready <> " code=" <> str.from_int(code))
+    }
+  }
+}
+
+// 卡住的 actor = state running + claimed（worker 正握着它）+ arena null。
+fn is_stuck_row(row) -> Bool {
+  str.eq(str_field(row, "state"), "running")
+    && bool_is(row, "claimed", true)
+    && null_at(row, "arena")
+}
+
+// pid 0 是 main 自己：它也可能 running+claimed，但那不算「worker 被冻住」。
+fn count_stuck_rows(procs, i : Int, n : Int, acc : Int) -> Int {
+  if i >= n {
+    acc
+  } else {
+    let row = elem_at(procs, i)
+    let hit = is_stuck_row(row) && num_field(row, "pid") != 0
+    let next = if hit { acc + 1 } else { acc }
+    count_stuck_rows(procs, i + 1, n, next)
+  }
+}
+
+fn first_stuck_pid(procs, i : Int, n : Int) -> Int {
+  if i >= n {
+    -1
+  } else {
+    let row = elem_at(procs, i)
+    if is_stuck_row(row) && num_field(row, "pid") != 0 {
+      num_field(row, "pid")
+    } else {
+      first_stuck_pid(procs, i + 1, n)
+    }
+  }
+}
+
+fn wait_stuck(c : Int, workers : Int, tries : Int, id : Int) -> json.Json {
+  let rows = ask_list(c, id, 0, 200)
+  let procs = procs_of(rows)
+  if count_stuck_rows(procs, 0, size_of(procs), 0) >= workers {
+    rows
+  } else if tries <= 0 {
+    rows
+  } else {
+    let _ = time.sleep(100)
+    wait_stuck(c, workers, tries - 1, id)
+  }
+}
+
+// 调度器被卡死（每个 worker 都堵在 flock 里）时，服务线程照旧答得出来。
+fn case_stuck(base) {
+  match start("stuck", base <> "-k") {
+    Fixture(p, out, sock, ready) -> {
+      let c = connect_retry(sock, 500)
+      let workers = num_field(result_of(ask(c, 400, "describe", "{}")), "workers")
+      let rows = wait_stuck(c, workers, 40, 401)
+      let procs = procs_of(rows)
+      let n = size_of(procs)
+      let stuck_rows = count_stuck_rows(procs, 0, n, 0)
+      let sid = first_stuck_pid(procs, 0, n)
+      // 冻住之后再问一条：还是答得出来，而且读数照旧按 §5.5 的表给。
+      let info = result_of(ask_info(c, 500, sid))
+      let rows_ok = str.eq(str_field(info, "state"), "running")
+        && bool_is(info, "claimed", true)
+        && null_at(info, "arena") && null_at(info, "heap_used")
+        && null_at(info, "wait_fd")
+      let _ = process.kill_tree(p, 9)
+      let code = process.wait(p)
+      let _ = net.close(c)
+      let ok = workers >= 1 && str.eq(ready, "READY")
+        && stuck_rows >= workers && n >= workers + 2 && sid >= 1 && rows_ok
+      finish_case("proc-stuck", ok,
+        "workers=" <> str.from_int(workers) <> " stuck=" <> str.from_int(stuck_rows)
+          <> " n=" <> str.from_int(n) <> " sid=" <> str.from_int(sid)
+          <> " info=" <> json.write(info) <> " code=" <> str.from_int(code))
+    }
+  }
+}
+
 fn main() {
   let base = env_or("TA_INSPECT_SOCK")
   let total =
@@ -529,6 +826,10 @@ fn main() {
     + case_twice(base)
     + case_fd(base)
     + case_busy(base)
+    + case_meta(base)
+    + case_paging(base)
+    + case_prims(base)
+    + case_stuck(base)
   if total == 0 {
     print("ALL PASS")
   } else {

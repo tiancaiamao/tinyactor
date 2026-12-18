@@ -15,3 +15,18 @@
 external fn inspect.serve(fd : Int) -> Int
 external fn inspect.serve_unix(path : String) -> Int
 external fn inspect.stop() -> Int
+
+// —— actor 元数据的三个原语（JSON 的 proc.list / proc.info 是同一批 VM 快照
+// 函数的另外一张脸；两边字段一一对应，见 lib/inspect.c）。
+//
+//   name(pid, s)   -> 0 | -1   给 actor 起名：s 截到 32 B、重复命名覆盖、
+//                              无此 pid（槽为空）→ -1
+//   procs(off, lim) -> List(Int)  槽下标分页枚举 pid；lim 夹进 1..1000
+//                              （必须带页：全量 cons 出来会把调用者打成 'oom）
+//   proc_info(pid) -> a        单个 actor 的元数据 alist；无此 pid → nil
+//
+// pid 是 Int（不是 Pid）：本模块是调试面，只吃裸下标。要拿到 pid，用
+// procs；要自己的 pid，spawn 时自己记。
+external fn inspect.name(pid : Int, s : String) -> Int
+external fn inspect.procs(offset : Int, limit : Int) -> a
+external fn inspect.proc_info(pid : Int) -> a

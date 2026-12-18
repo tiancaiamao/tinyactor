@@ -1,6 +1,6 @@
-// test/inspect/fixture.ta — P1-T1 内省服务（inspect 懒 dylib）服务端夹具。
+// test/inspect/fixture.ta — 内省服务（inspect 懒 dylib）服务端夹具。
 //
-// 用法: tavm -q fixture.tabc <serve|fd> <sockpath>
+// 用法: tavm -q fixture.tabc <mode> <sockpath>
 //   serve: 先拿超长 sun_path 调 serve_unix（入口即拒 -> -1），再对同一路径
 //          调两次 serve_unix（0 / -1：已有服务不替换），打印
 //          `READY <rlong> <r1> <r2>`；
@@ -8,11 +8,21 @@
 //          accept 到一条连接后交给 inspect.serve(fd) 接管（该 fd 是
 //          net.accept 给的非阻塞 fd，serve 必须改回阻塞），打印
 //          `SERVING <r>`。
-// 之后从 stdin 逐行收命令（driver 经 process.stdin_w 写）：
+// 除 names 外，之后都从 stdin 逐行收命令（driver 经 process.stdin_w 写）：
 //   stop -> inspect.stop() 打印 `STOPPED <r>` 后结束；
-//   exit -> 不调 stop 直接让 main 返回（验证 main.c 的收场钩子：服务线程
-//           join、socket 文件被清、进程退出码 0）。
+//   exit -> 不调 stop 直接让 main 返回（验证收场钩子：服务线程 join、
+//           socket 文件被清、进程退出码 0）。
+//
+// P1-T2 的四个元数据场景：
+//   meta  <sock>  三种状态（wait_recv / wait_io / running）+ 名字 + watchers
+//                 超 32 条 + 一个会崩的 actor；打 `READY <cfd>`
+//   many  <sock>  130 个 parked actor，给分页用；打 `READY`
+//   names <sock>  TA 原语断言（名字覆盖/截断/无此 pid/死后消失、procs 分页），
+//                 跑完打一行 NAMES-OK / NAMES-BAD，不连 socket
+//   stuck <sock>  1 个持锁 actor + 64 个卡在 flock 里的 actor（冻住整个 worker
+//                 池），验证调度器被卡死时 inspect 仍答得出来；打 `READY`
 
+import "tinyactor:lib/file"
 import "tinyactor:lib/inspect"
 import "tinyactor:lib/list"
 import "tinyactor:lib/net"
@@ -32,6 +42,14 @@ fn repeat(s, n) {
     ""
   } else {
     s <> repeat(s, n - 1)
+  }
+}
+
+fn bool_str(b) {
+  if b {
+    "1"
+  } else {
+    "0"
   }
 }
 
@@ -96,14 +114,290 @@ fn run_fd(sock) {
   }
 }
 
+// ---------------- P1-T2 元数据场景 ----------------
+
+fn pid_at(ps, i) {
+  match list.nth(ps, i) {
+    n when int?(n) -> n
+    _ -> -1
+  }
+}
+
+// 单个 alist 值（inspect.proc_info 回的是 (key . value) 格子列表，同
+// str.pairs）：格子只能用 car/cdr 拆（TA 没有 Pair 类型）。
+fn alist_get(al, key) {
+  match al {
+    cons(cell, rest) ->
+      if str.eq(car(cell), key) { cdr(cell) } else { alist_get(rest, key) }
+    _ -> nil
+  }
+}
+
+// 取字符串字段：类型不符回哨兵（不触发 str.eq 的 checked_payload abort）。
+fn field_str(al, key) {
+  match alist_get(al, key) {
+    s when string?(s) -> s
+    _ -> "<nonstr>"
+  }
+}
+
+fn head_is_zero(ps) {
+  match ps {
+    cons(h, _) ->
+      match h {
+        n when int?(n) -> n == 0
+        _ -> false
+      }
+    _ -> false
+  }
+}
+
+fn sym_running(v) {
+  match v {
+    'running -> true
+    _ -> false
+  }
+}
+
+fn drain_forever() {
+  let _ = recv()
+  drain_forever()
+}
+
+fn park_forever() {
+  let _ = recv()
+  park_forever()
+}
+
+// 带 deadline 的读：fd 上没有数据就挂 WAIT_IO（wait_fd = fd）。
+fn wait_io_forever(fd) {
+  let _ = net.read_timeout(fd, 16, 600000)
+  wait_io_forever(fd)
+}
+
+fn crash_on_go() {
+  match recv() {
+    'go -> 1 / 0
+    _ -> 0
+  }
+}
+
+// 拿住锁之后把 h 一路带在栈上（在手里才不会被 GC 掉 → fd 不关 → 锁不放）。
+fn hold_forever(h) {
+  let _ = recv()
+  hold_forever(h)
+}
+
+// 等某个 pid 的槽真的被清掉（崩死的 actor 不在 proc_info 里了）。
+fn wait_proc_gone(pid) {
+  match inspect.proc_info(pid) {
+    nil -> 0
+    _ -> {
+      let _ = time.sleep(10)
+      wait_proc_gone(pid)
+    }
+  }
+}
+
+// 抢锁 + 握手：'locked 让 main 知道锁已经在手，之后的对手必然卡在 flock 里。
+fn hold_lock_then(path, me) {
+  let h = file.try_lock(path)
+  if null?(h) {
+    send(me, 'nolock)
+    0
+  } else {
+    send(me, 'locked)
+    hold_forever(h)
+  }
+}
+
+// 抢不到锁就卡在 ccall 里（state 一直是 running，claim 在 worker 手里）。
+fn lock_blocker(path) {
+  let _ = file.lock(path)
+  park_forever()
+}
+
+fn spawn_parked(n) {
+  if n <= 0 {
+    0
+  } else {
+    let _ = spawn(fn { drain_forever() })
+    spawn_parked(n - 1)
+  }
+}
+
+fn spawn_blockers(path, n) {
+  if n <= 0 {
+    0
+  } else {
+    let _ = spawn(fn { lock_blocker(path) })
+    spawn_blockers(path, n - 1)
+  }
+}
+
+// 同一个 actor 上重复 monitor（watcher 不去重）→ 用来撞 32 条的上限。
+fn add_watchers(pid, n) {
+  if n <= 0 {
+    0
+  } else {
+    let _ = monitor(pid)
+    add_watchers(pid, n - 1)
+  }
+}
+
+fn run_meta(sock) {
+  let lockpath = sock <> ".lock"
+  let wpath = sock <> ".w"
+  // 没人 accept 的监听 socket：connect 完不发数据，read_timeout 就挂 WAIT_IO。
+  let lfd = match net.listen_unix(wpath) {
+    fd when int?(fd) && fd >= 0 -> fd
+    _ -> -1
+  }
+  let cfd = match net.connect_unix(wpath) {
+    fd when int?(fd) && fd >= 0 -> fd
+    _ -> -1
+  }
+  let me = self()
+  // 槽位 = spawn 顺序：1 recvr / 2 waiter / 3 holder / 4 stuck / 5 crashy。
+  let recvr = spawn(fn { drain_forever() })
+  let _waiter = spawn(fn { wait_io_forever(cfd) })
+  let _holder = spawn(fn { hold_lock_then(lockpath, me) })
+  if lfd < 0 {
+    print("READY -1")
+  } else {
+    match recv() {
+      'locked -> {
+        let stuck = spawn(fn { lock_blocker(lockpath) })
+        let crashy = spawn(fn { crash_on_go() })
+        let ps = inspect.procs(0, 60)
+        let _ = inspect.name(0, "meta-main")
+        let _ = inspect.name(pid_at(ps, 1), "recvr")
+        let _ = inspect.name(pid_at(ps, 2), "waiter")
+        // 3 号（持锁的 holder）故意不起名：proc.info / proc.list 的 name 都该是 null。
+        let _ = inspect.name(pid_at(ps, 4), "stuck")
+        let _ = inspect.name(pid_at(ps, 5), "crashy")
+        // 40 个 watcher 挂在 recvr 上 → 响应里只出 32 条 + truncated。
+        let _ = add_watchers(recvr, 40)
+        // 卡在 ccall 里的 actor 收得到消息（mbox_count=3 / mbox_bytes>0）。
+        let _ = send(stuck, 1)
+        let _ = send(stuck, 2)
+        let _ = send(stuck, 3)
+        // 元数据面本身就要答得出来：serve_unix 先起。
+        let _ = inspect.serve_unix(sock)
+        // 让 crashy 崩：报告落 stderr（driver 的日志里能 grep 到名字）。然后等它
+        // 真的死透（槽清空）再打 READY，后面 proc.list 的行数与行位才确定。
+        let _ = send(crashy, 'go)
+        let _ = wait_proc_gone(pid_at(ps, 5))
+        print("READY " <> str.from_int(cfd))
+      }
+      _ -> print("READY -1")
+    }
+  }
+}
+
+fn run_many(sock) {
+  spawn_parked(130)
+  let _ = inspect.serve_unix(sock)
+  print("READY")
+}
+
+fn run_stuck(sock) {
+  let lockpath = sock <> ".lock"
+  let me = self()
+  let _holder = spawn(fn { hold_lock_then(lockpath, me) })
+  match recv() {
+    'locked -> {
+      // 先把 inspect 服务起好；随后 64 个 flock blocker 冻住整个 worker 池，
+      // 服务线程仍要答得出来（它不在调度器池里）。
+      let _ = inspect.serve_unix(sock)
+      print("READY")
+      // 64 = TA_MAX_WORKERS：无论宿主给几个 worker，池子都会被 flock 冻住。
+      spawn_blockers(lockpath, 64)
+      park_forever()
+    }
+    _ -> print("READY")
+  }
+}
+
+// ---- TA 原语断言（names 模式）----
+
+fn names_child() {
+  let _ = recv()
+  0
+}
+
+fn run_names() {
+  let tup = spawn_monitor(fn { names_child() })
+  let child_pid = tuple-ref(tup, 0)
+  let cpid = pid_at(inspect.procs(0, 20), 1)
+  let pid0 = alist_get(inspect.proc_info(0), "pid")
+  let self_running = sym_running(alist_get(inspect.proc_info(0), "state"))
+  let r1 = inspect.name(cpid, "alpha")
+  let n1 = field_str(inspect.proc_info(cpid), "name")
+  let r2 = inspect.name(cpid, "beta")
+  let n2 = field_str(inspect.proc_info(cpid), "name")
+  let r3 = inspect.name(cpid, repeat("z", 40))
+  let l3 = str.length(field_str(inspect.proc_info(cpid), "name"))
+  let r4 = inspect.name(999, "ghost")
+  let r5 = inspect.name(-1, "ghost")
+  let r6 = inspect.name(0, "ta-main")
+  let n6 = field_str(inspect.proc_info(0), "name")
+  let paged = head_is_zero(inspect.procs(0, 1)) && null?(inspect.procs(500000, 5))
+  let no_such = null?(inspect.proc_info(999))
+  let _ = send(child_pid, 'bye)
+  let _ = recv()
+  let gone = null?(inspect.proc_info(cpid))
+  let r7 = inspect.name(cpid, "post-mortem")
+  let ok = r1 == 0
+    && str.eq(n1, "alpha")
+    && r2 == 0
+    && str.eq(n2, "beta")
+    && r3 == 0
+    && l3 == 32
+    && r4 == -1
+    && r5 == -1
+    && r6 == 0
+    && str.eq(n6, "ta-main")
+    && int?(pid0)
+    && self_running
+    && paged
+    && no_such
+    && gone
+    && r7 == -1
+  if ok {
+    print("NAMES-OK")
+  } else {
+    print("NAMES-BAD r1=" <> str.from_int(r1) <> " n1=" <> n1
+      <> " r2=" <> str.from_int(r2) <> " n2=" <> n2
+      <> " r3=" <> str.from_int(r3) <> " l3=" <> str.from_int(l3)
+      <> " r4=" <> str.from_int(r4) <> " r5=" <> str.from_int(r5)
+      <> " r6=" <> str.from_int(r6) <> " n6=" <> n6
+      <> " self_running=" <> bool_str(self_running) <> " paged=" <> bool_str(paged)
+      <> " no_such=" <> bool_str(no_such) <> " gone=" <> bool_str(gone)
+      <> " r7=" <> str.from_int(r7))
+  }
+  0
+}
+
 fn main() {
   let args = os.args()
   let mode = arg_at(args, 1)
   let sock = arg_at(args, 2)
-  if mode == "fd" {
-    run_fd(sock)
+  // names 模式只跑 TA 侧断言，不连 socket、不等命令，打完一行就退出。
+  if mode == "names" {
+    run_names()
   } else {
-    run_serve(sock)
+    if mode == "fd" {
+      run_fd(sock)
+    } else if mode == "meta" {
+      run_meta(sock)
+    } else if mode == "many" {
+      run_many(sock)
+    } else if mode == "stuck" {
+      run_stuck(sock)
+    } else {
+      run_serve(sock)
+    }
+    command_loop()
   }
-  command_loop()
 }

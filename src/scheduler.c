@@ -536,10 +536,17 @@ static inline int crash_buf_clamp(int n, size_t cap) {
     return (n < 0 || (size_t)n >= cap) ? (int)cap - 1 : n;
 }
 
-static void crash_report_write(VM *vm, int pid, Val reason, const int *frames, int depth) {
+/* name 为 NULL/空串 = 未命名 actor，报告与旧格式逐字节一致；有名字时插在
+ * pid 后面（`** CRASH pid 7 (worker): 'divzero`），"CRASH pid" 与 "'<reason>"
+ * 两个既有子串不变 —— 依赖它们的测试与日志解析不受影响。名字由调用方拷进
+ * 栈缓冲后再传进来（§7-10：裸指针出不了 procs_lock 临界区）。 */
+static void crash_report_write(VM *vm, int pid, const char *name, Val reason, const int *frames,
+                               int depth) {
     char buf[4096];
     size_t cap = sizeof buf;
-    int n = crash_buf_clamp(snprintf(buf, cap, "** CRASH pid %d: '", pid), cap);
+    int n = (name && *name)
+                ? crash_buf_clamp(snprintf(buf, cap, "** CRASH pid %d (%s): '", pid, name), cap)
+                : crash_buf_clamp(snprintf(buf, cap, "** CRASH pid %d: '", pid), cap);
     if (val_is_symbol(reason)) {
         const char *rname = vm_symbol_name(vm, val_get_symbol(reason));
         n = crash_buf_clamp(n + snprintf(buf + n, cap - (size_t)n, "%s", rname ? rname : "?"), cap);
@@ -600,7 +607,12 @@ void proc_die(VM *vm, Proc *p, Val reason) {
         if (p->mem != NULL) {
             int frames[64];
             int depth = vm_walk_stack(vm, p, frames, 64);
-            crash_report_write(vm, p->pid, reason, frames, depth);
+            /* 名字表是 procs_lock 保护的，而报告在无锁段里打 ⇒ 先拷进栈缓冲，
+             * 报告只吃这个缓冲（§7-10：直接把 vm_proc_name_get 的裸指针传
+             * 出去就是 UAF + data race）。 */
+            char name[VM_PROC_NAME_MAX + 1];
+            vm_proc_name_copy(vm, p->pid, name);
+            crash_report_write(vm, p->pid, name, reason, frames, depth);
         }
         /* main_crashed flag itself is set at proc_die entry above */
     }
@@ -609,6 +621,9 @@ void proc_die(VM *vm, Proc *p, Val reason) {
     pthread_mutex_lock(&vm->procs_lock);
     vm->procs[p->pid] = NULL;
     vm->procs_count--;
+    /* 名字条目的删除落在这段持锁区里（§7-10）：与清槽同一个临界区，所以
+     * 「槽还在」与「名字还在」不会分叉；长跑 lifetime 下条目被 free，不涨。 */
+    vm_proc_name_clear(vm, p->pid);
     pthread_mutex_unlock(&vm->procs_lock);
 
     /* Stop VM when no live processes remain.
@@ -737,7 +752,9 @@ void proc_oom_finish(VM *vm, Proc *p) {
     Val reason = val_symbol((uint32_t)sym);
     int frames[64];
     int depth = vm_walk_stack(vm, p, frames, 64);
-    crash_report_write(vm, p->pid, reason, frames, depth);
+    char name[VM_PROC_NAME_MAX + 1];
+    vm_proc_name_copy(vm, p->pid, name);
+    crash_report_write(vm, p->pid, name, reason, frames, depth);
     /* 现场报告：旧 arena 还活着才有得看（下面几行就 free 了）。'oom 的
      * 「为什么」几乎总在「这个 actor 手里攥着什么」里 —— 见 gc.c。 */
     gc_heap_report(p);
