@@ -24,7 +24,7 @@
 # 环境变量：
 #   TA_1M_N               worker 数，默认 1000000（缩小规模：200000，sanitizer 用）
 #   TA_1M_STABLE_SECONDS  稳态观察窗口秒，默认 30（同 run_1m_actor.sh 的口径）
-#   TA_1M_REPEAT          每条时序的重复次数，默认 3（取中位数）
+#   TA_1M_REPEAT          每条时序的重复次数，默认 5（取中位数；单次/3 次的首样本恒冷）
 #   TA_1M_SPAWN_TIMEOUT   等 spawn 完的上限秒，默认 1800
 #   TA_1M_KEEP=1          保留临时目录（现场排查）
 #   TA_INSPECT_TAVM       换一个 tavm（树外 TSAN 副本用；默认 $PROJECT_DIR/tavm）
@@ -55,7 +55,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 TAVM="${TA_INSPECT_TAVM:-$PROJECT_DIR/tavm}"
 N="${TA_1M_N:-1000000}"
 STABLE_SECONDS="${TA_1M_STABLE_SECONDS:-30}"
-REPEAT="${TA_1M_REPEAT:-3}"
+REPEAT="${TA_1M_REPEAT:-5}"
 SPAWN_TIMEOUT="${TA_1M_SPAWN_TIMEOUT:-1800}"
 KEEP="${TA_1M_KEEP:-0}"
 
