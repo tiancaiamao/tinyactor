@@ -90,7 +90,7 @@ cases="describe-shape unknown-method params-error garbage-line half-packet stop-
        exit-without-stop serve-twice serve-fd serve-unix-fail busy-reject proc-meta
        proc-paging proc-prims proc-stuck proc-stack vm-dump stack-dead stack-churn
        heap-objects heap-trunc heap-stats heap-prims
-       oom-none oom-last oom-stopping oom-prims trace-rpc
+       oom-none oom-last oom-stopping oom-prims trace-rpc trace-live
        prof-rpc prof-alloc prof-both prof-args prof-race prof-stop-pending
        reject-serve-unix-type reject-stop-arg reject-serve-unix-arity
        reject-inspect-name-type reject-inspect-procs-type
