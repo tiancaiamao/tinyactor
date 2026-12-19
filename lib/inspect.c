@@ -1829,6 +1829,20 @@ static void inspect_reject_busy(int fd) {
     if (fd_set_blocking(fd) == 0) {
         (void)write_all(fd, body, (int)(sizeof body - 1));
         shutdown(fd, SHUT_WR);
+        /* 排干没读的请求字节再关：带着未读数据 close 的 socket，Linux 会让
+         * 对端 read 到 ECONNRESET（macOS 回 0）——「忙拒 = -32000 + 优雅关
+         * 闭」的 EOF 半边就得在全平台成立。有界排干：塞数据的客户端最多
+         * 吃一个 RST，不会拖住服务线程。 */
+        if (fd_set_nonblocking(fd) == 0) {
+            char drain[4096];
+            size_t total = 0;
+            while (total < 65536) {
+                ssize_t n = read(fd, drain, sizeof drain);
+                if (n <= 0)
+                    break;
+                total += (size_t)n;
+            }
+        }
     }
     close(fd);
 }
