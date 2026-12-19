@@ -36,6 +36,10 @@
  * 唯一写者线程），全进程 inflight 字节数以 CAS 限流；满则丢弃 + 计数，
  * 写者恢复时补一条 DROP 记录。热路径不持锁；flush 是 condvar 握手，
  * 排空所有队列后 fsync（只给测试断言 / 关停路径用）。
+ *
+ * 活进程可读：写者线程每 TRACE_FLUSH_NS 把自己攒下的 stdio 缓冲 fflush 一次
+ * （只 fflush 不 fsync）——sink 文件在进程还在跑的时候就对解码器可见，
+ * 滞后上界 ≈ TRACE_FLUSH_NS + 一轮 drain。生产者的每条记录仍然零 I/O。
  */
 #include <errno.h>
 #include <pthread.h>
@@ -59,6 +63,9 @@
 #define TRACE_DEFAULT_SIZE (1u << 20) /* 4 × 1 MiB 总预算 */
 #define TRACE_QUEUE_CAP (1u << 16)    /* 每 worker 64 KiB 字节环 */
 #define TRACE_LEDGER_NAME "trace-spans.bin"
+/* 写者线程两次 fflush 之间最小间隔：时间门（不是每批）⇒ 稳态下算记录速率
+ * 无关，最多 10 次/秒 syscall；这就是「活进程可读」的滞后预算。 */
+#define TRACE_FLUSH_NS (100 * 1000000LL)
 
 typedef enum {
     TR_SPAWN = 1,
@@ -90,6 +97,9 @@ struct TraceSink {
     char *fname;
     char *ledger_name;
     uint64_t seq;
+    /* 上一次 fflush 的时刻（mono_ns）。写者线程独占；0 = 还没刷过 ⇒ 第一批
+     * 记录立刻落盘（mono_ns 是开机以来的纳秒，恒大于 TRACE_FLUSH_NS）。 */
+    int64_t last_flush_ns;
     /* 当前文件已写字节。writer 线程独占写，内省模块（trace.status）在
      * 另一条线程上读 ⇒ 必须原子（relaxed 就够：它只是个计数，不守任何
      * 不变量）。原本是普通 uint64，内省模块读它就是 data race。 */
@@ -268,6 +278,9 @@ static void write_header(FILE *f, int64_t epoch_ns, int64_t mono_ns, uint64_t se
 static void write_file_header(TraceSink *s) {
     write_header(s->f, s->epoch_ns, s->mono_ns, s->seq);
     atomic_store_explicit(&s->file_bytes, TRACE_HEADER, memory_order_relaxed);
+    /* 文件头立刻交给 OS：ring 文件从被创建那一刻起就是一份合法的（空）trace
+     * 文件，活进程期间 decode 不会再撞「too short for a header」。 */
+    fflush(s->f);
 }
 
 static void rotate_file(TraceSink *s) {
@@ -377,6 +390,15 @@ static void wait_1ms(TraceSink *s) {
     pthread_cond_timedwait(&s->cv, &s->mu, &until);
 }
 
+/* 把 stdio 缓冲交给 OS 页缓存——不 fsync：解码器只 read，不等介质。写者
+ * 线程独占 FILE*，与 write_record 同一个 owner，无锁。 */
+static void flush_buffers(TraceSink *s) {
+    if (s->f)
+        fflush(s->f);
+    if (s->ledger)
+        fflush(s->ledger);
+}
+
 static void drain_all(TraceSink *s) {
     int progressed;
     do {
@@ -387,6 +409,12 @@ static void drain_all(TraceSink *s) {
         uint64_t before = atomic_load_explicit(&s->reported, memory_order_relaxed);
         write_drop_marker(s);
         progressed |= before != atomic_load_explicit(&s->reported, memory_order_relaxed);
+        /* 空转的轮不调（闲着时零 syscall）；写得再多也只在时间门开时刷一次
+         * ⇒ 成本与记录速率无关。生产者那边一个字节的额外开销都没有。 */
+        if (progressed && mono_ns() - s->last_flush_ns >= TRACE_FLUSH_NS) {
+            flush_buffers(s);
+            s->last_flush_ns = mono_ns();
+        }
     } while (progressed);
 }
 
@@ -410,14 +438,11 @@ static void *trace_writer(void *arg) {
 
         pthread_mutex_lock(&s->mu);
         if (flushing) {
-            if (s->f) {
-                fflush(s->f);
+            flush_buffers(s);
+            if (s->f)
                 fsync(fileno(s->f));
-            }
-            if (s->ledger) {
-                fflush(s->ledger);
+            if (s->ledger)
                 fsync(fileno(s->ledger));
-            }
             atomic_store_explicit(&s->flush_done, target, memory_order_release);
             pthread_cond_broadcast(&s->cv);
         }
@@ -559,6 +584,7 @@ int trace_sink_start(VM *vm, const char *dir, int count, int64_t size) {
     s->epoch_ns = real_ns();
     s->mono_ns = mono_ns();
     write_header(s->ledger, s->epoch_ns, s->mono_ns, 0);
+    fflush(s->ledger); /* 同上：空 ledger 也是一份合法文件 */
     s->count = count;
     s->file_size = (uint64_t)size;
     s->budget = count * size;

@@ -13,6 +13,7 @@
 //       heap-objects / heap-trunc / heap-stats / heap-prims（P1-T3 内存账）/
 //       oom-none / oom-last / oom-stopping / oom-prims（P1-T3b oom.last）/
 //       trace-rpc（P1-T3b trace.set / trace.groups / trace.status）/
+//       trace-live（P3-T9c：活进程期间 sink 文件就可解）
 //       prof-rpc / prof-alloc / prof-both / prof-args / prof-race（P2-T5 profiler 四件套）/
 //       prof-stop-pending（P2-T5b：prof.stop 收口还没被 worker 认领的 prof.start）
 //（crash-name 与 trace 的 decode 由 run_inspect_tests.sh 在日志里看，见那边的注释）
@@ -2018,6 +2019,76 @@ fn case_trace(base) {
   }
 }
 
+// 磁盘上的字节数（file.stat 回 [size, mtime]，失败回 -1）。活进程期间要看的
+// 是「磁盘上那份」，不是 trace.status 的计数 —— 两者可以一真一假（修前就是）。
+fn stat_size(path : String) -> Int {
+  match file.stat(path) {
+    xs when cons?(xs) -> match list.nth(xs, 0) {
+      n when int?(n) -> n
+      _ -> -1
+    }
+    _ -> -1
+  }
+}
+
+// 等磁盘上出现**记录**：500 × 10 ms = 5 s 上限。回最后一次读到的值。
+// 判据是「超过 64B 文件头」而不是「> 0」——文件头在 sink 建好那一刻就落盘了
+// （它本身也是活进程可读的一部分），拿 > 0 当判据会立刻返回、随后解出个空文件。
+fn wait_record_bytes(path : String, i : Int) -> Int {
+  let n = stat_size(path)
+  if n > 64 || i <= 0 {
+    n
+  } else {
+    let _ = time.sleep(10)
+    wait_record_bytes(path, i - 1)
+  }
+}
+
+// P3-T9c：sink 文件在**活进程**期间就可读。events on → spawn 一批 actor →
+// 不停进程，光看磁盘上的 ring 文件：先等它涨出文件头之外的记录（≤ 5 s），再对这份
+// 「还在被写」的文件跑 tools/trace_decode，必须解得出已发生的 spawn/park 记录
+// （末尾半条记录解码器容忍并报清楚，退出码仍是 0）。
+// 修前这条必红：write_record 只 fwrite 进 stdio 缓冲，只有显式 trace.flush 或
+// 收场 fclose 才落盘 ⇒ 活进程期间文件恒 0 字节，decode 只会报 too short。
+fn case_trace_live(base) {
+  let dir = trace_dir(base, "td")
+  match start("trace", base <> "-tl") {
+    Fixture(p, out, sock, ready) -> {
+      let c = connect_retry(sock, 500)
+      let set1 = result_of(ask(c, 920, "trace.set", "{\"dir\":\"" <> dir <> "\"}"))
+      let ok_set = str.eq(str_field(set1, "sink_dir"), dir)
+      let g1 = result_of(ask(c, 921, "trace.groups", "{\"groups\":[\"sched\"]}"))
+      let ok_groups = groups_has(g1, "sched")
+      let _ = send_cmd(p, "spawn")
+      let spawned = str.trim(read_line(out))
+      let ring = ring_path(dir)
+      // 轮询期间进程一直活着（socket 还在），下面的 decode 也是趁活着的。
+      let fbytes = wait_record_bytes(ring, 500)
+      let alive = file.exists(sock)
+      let st = result_of(ask(c, 922, "trace.status", "{}"))
+      let dec = decode_run(ring)
+      let text = dec_text(dec)
+      let ok_live = fbytes > 64 && dec_code(dec) == 0
+        && (str.index_of(text, "\"kind\":\"spawn\"") >= 0
+          || str.index_of(text, "\"kind\":\"park\"") >= 0)
+      // 收场照旧：stop 之后进程要正常退出（活进程期间 flush 的改动不能弄坏
+      // 收场路径）。
+      let _ = send_cmd(p, "stop")
+      let stopped = str.trim(read_line(out))
+      let code = process.wait(p)
+      let _ = net.close(c)
+      let ok = ok_set && ok_groups && ok_live && alive == 1
+        && str.eq(spawned, "SPAWNED") && str.eq(stopped, "STOPPED 0") && code == 0
+      finish_case("trace-live", ok,
+        "set=" <> json.write(set1) <> " g1=" <> json.write(g1)
+          <> " fbytes=" <> str.from_int(fbytes) <> " alive=" <> str.from_int(alive)
+          <> " st=" <> json.write(st) <> " dec=" <> str.from_int(dec_code(dec))
+          <> " spawned=" <> spawned <> " stopped=" <> stopped
+          <> " code=" <> str.from_int(code) <> " text=" <> str.substr(text, 0, 200))
+    }
+  }
+}
+
 // ---- P2-T5 profiler 四件套（prof.start / prof.dump / prof.stop / prof.status） ----
 // 注意：fixture 的 socket 与 trace_dir 都是 base-<tag>，两条 tag 必须岔开。
 
@@ -2780,6 +2851,7 @@ fn main() {
     + case_oom_stopping(base)
     + case_oom_prims(base)
     + case_trace(base)
+    + case_trace_live(base)
     + case_prof_rpc(base)
     + case_prof_alloc(base)
     + case_prof_both(base)
