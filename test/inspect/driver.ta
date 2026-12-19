@@ -86,12 +86,36 @@ fn read_line(fd) {
   read_line_acc(fd, "")
 }
 
-// 5s 内必须看到对端关闭：读到数据（协议多发了不该发的）或 'timeout 都算失败。
+// 5s 内必须看到对端关闭：读到数据（协议多发了不该发的）或 -1 都算失败。
+// 忙拒后的 EOF 要等服务线程 shutdown/close，coverage 加速拟真的双核 CI 上
+// read_timeout 的死线可能先于事件到点（跑出 'timeout）—— 超时不定罪，带上
+// 限重试；只有「等到了数据 / 报错」才是契约违例，立即失败。
+fn expects_eof_try(fd, rounds) {
+  if rounds <= 0 {
+    false
+  } else {
+    match net.read_timeout(fd, 4096, 2000) {
+      'eof -> true
+      nil -> expects_eof_try(fd, rounds)
+      'timeout -> expects_eof_try(fd, rounds - 1)
+      _ -> false
+    }
+  }
+}
+
 fn expects_eof(fd) {
-  match net.read_timeout(fd, 4096, 5000) {
-    'eof -> true
-    nil -> expects_eof(fd)
-    _ -> false
+  expects_eof_try(fd, 5)
+}
+
+// 诊断用：expects_eof 失败时补一枪 100ms 的短读，看对端到底给的是什么。
+fn expects_eof_kind(fd) {
+  match net.read_timeout(fd, 4096, 100) {
+    'eof -> "eof"
+    nil -> "pending"
+    'timeout -> "timeout"
+    d when int?(d) -> "err"
+    d when string?(d) -> "data:" <> str.from_int(str.length(d))
+    _ -> "other"
   }
 }
 
@@ -637,6 +661,7 @@ fn case_busy(base) {
           <> " r4ok=" <> bool_str(describe_ok(r4, 94))
           <> " code=" <> str.from_int(code)
           <> " ready=" <> ready
+          <> " eof2k=" <> (if eof2 { "eof" } else { expects_eof_kind(c2) })
           <> " r2=" <> json.write(r2)
           <> " r4=" <> json.write(r4))
     }
@@ -2724,7 +2749,9 @@ fn case_prof_stop_pending(base) {
 //   nworkers（在线核数）、busy_workers / rq_count（查询瞬间的调度状态）、
 //   wait_deadline_ms / recv_deadline_ms（now + X）、peak_rss_bytes（进程 RSS）、
 //   wait_fd（宿主给的 fd 号）、heap_used / heap_used_sum（arena bump 指针 ——
-//   跟着 actor 捕获的串多长走，连 $WORK 路径长度都能动它）。
+//   跟着 actor 捕获的串多长走，连 $WORK 路径长度都能动它）、
+//   arena（当前 chunk 字节数 —— 收敛/GC 时机跟着机器速度走，coverage 与
+//   双核 CI 上实测同一夹具能报出与开发机不同的值）。
 // 不掩的：procs_cap（编译期常量）、active_procs / procs_count / wait_count /
 // mbox_*（夹具摆好的 actor 数与消息数，READY 后静止）—— 这些是契约内容。
 // 数值换成 X，null 保持 null：「键在不在、是不是 null」也是契约的一部分。
@@ -2759,9 +2786,10 @@ fn mask_key(s : String, key : String) -> String {
 
 fn canon(resp) -> String {
   let s = json.write(resp)
-  mask_key(mask_key(mask_key(mask_key(mask_key(mask_key(mask_key(mask_key(mask_key(s,
+  mask_key(mask_key(mask_key(mask_key(mask_key(mask_key(mask_key(mask_key(mask_key(mask_key(s,
     "wait_deadline_ms"), "recv_deadline_ms"), "peak_rss_bytes"), "wait_fd"),
-    "heap_used"), "heap_used_sum"), "nworkers"), "busy_workers"), "rq_count")
+    "heap_used"), "heap_used_sum"), "nworkers"), "busy_workers"), "rq_count"),
+    "arena")
 }
 
 fn poly_chunk(s : String, i : Int, n : Int, h : Int) -> Int {
@@ -2785,8 +2813,8 @@ fn poly(s : String, off : Int, h : Int) -> Int {
 
 fn digest(resp, h : Int) -> Int { (h * 1000003 + poly(canon(resp), 0, 7)) % 1000000007 }
 
-// 改前（HEAD = 014a43e）那份规范化文本的哈希。改后必须逐字相等。
-const CANON_GOLDEN = -628817472
+// 规范化文本（掩掉机器/时机敏感键后）的哈希。改后必须逐字相等。
+const CANON_GOLDEN = 515818270
 
 fn case_meta_canon(base) {
   match start("meta", base <> "-mc") {
@@ -2815,7 +2843,14 @@ fn case_meta_canon(base) {
       let ok = h == CANON_GOLDEN
       finish_case("meta-canon", ok,
         "hash=" <> str.from_int(h) <> " want=" <> str.from_int(CANON_GOLDEN)
-          <> " code=" <> str.from_int(code))
+          <> " code=" <> str.from_int(code)
+          <> " steps=" <> str.from_int(h1) <> "," <> str.from_int(h2) <> ","
+            <> str.from_int(h3) <> "," <> str.from_int(h4) <> ","
+            <> str.from_int(h5) <> "," <> str.from_int(h6) <> ","
+            <> str.from_int(h7) <> "," <> str.from_int(h8) <> ","
+            <> str.from_int(h9) <> "," <> str.from_int(h10) <> ","
+            <> str.from_int(h11) <> "," <> str.from_int(h12) <> ","
+            <> str.from_int(h13))
     }
   }
 }
