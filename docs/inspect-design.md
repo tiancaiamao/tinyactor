@@ -143,7 +143,7 @@ inspect.serve_unix(path) / inspect.serve(fd)      lib/inspect.c（新，C 模块
 VM 层的「配合面」（ta.h 声明；实现落在既有文件 api.c / scheduler.c / prof.c / gc.c / trace.c）
   ├─ 快照函数：加锁在内、返回普通 C 结构（槽分页、pin+走栈、arena 直方图、计数、'oom 报告、名字）
   ├─ 采集钩子：alloc 采样（ta_inline.h 一行 → prof.c）、ProfState 双权重 + dump 拆分、trace 两个薄入口
-  └─ 收场钩子：VM 一个反向函数指针（照 timer_deadline_hook），vm_free / main.c:995 调它停 lib 线程
+  └─ 收场钩子：VM 一个反向函数指针（照 timer_deadline_hook），vm_free / main.c:1001 调它停 lib 线程
 ```
 **协议处理在 C 里，不在 TA 里** —— 服务端必须能在一个被卡住的调度器旁边跑。
 
@@ -161,7 +161,8 @@ inspect 是**可选库**，不是 VM 的必备能力。分工原则一句话：*
 | **src 里不许出现的东西** | 任何 `#include` 到 lib、任何对 lib 符号的引用、`main.c` 里的模块注册（懒 dylib 由 `find_cfunc_autoload` 装载）、inspect 专用的 `vm_register_*`。`api.c` 的 `vm` 模块**不新增** cfunc（设计稿 r16 之前写的 `vm.name` 等 8 个原语改名为 `inspect.*`，落在 lib） |
 
 VM 新增成员因此从四个变五个（多一个收场钩子指针）；除此之外 src 的改动都是「把既有函数抽薄 / 加一处钩子」，
-不新增采集器、不新增调度器机制。`TA_ABI_VERSION` 随 ta.h 结构变更递增，模块全部重建。
+不新增采集器、不新增调度器机制。`TA_ABI_VERSION` 随 ta.h 结构变更递增，模块全部重建
+（现值 **12**，`ta.h:44`；11 = 分配采样半边的字段/入口，12 = profiler 输出半边 `ProfSnapshot`/`prof_dump_kinds`/`PROF_OUT_*`）。
 
 
 ### 5.2 新增接口（签名级）
@@ -169,10 +170,12 @@ VM 新增成员因此从四个变五个（多一个收场钩子指针）；除�
 `ta.h`：
 
 ```c
-/* inspect：一条独立的服务线程。 */
-int  vm_inspect_serve_fd(VM *vm, int fd);             /* 接管 fd（§7-4）；已有一个服务 → -1 */
-int  vm_inspect_serve_unix(VM *vm, const char *path); /* listen+accept 全在服务线程里做 */
-void vm_inspect_stop(VM *vm);                         /* 幂等；vm_free 无条件调 */
+/* inspect：一条独立的服务线程。C 入口是 lib/inspect.c 的 cfunc
+ * inspect_c_serve(fd) / inspect_c_serve_unix(path)（TA 名 inspect.serve / inspect.serve_unix），
+ * 已有一个服务 → -1；收场靠下面这个钩子（ta.h:884），不导出函数： */
+void (*inspect_stop_hook)(VM *vm); /* serve 成功时登记 inspect_stop（幂等：清钩子 → shutdown
+                                    * 阻塞的 read/accept → join → 删 socket 文件 → 还状态）；
+                                    * vm_free（src/api.c:660）与 main.c:1001 无条件调 */
 
 /* 名字表：只存已命名的 actor（动态数组 {pid,name}，按需增长；不许按 pid 索引 procs_cap） */
 void vm_proc_name_set(VM *vm, int pid, const char *s, int len); /* ≤32 B，重复命名=覆盖 */
@@ -231,26 +234,43 @@ void alloc_prof_bump(Proc *p, int before, int after);  /* prof.c：算跳档字�
                                               * 取锁必须 pthread_mutex_trylock：被占就丢掉这次样本
                                               * （理由见 §7-19 —— 本函数会在持 procs_lock 时被调） */
 
-/* VM 新增成员正好五个：三个数据字段 + 一把专用 mutex + 一个收场钩子指针（一个都不进 Proc；ta.h:786 是 VM 尾部） */
+/* VM 新增成员正好五个：三个数据字段 + 一把专用 mutex + 一个收场钩子指针（一个都不进 Proc；ta.h:855-890 是 VM 尾部这几行） */
 atomic_int alloc_prof_shift;   /* 初值 0（关）；prof.start 带 "alloc" 时置
                                 * clamp(round_pow2(alloc_sample_bytes))，缺省 262144 ⇒ 18，
-                                * 范围 [12,24]（4 KiB..16 MiB）。初值与 vm->prof_on（ta.h:777）同构，
+                                * 范围 [12,24]（4 KiB..16 MiB）。初值与 vm->prof_on（ta.h:855）同构，
                                 * 置位只发生在 prof.start 被认领时 */
-atomic_uintptr_t inspect_prof_req; /* §5.6 的投递槽（action + kinds + alloc_shift + dir*）；
-                                    * worker 在 scheduler.c:1304 旁边 atomic_exchange 认领 */
+atomic_uintptr_t inspect_prof_req; /* §5.6 的投递槽（kinds + alloc_shift + dir*，见下面的 InspectProfReq）；
+                                    * **认领/收口全走 atomic_exchange**，三处：worker_loop 顶部
+                                    * （scheduler.c 的 inspect_prof_consume，正常武装）、lib/inspect.c
+                                    * 的 prof.stop（撤销还没被 worker 认领的 start）、src/api.c 的
+                                    * vm_free（进程收场兜底）。谁取出来谁 free（结构体与其中的 dir） */
 void *oom_report;              /* §5.8 的 'oom 报告缓冲（8 KiB 文本 + 长度），配一把专用 mutex */
 void (*inspect_stop_hook)(VM *vm); /* 收场钩子（照 timer_deadline_hook 范式）：lib/inspect.c 在 serve 时登记、
-                                    * stop 时自清；vm_free 第一句与 main.c:995 之前调它。NULL = 没起过服务 */
+                                    * stop 时自清；vm_free 第一句与 main.c:1001 之前调它。NULL = 没起过服务 */
 pthread_mutex_t oom_mutex;     /* 保护 oom_report。⚠️ vm_new 是 calloc ⇒ 必须显式
                                 * pthread_mutex_init(&vm->oom_mutex, NULL)（照 api.c:217-223 那块既有
                                 * 范式；对全零 mutex 调 lock 在 macOS 上是 UB —— PTHREAD_MUTEX_INITIALIZER
                                 * 不是全零），vm_free 里 pthread_mutex_destroy */
 
-/* prof.c：一个 ProfState 两个权重（ns / bytes）；既有 prof_arm 变成 kinds="cpu" 的薄封装 */
-int  prof_arm_kinds(VM *vm, const char *base, int kinds, int alloc_shift); /* kinds: PROF_CPU|PROF_ALLOC */
+/* prof.c：一个 ProfState 两个权重（ns / bytes）；既有 prof_arm 变成 kinds="cpu" 的薄封装。
+ * 采样半边（§5.8.1）—— 热路径里只调上面两个 inline： */
+int  prof_arm_kinds(VM *vm, const char *base, int kinds, int alloc_shift); /* PROF_CPU|PROF_ALLOC；档位夹 [12,24] */
 void prof_collect_bytes(VM *vm, Proc *p, int64_t bytes); /* 与 prof_collect(prof.c:213) 同一个表、同一把锁 */
-void prof_dump_kinds(VM *vm, const char *dir, int kinds); /* 写 <dir>/prof-<n>.* 与 <dir>/alloc-<n>.* */
-int  prof_top_stacks(VM *vm, int kinds, int n, char *out, int cap); /* prof.dump 的 top 列表 */
+typedef struct { int kinds; int alloc_shift; char *dir; } InspectProfReq; /* dir 非空（lib 构造时校验） */
+
+/* 输出半边（§5.6）—— **一个出口出 files + top**：两者吃同一份快照，同一个 n */
+typedef struct { ProfEntry *entries; int count;
+                 uint64_t total_ns, total_bytes, total_samples, total_alloc_samples,
+                          wall_start_ns; } ProfSnapshot;
+int  prof_snapshot_take(struct ProfState *ps, ProfSnapshot *out, uint64_t *out_seq); /* ps->lock 内深拷表 + ++dump_seq */
+void prof_snapshot_free(ProfSnapshot *s);
+int  prof_dump_kinds(VM *vm, const char *dir, int kinds, int top_n, char *top, int top_cap,
+                     uint64_t *out_seq); /* → PROF_OUT_* 掩码（PROF_OUT_CPU_JSON|CPU_FOLDED|ALLOC_JSON|
+                                          *   ALLOC_FOLDED，0 = 一个都没写成）；-1 = 没得 dump
+                                          *   （dir==NULL / top_cap<0 / vm->prof==NULL / 拷表失败，
+                                          *   此时 *out_seq 不动）。top 是文本契约（§7-33），一行不打印 */
+/* prof.c 私有（不进 ta.h）：ProfState.inspect_armed —— prof_arm_kinds 置 1、prof_arm 标回 0，
+ * prof_finish 见到它就只清表释放（§7-32） */
 ```
 
 注册走**懒 dylib**范式（`lib/net.c:1179-1194` / `lib/timer.c:295-302`）：`lib/inspect.c` 导出
@@ -289,7 +309,7 @@ int  prof_top_stacks(VM *vm, int kinds, int n, char *out, int cap); /* prof.dump
 | `proc_die` 释放 | `scheduler.c:705-710`（`free(p->mem)` / `free(gc_to)` / `proc_set_mem(NULL,0)` + 清 `gc_to`/`heap_ptr`/`gc_pending`） | 否（`:690` 已放，`:716` 才再拿；但**槽早在 `:605-608` 就已持锁清掉**，这就是 DEAD pin 的根据） | 需要 owner ⇒ 只能发生在 RUNNING 上 ⇒ 被 §5.3 的 mbox_lock pin 排除 |
 | `proc_oom_finish` 换 arena | `scheduler.c:745-753` | 否 | 同上（自己线程、正在 die） |
 | GC 换半区 | `gc.c:218` `proc_set_mem(p, p->gc_to, …)` | 否 | 同上（自己线程在跑） |
-| `vm_free` | `api.c:295+` | — | 线程都已 join；**`vm_inspect_stop()` 须是 `vm_free` 第一句（`api.c:296-297` 之后），且 `main.c:995` 也要先停（§5.6）** |
+| `vm_free` | `api.c:295+` | — | 线程都已 join；**`vm->inspect_stop_hook(vm)` 须是 `vm_free` 的第一句（`api.c:659-661`，`if (!vm) return;` 之后），且 `main.c:1001` 也要先停（§5.6）** |
 
 因此两条纪律：
 
@@ -343,13 +363,20 @@ int  prof_top_stacks(VM *vm, int kinds, int n, char *out, int cap); /* prof.dump
 ```
 
 - `side` ∈ `readonly` / `mutating` / `dangerous`（P0 只有前两档）。
+- **`describe` 的 `params` 就是 `inspect_methods[].params` 原文**（`lib/inspect.c:978`）：可选标量写类型
+  后缀（`"limit":"int?"`），**可选数组写键后缀**（`"kinds?":["string"]` —— `["string"]?` 不是合法
+  JSON，所以不那样写；§7-37）。
 - **分页用槽下标**：`proc.list {offset?, limit?}`（`limit` 默认 100、上限 1000；`vm.dump`
   带栈，默认 20、上限 100），回 `{procs:[…], next_offset: 984|null, truncated: bool}`。
   `next_offset` = 下一条要扫的槽下标，`null` 表示扫到底了 —— 这样既不用为了 `total`
-  扫全表（1M 槽的锁内扫描），也不假装是一致快照。
+  扫全表（1M 槽的锁内扫描），也不假装是一致快照。**`proc.list` 的 `truncated` 恒 `false`**
+  （它不采栈），翻页只认 `next_offset`（§7-27）。
 - 过滤条件写死：**槽非 NULL 就列出**（`state` 可以是 `dead`）。
 - 错误码：`-32601` 无此方法；`-32602` 参数错；`-32603` 内部错 / 行超长；
   `-32000` 运行时拒绝；`-32002` VM 收场中（§5.6）。
+  两条 P2 落的 `-32602` 判据：**params 里有装不下的键名**（键名定长缓冲解不开 ⇒ 整条拒，派发层
+  `params_keys_fit` 先过一遍，§7-36）；**`prof.dump` 要了没武装的 kind**（`"cpu sampling not
+  armed"` / `"alloc sampling not armed"`，§7-38）。
 
 **字段可读性（实现者必读：哪些字段在非 pin 状态下必须回 `null`）**
 
@@ -374,9 +401,9 @@ int  prof_top_stacks(VM *vm, int kinds, int n, char *out, int cap); /* prof.dump
 
 | 情况 | 判据 | 命令 |
 |---|---|---|
-| 已有 inspect 服务 | `serve_fd` 时已有 | 任何 |
+| 已有 inspect 服务 | `inspect_state_start`（`lib/inspect.c`）查重时命中（同一 VM 只许一个 `InspectState`）；这一条**不走 JSON-RPC**，cfunc 直接回 `-1` | `inspect.serve` / `inspect.serve_unix` |
 | 第二个并发连接 | accept 后立刻检测 busy → 回一条并 close（**不许让第二个连接阻塞在 read 上**） | 任何 |
-| **正在采**（任一来源：`--profile` / `TA_PROF=1` / `TA_PROF_REQ`+USR2 / 上一次 `prof.start` 还没 `stop`） | `atomic_load(&vm->prof_on) != 0 \|\| atomic_load(&vm->alloc_prof_shift) != 0`（`ta.h:777`；两个都是 atomic 门） | `prof.start`（**不区分 kinds**：CPU 与分配共用一份 `ProfState`） |
+| **正在采**（任一来源：`--profile` / `TA_PROF=1` / `TA_PROF_REQ`+USR2 / 上一次 `prof.start` 还没 `stop`） | `atomic_load(&vm->prof_on) != 0 \|\| atomic_load(&vm->alloc_prof_shift) != 0`（`ta.h:855`/`:870`；两个都是 atomic 门）**加一条**：槽里已有一份还没被 worker 认领的 `prof.start`（两个门都还是 0 的窗口，靠抢槽的 CAS 拦，抢不到同回 `-32000`、自己那份原地 free，§7-34） | `prof.start`（**不区分 kinds**：CPU 与分配共用一份 `ProfState`） |
 | 已有 trace sink（一进程一次，`trace.c:539-540`） | `vm->trace_sink != NULL` | `trace.set` |
 
 **P0 命令表**
@@ -389,10 +416,10 @@ int  prof_top_stacks(VM *vm, int kinds, int n, char *out, int cap); /* prof.dump
 | `proc.stack` | readonly | `{pid,state,exact,depth,truncated,frames[]}`；不信 §5.3 表的状态 → `exact:false, frames:[]` |
 | `vm.dump` | readonly | `proc.list` 每项 + 各自 `frames`（分页同上） |
 | `vm.stats` | readonly | `{active_procs,procs_count,procs_cap,busy_workers,nworkers,rq_count,wait_count,mbox_bytes_total}`；**`procs_count` 是普通 int（`ta.h:580`），必须持 `procs_lock` 读**（写者 `scheduler.c:362-365`/`:605-608` 都在锁里）；`procs_cap`/`nworkers` 建完不变，其余是 atomic。`mbox_bytes_total` **没有 VM 级字段**，和 `heap.stats` 一样是扫 `procs[]` 累加 `p->mbox_bytes`（`ta.h:336`，原子读） |
-| `prof.start` | mutating | `{kinds?:["cpu","alloc"], dir, alloc_sample_bytes?}`（`kinds` 缺省 = `["cpu"]`） → 投递 arm（§5.6）→ `{armed:true, kinds, alloc_sample_bytes, out_dir, base:"<dir>/prof-live"}`；`kinds` 默认 `"cpu"`（保住既有 `prof_arm` 语义）；`alloc_sample_bytes` 默认 262144，先四舍五入到 2 的幂再夹到 `[4 KiB, 16 MiB]`，JSON 回夹完的真实值。**`dir` 不存在（`stat` 不是目录）→ `-32602`**：`prof_write_file` 的 `fopen` 失败（`prof.c:434`）就返回 0 个文件、只往目标进程 stderr 打一行（D9 唯一残留），不校验就成了「说好了却什么都没有」。⚠️ 另注：`prof_dump_live`（`prof.c:469-485`）**成功路径也打 stderr**（`:483` `profiler dump written: …`，`ta.h:936` 的注释就这么写着）⇒ 不能拿它改成 inspect 版，要另起 `prof_dump_kinds`（§5.6），区别就是不打这一行 |
-| `prof.dump` | mutating | `{dir?, kinds?}` → 当场写一轮 `<dir>/prof-<n>.{json,folded}`（CPU）与 `<dir>/alloc-<n>.{json,folded}`（分配），**不停采样**（`prof_dump_snapshot` 语义，`prof.c:445`）；回 `{files:[…], top:{cpu:[{stack,weight_us,pct}],alloc:[{stack,bytes,pct}]}}`（top 各 10 条，栈用 `;` 拼、根→叶；`pct` 一位小数（0.0–100.0）；`pct` 的分母各算各的、都取自快照 —— CPU 是 `total_ns`、分配是 `total_bytes`，两张图不共用分母）。**top 就是为了 REPL 能直接打文字版火焰图，不用把大文件塞过 socket** |
-| `prof.stop` | mutating | **服务线程同步做**（§5.6）：`atomic_store(&vm->prof_on,0)` + `atomic_store(&vm->alloc_prof_shift,0)`（`prof_on` 已是 atomic 门，`ta.h:777`；`alloc_prof_shift` 按 §5.8.1 新增为 atomic）→ 当场最后一轮 dump（同 `prof.dump`）→ `{armed:false, last_dump:{files,top}}`。**不投请求**：投了就拿不到 `last_dump` |
-| `prof.status` | **readonly** | `{cpu_armed, alloc_armed, alloc_sample_bytes, has_state, out_base, live_dir, last_dump}`；`last_dump` 是**服务线程自己**最近一轮 dump 的结果（不共享、无锁）；`out_base` 在 `prof_init` 后只读、`live_dir` 来自启动期 `TA_PROF_REQ`（都在线程起来之前定死）；`cpu_armed` = **`vm->prof_on`**（`ta.h:777`、采样门），**不是 `vm->prof_live_armed`**（`ta.h:782`，除启动期 `main.c:964` 按 `TA_PROF` 写一次 0/1 与 `scheduler.c:1273` 置 1 外运行期无清零，所以它不是「此刻在采」的可靠门）；`alloc_armed` = `alloc_prof_shift != 0` |
+| `prof.start` | mutating | `{"dir":"string","kinds?":["string"],"alloc_sample_bytes":"int?"}`（`describe` 原文；`kinds` 缺省 = `["cpu"]`，空数组或未知名 → `-32602`；`alloc_sample_bytes` ≤ 0 → `-32602`） → 投递 arm（§5.6）→ `{armed:true, kinds, alloc_sample_bytes, out_dir, base:"<dir>/prof-live"}`；`kinds` 默认 `"cpu"`（保住既有 `prof_arm` 语义）；`alloc_sample_bytes` 默认 262144，先四舍五入到 2 的幂再夹到 `[4 KiB, 16 MiB]`（halfway 向上：6144 → 8192，`alloc_shift_round`；§5.8.1），JSON 回夹完的真实值。**`dir` 不存在（`stat` 不是目录）→ `-32602`**：`prof_write_file` 的 `fopen` 失败（`prof.c:434`）就返回 0 个文件、只往目标进程 stderr 打一行（D9 唯一残留），不校验就成了「说好了却什么都没有」。⚠️ 另注：`prof_dump_live`（`prof.c:469-485`）**成功路径也打 stderr**（`:483` `profiler dump written: …`，`ta.h:936` 的注释就这么写着）⇒ 不能拿它改成 inspect 版，要另起 `prof_dump_kinds`（§5.6），区别就是不打这一行 |
+| `prof.dump` | mutating | `{"dir":"string?","kinds?":["string"]}`（缺省 = 本次 `prof.start` 会话的 `dir`/`kinds`；**没有 `prof.start` 会话（`--profile`/USR2）时必须自己传 `dir`**，不传 → `-32602`；从没武装 → `-32000`；要了没武装的 kind → `-32602`）→ 当场写一轮 `<dir>/prof-<n>.{json,folded}`（CPU）与 `<dir>/alloc-<n>.{json,folded}`（分配），**不停采样**（`prof_dump_snapshot` 语义，`prof.c:445`）；回 `{files:[…], top:{cpu:[{stack,weight_us,pct}],alloc:[{stack,bytes,pct}]}}`（top 各 10 条，栈用 `;` 拼、根→叶；`pct` 一位小数（0.0–100.0）；`pct` 的分母各算各的、都取自快照 —— CPU 是 `total_ns`、分配是 `total_bytes`，两张图不共用分母）。**top 就是为了 REPL 能直接打文字版火焰图，不用把大文件塞过 socket** |
+| `prof.stop` | mutating | `{"dir":"string?"}`（同 `prof.dump` 的 `dir` 口径）→ **服务线程同步做**（§5.6）：先 `atomic_exchange(&vm->inspect_prof_req, 0)` **收口槽里那份还没被 worker 认领的 `prof.start`**（拿到了就 free 掉 —— 客户端说停了就不许它随后生效，§7-34），再 `atomic_store(&vm->prof_on,0)` + `atomic_store(&vm->alloc_prof_shift,0)`（`prof_on` 已是 atomic 门，`ta.h:855`；`alloc_prof_shift` 按 §5.8.1 新增为 atomic）→ 当场最后一轮 dump（同 `prof.dump`）→ `{armed:false, last_dump:{files,top}}`。**不投请求**：投了就拿不到 `last_dump`。**幂等**：已经停了（两个门都 0）就原样回上一次的 `last_dump`，不再 dump、不报错；「从没武装过」才 `-32000`（刚撤掉一份待认领请求那一次也不算，走幂等分支） |
+| `prof.status` | **readonly** | `{cpu_armed, alloc_armed, alloc_sample_bytes, has_state, out_base, live_dir, last_dump}`；`last_dump` 是**服务线程自己**最近一轮 dump 的结果（不共享、无锁）；`out_base`/`alloc_sample_bytes` 回的是**本次 inspect 会话**记的（`prof.start` 回的 `base` 与夹完的字节；**没有 `prof.start` 会话时 `out_base` 是 `null`**、`alloc_sample_bytes` 是 `0`，不猜 `TA_PROF`），`live_dir` 来自启动期 `TA_PROF_REQ`（都是线程起来之前定死的）；`cpu_armed` = **`vm->prof_on`**（`ta.h:855`、采样门），**不是 `vm->prof_live_armed`**（`ta.h:860`，除启动期 `main.c:964` 按 `TA_PROF` 写一次 0/1 与 `scheduler.c:1273` 置 1 外运行期无清零，所以它不是「此刻在采」的可靠门）；`alloc_armed` = `alloc_prof_shift != 0` |
 | `trace.set` | mutating | `{dir, count?, size?}` → 建 sink（一进程一次）→ `{sink_dir}` |
 | `trace.groups` | mutating | `{groups:["sched","gc"], on:bool}` → `fetch_or`/`fetch_and`（`trace.c:610`/`:631` 本来就是原子的，**任何线程可调**）|
 | `trace.status` | readonly | `{sink_dir, groups, dropped, bytes}`。⚠️ `bytes` 读的是 `TraceSink.file_bytes`（`trace.c:94`），现码是**普通 uint64、writer 线程独占写**（`:266`/`:297`，自身读 `:292`）⇒ 顺手改成 `_Atomic uint64_t`（写点走 atomic_store relaxed），不然 inspect 读它就是 data race |
@@ -418,7 +445,7 @@ int  prof_top_stacks(VM *vm, int kinds, int n, char *out, int cap); /* prof.dump
 - `prof.stop` **不是 `prof_finish`**：`prof_finish`（`prof.c:487-510`）会
   `prof_print_summary` 往 **stderr** 打摘要（`prof.c:365/370/404/410`）、并 `pthread_mutex_destroy` + `free(ps)` +
   `store(&vm->prof, NULL)`，而 `prof_collect`（`prof.c:213-215`）是「先读 `vm->prof` 再加 `ps->lock`」
-  ⇒ 运行期调它、别的 worker 还在 `TICK` 里采样，就是真 UAF。终结留给 `vm_free`（`api.c:298` 已有兜底）。
+  ⇒ 运行期调它、别的 worker 还在 `TICK` 里采样，就是真 UAF。终结留给 `vm_free`（`api.c:671` 已有兜底）。
   实现时同步改掉 `ta.h:934-939` 那段注释（「没有 off，arm 之后唯一的终点是 `prof_finish`」——
   `prof.stop` 的 `store(&vm->prof_on, 0)` 正好推翻它），否则下一个读者会以为 `prof.stop` 非法。
 - `trace.groups` 的组名要在 **inspect 侧先白名单校验** `{sched, gc, all}`：
@@ -483,9 +510,9 @@ fire-and-forget：服务线程先回 `{armed:true}`，真状态用 `prof.status`
 残余窗口内 park 的 worker 仍会持 `mbox_lock` 等 `ps->lock`（`ps->lock` 是叶锁、不成环，
 但 `procs_lock` 可能被握到拷表结束）—— 这点写进 §7-23，不假装不存在。
 请求里的 `dir` 字符串由服务线程 `strdup`、**由认领者 free**（`atomic_exchange` 成功即所有权转移）；
-`vm_inspect_stop()` 在 `pthread_join` **之后** free 掉未被认领的那一份 —— 必须
-`atomic_exchange(&vm->inspect_prof_req, 0)` 取出来再 free（**置空才算幂等**：本函数每次退出会被调
-两遍（`main.c:995` + `vm_free`），TA 侧 `inspect.stop()` 还能再来一次，不置空就是 double free）。
+这份残余在 `vm_free` 里回收（`src/api.c:663-671`，停服务钩子之后、`prof_finish` 之前）—— 必须
+`atomic_exchange(&vm->inspect_prof_req, 0)` 取出来再 free（**置空才算幂等**：此时服务线程已 join，
+没人会再来认领；`inspect.stop()` 也不碰它，不置空就是 double free）。
 
 `trace.groups` 不用投递（原子位操作，任何线程可调）；`trace.set` 建 sink 只要求
 `vm->trace_queues_count != 0`（`trace.c:536`，`vm_run` 起线程前就建好），也不需要 worker 上下文
@@ -501,21 +528,22 @@ fire-and-forget：服务线程先回 `{armed:true}`，真状态用 `prof.status`
   `vm_run` 收尾会把 `vm->stop` 清零（`scheduler.c:1460`）⇒ 这道门随之失效，那一刻起全部方法可答
   （线程已 join，表与 arena 都还在）。
 - **两个 `prof_finish` 调用点之前都要停 inspect**：`main.c:996`（`if (prof_out)` 分支，早于
-  `main.c:1009` `run_reset()` → `main.c:846` `vm_free`）与 `api.c:298`（`vm_free` 内）。只堵
+  `main.c:1009` `run_reset()` → `main.c:846` `vm_free`）与 `api.c:671`（`vm_free` 内）。只堵
   `vm_free` 不够：`vm_run` 尾把 `vm->stop` 清零（`scheduler.c:1460`）之后服务线程已「全部方法可答」，
   而它要等到 `main.c:846` 才被 join ⇒ 中间那段窗口里一个 `prof.dump`/`prof.status` 会去锁
   `prof_finish` 已经 `pthread_mutex_destroy` + `free` 掉的 `ps->lock`（`prof.c:502-509`）。
-  所以 `main.c:995`（`if (prof_out)` 那一行）**之前**无条件加一句 `vm_inspect_stop();`
+  所以 `main.c:1001`（`if (prof_out)` 那一行）**之前**无条件调一次 `vm->inspect_stop_hook(g_vm)`
   ——放在 `if` 里面就漏了不带 `--profile` 的形态（那时服务线程要撞的是 `main.c:846` 之后的 `vm_free`）。
-- `vm_free` **无条件** 调 `vm_inspect_stop()`（幂等；`inspect.stop()` 已经调过也不能二次 join），
-  **而且必须是 `vm_free` 函数体的第一句**（`api.c:296-297` 的 `if (!vm) return;` 之后）——
-  也就是在 `api.c:298` 的 `prof_finish(vm)` 与 `api.c:299` 的 `trace_free(vm)` **之前**。
+- `vm_free` **无条件** 调 `vm->inspect_stop_hook(vm)`（幂等：`inspect_stop` 先把 `vm->inspect_stop_hook`
+  置 NULL 再动手，`inspect.stop()` 已经调过的话这里是 no-op），
+  **而且必须是 `vm_free` 函数体的第一句**（`api.c:659-661`，`if (!vm) return;` 之后）——
+  也就是在 `api.c:671` 的 `prof_finish(vm)` 与 `api.c:672` 的 `trace_free(vm)` **之前**。
   晚于 `:299` 就已经是 UAF：服务线程答 `prof.dump`/`prof.status` 要读 `vm->prof`
   （`prof_finish` 在 `prof.c:502-509` free 掉 entries/frames/out_base/ps 并置 NULL），答
   `trace.status`/`trace.groups` 要读 `vm->trace_sink`（`trace_free` 在 `trace.c:490-505` free）；
   而 join 就在 stop 内部，所以「晚一点再 stop」自证不了安全。未 join 的服务线程还会被 TSan 报
   thread leak（`main.c:52-53`、`scheduler.c:1381` 都记着这条教训）。
-- **`vm_inspect_stop()` 必须先把 `read()` 打断再 join**：REPL 形态下客户端保持连接，服务线程就
+- **`inspect_stop` 必须先把 `read()` 打断再 join**：REPL 形态下客户端保持连接，服务线程就
   阻塞在 `read(fd)` 上，光置停标记 + `pthread_join` 会永远等下去（只要有人 attach 着，进程就退不掉）。
   做法：置停标记 → `shutdown(fd, SHUT_RDWR)` → `read` 返回 0/`EINTR` 后服务线程立即退出循环 → join。
   listening socket 上**也用 `shutdown`** 把 `accept` 叫醒（`close` 唤不醒另一条线程里阻塞的 `accept`），
@@ -591,6 +619,10 @@ tinyactor attach <socket-path> heap.objects --pid 7 --diff 5s   # 隔 5s 再采�
 - **采样 = 跳档，不是计数器**：`b0 = before >> shift; b1 = after >> shift;`，`b1 > b0` 就是跳过了
   `b1-b0` 个 `2^shift` 字节的档，记一次样本、权重 `(b1-b0) << shift` 字节。`shift` 来自
   `vm->alloc_prof_shift`（**初值 0 = 关**；`prof.start` 带 `"alloc"` 才置档，缺省 262144 ⇒ 18）。
+  档位怎么来：`alloc_sample_bytes` 先**四舍五入到最近的 2 的幂（halfway 向上）**，再夹到
+  `shift ∈ [12, 24]`（4 KiB..16 MiB）——`lib/inspect.c` 的 `alloc_shift_round`，所以
+  `6144 → 8192`、`1000 → 4096`、`1<<40 → 16 MiB`；`prof.start` 回包里的 `alloc_sample_bytes`
+  就是这个夹完的真实值（`1 << shift`）。
   **没有 per-proc 计数器、没有随机数** —— 状态就是档位本身；大对象天然多记，不需要 Go 的
   `nextSample` 那套。调用点就一行：
   `int b = p->heap_ptr;`（`ta_inline.h:1116` 的 `ptr` 算完之后，**别调换顺序**）
@@ -655,6 +687,16 @@ tinyactor attach <socket-path> heap.objects --pid 7 --diff 5s   # 隔 5s 再采�
   但 `mbox_bytes` 有账（`heap.stats`）；C 回调窗口里的分配也采不到 —— `p->ccall != NULL &&
   !p->ccall->converge` 时 `proc_heap_alloc` 直接走 `callback_arena_alloc` 早退（`ta_inline.h:1056-1061`），
   `heap_ptr` 不动 ⇒ 跳档 0（`oom_scratch` 早退同款，§7-19）。文档与 `describe` 的 summary 都要写明，否则会误判「分配都去哪了」。
+
+**已知缺口（P2 落地后实测确认，不是待修 bug）**：
+
+- **`--profile` 与 SIGUSR2 那条老路下，alloc 图恒为空。** 两者走 `prof_arm(vm, base)`，
+  只武装 `PROF_CPU`（`prof_arm_kinds(vm, base, PROF_CPU, 0)`）⇒ `alloc_prof_shift` 从头到尾是 0，
+  一个分配样本都不采；`prof.dump {kinds:["alloc"]}` 会回 `-32602 "alloc sampling not armed"`
+  （不会静默交一张空表）。这不是漏接线，是 `prof_arm` 的语义就「只开 CPU」（逐字节保住
+  `--profile` 的旧输出）。**绕法**：在同一进程里要 alloc 图，只能走 inspect 的
+  `prof.start {kinds:["alloc"], dir}`（正在 `--profile` 采着就先 `prof.stop` 把两个门拉回 0，
+  否则 `-32000`）。
 
 **为什么不做什么（写在这里防回头重提）**：
 
@@ -859,7 +901,7 @@ $ echo "mem 91" | tinyactor attach /tmp/ta.sock      # 从标准输入喂命令
 | 5 | `proc.stack` 对停在 C 调用里的 actor | `state:"running"` + `claimed:true`；连采两次仍是这个形状 |
 | 6 | `proc.stack` 对 `WAIT_IO` 的 actor（`proc.info` 拿 `wait_fd`） | `state:"wait_io"` + `wait_fd`（非 `null`），`proc.stack` 回 `exact:false`（P0 的已知限制，不是 bug） |
 | 7 | **调度器全卡时的答话**（1 worker + 一个死循环 actor） | attach 上去全套命令都在 <100 ms 回 |
-| 8 | **1M 个 `recv()` 等消息的 actor 场景**：`proc.list limit=10` | 响应 <100 ms，`next_offset` 非 `null`，`truncated:true`；服务线程不与调度器抢锁到卡死 |
+| 8 | **1M 个 `recv()` 等消息的 actor 场景**：`proc.list limit=10` | 响应 <100 ms，`next_offset` 非 `null`，**`truncated` 恒 `false`**（`proc.list` 不采栈，翻页只看 `next_offset`，§7-27）；服务线程不与调度器抢锁到卡死 |
 | 9 | main 已死（批量标 DEAD，`scheduler.c:636-645`）后 `proc.list`/`vm.dump` | parked 的 actor **仍列出来**且 `state:"dead"`，仍能拿到它们的栈（这是最想看的时刻） |
 | 10 | `inspect.name(pid,"acp_server")` | `proc.list`/`vm.dump` 的 `name` 字段有它；它崩溃时 CRASH 报告那行带名字（`crash_report_write` 加一个参数） |
 | 11 | `inspect.name` 重复命名 / 超 32 B / 给不存在的 pid | 覆盖（旧串 free）/ 截断 / 返回 `-1` 且不影响别的；actor 死后条目被 free（长跑 lifetime spawn 表不涨） |
@@ -884,6 +926,31 @@ $ echo "mem 91" | tinyactor attach /tmp/ta.sock      # 从标准输入喂命令
 | 30 | CPU 与分配都开：`kinds:["cpu","alloc"]` → `prof.dump` | 四个文件：`prof-<n>.{json,folded}` + `alloc-<n>.{json,folded}`，两种同一个 n；`top.cpu` 单位 µs、`top.alloc` 单位 bytes；两个 `pct` 各自在 0–100 内合计 ≤100 |
 | 31 | 跑着 1M actor 的同时 `prof.dump`（服务线程持 `ps->lock` 拷表，§7-23） | 返回 ≤1 s；dump 完成后 `ps` 立即答（`ps->lock` 窗口只到拷表为止）；`prof.status` 仍正确；不崩不挂（TSan 不报） |
 
+**实测（M3 / macOS，2026-06，负载机器）**
+
+夹具：`test/run_1m_inspect.sh`（**opt-in**，`make test-1m-inspect`，不进 `make test`/CI；夹具落在
+`feat/inspect-t7` 支线，本树目前只有 `test/run_1m_actor.sh`）；
+机器 Apple M3 / 16 GB / macOS 23.6.0（arm64），负载均值 3.0–3.8（**不安静** —— 噪声门打折看）；
+每格 3 个样本的中位数、跑 2 趟；复现：`make test-1m-inspect`（`test/run_1m_inspect.sh`，opt-in）。
+
+| # | 这一条实测到的 | 值（run1 / run2） | 门 | 结果 |
+|---|---|---|---|---|
+| 8 | `proc.list limit=10`（1M actor） | **0.052 / 0.068 ms**，`next_offset=10`，`truncated=false` | <100 ms | PASS（~1500×） |
+| 19 | 名字表 / `Proc` 形状 / RSS | 抽样 1000 行 `name` 全 `null`（0 条名字）；字段数 **44**、`sizeof(Proc)`=336（base ↔ HEAD 相同）；RSS 1022416 / 1023568 KB；稳态 CPU 0.10% / 0.07% | RSS ≤1536 MiB；CPU <3.0% | PASS |
+| 26 | `heap.stats {top:10}`（1M actor） | **51.6 / 69.2 ms**（单个样本 52–103 ms） | <100 ms | PASS，**余量只 ~1.5–1.9×**（D1） |
+| 28 | 采样开销（`shift=18` vs 关） | RSS **+0.13% / −0.29%**；CPU 0.10→0.13%、0.07→0.03%（在 10 ms 分辨率噪声底）；spawn ±40% 噪声（符号都翻） | 回归 ≤2% | **SKIP**（本机不安静，待安静机器重跑） |
+| 31 | 1M actor 活着时 `prof.dump` | **0.282 / 0.309 ms**；2 个文件落盘（`alloc-3.json/folded`）；`top.alloc[0]=churn`；dump 后 `prof.status` 0.043–0.130 ms、`proc.list` 0.125–0.229 ms；两趟退出码 0 | ≤1 s | PASS（~3000×） |
+
+- **26 余量只 ~1.5–1.9×**（run1 第一个样本 103.2 ms 已经越线，中位数才过）：根因是 O(N)×4 对锁 ——
+  `vm_proc_meta`（`src/api.c`）被 `inspect_heap_scan`（`lib/inspect.c`）每个 actor 调一次；
+  64 槽/批（`VM_PROC_SCAN_BATCH`）只省了「找槽」，没省每槽那 4 对锁；200k 对照只 11.3 ms ⇒
+  线性放大到 1M 就贴着 100 ms 门。**修法候选**（未做，D1 备查）：批量元数据读（一批一次
+  `procs_lock`，一次拷多槽）、或把时间门的口径换成「5 次取中位数」。
+- **28 还没有结论**：本机负载噪声（spawn ±40%）比要测的 2% 大两个数量级，脚本只能 SKIP ——
+  要一台安静机器重跑 `make test-1m-inspect`。
+- 口径提醒（D3）：`test/run_1m_actor.sh` 在 macOS 上跑不了（读 `/proc`，exit 2）；
+  `run_1m_inspect.sh` 用 `ps` 取 RSS/CPU，所以场景 19/28 的数字与 Linux 门同义不同尺。
+
 ## 7. 边界条件与风险
 
 1. **`proc_new` 的中间态**：`state=PROC_RUNNING`（`scheduler.c:358`）、入表（`:362-365`）都早于
@@ -894,12 +961,13 @@ $ echo "mem 91" | tinyactor attach /tmp/ta.sock      # 从标准输入喂命令
 3. **`vm->walk_stack` 钩子是镜像装的**（字段 `ta.h:620`；`main.c:685` 的
    `g_vm->walk_stack = lisp_walk_stack`，`main.c:645` 的 `install_frame_hooks` 装名字表）：
    没装钩子（v1 image）⇒ 栈空、`exact:false`、不报错（`vm.c:59-63`）。
-4. **`fd` 的阻塞性**：`net.accept` 返回的是**非阻塞** fd（`lib/net.c:908`）。`vm_inspect_serve_fd`
-   要么把 fd 改回阻塞（先接管语义），要么自己 `poll()` 并把 `EAGAIN` 当「暂无数据」——
-   后者对管道/别的库给的 fd 更稳。文档与代码里都写死一种。
-5. **`serve_unix` 的 listen+accept 必须在服务线程里做**：在调用它的 worker 里 accept 会把一个
+4. **`fd` 的阻塞性**：`net.accept` 返回的是**非阻塞** fd（`lib/net.c:908`）。`inspect_c_serve`
+   接管时 `fd_set_blocking` 把 fd 改回阻塞（服务线程按阻塞 `read` 的假设等），非阻塞 fd 的
+   「暂无数据」路径不必要的复杂化；`serve_unix` 的监听 fd 用 `poll` 盯（macOS 上 `shutdown`
+   叫不醒 `accept`，靠 50 ms `poll` 超时看 `stopping`）。
+5. **`serve_unix` 的 accept 必须在服务线程里做**：在调用它的 worker 里 accept 会把一个
    worker 堵在 `do_ccall` 里，还让 `busy_workers > 0`，死锁判据（`scheduler.c:1390-1393`）就永远不报，
-   `NWORKERS=1` 时整机假活。另：要 `unlink` 陈旧 socket；`sun_path` 满长提前报
+   `NWORKERS=1` 时整机假活（`socket`/`bind`/`listen` 非阻塞，就在 cfunc 里同步建好交给服务线程）。另：要 `unlink` 陈旧 socket；`sun_path` 满长提前报
    `ENAMETOOLONG`（macOS 104，`lib/net.c:139-145`）。
 6. **服务线程不是池线程**（`tls_worker_slot == -1`，`scheduler.c:1213`）：退出漏斗不等它（§5.6）。
 7. **行缓冲上限给死数**：1 MiB/行，超限回 `-32603` 并断该连接；`read()` 要处理 `EINTR` 与
@@ -931,8 +999,8 @@ $ echo "mem 91" | tinyactor attach /tmp/ta.sock      # 从标准输入喂命令
     `proc_oom_finish`（存 `oom_report`，§5.8）、`worker_loop` 顶部（消费 inspect 请求，照
     `scheduler.c:1304` 的 `prof_dump_req` 范式）、`proc_die`（删名字条目，§7-10）、
     `prof_dump_snapshot`（拆「锁内拷表 → 放锁写文件」，两个 writer 改吃 `(vm, ProfSnapshot*)`，§5.6）、
-    `prof_finish`（`inspect_armed` 时跳过写文件与 stderr 摘要，§5.6）、`main.c:995`（`prof_finish(g_vm)`
-    之前加 `vm_inspect_stop();`，§5.6）、`vm_new`（`api.c:217-223` 那块加
+    `prof_finish`（`inspect_armed` 时跳过写文件与 stderr 摘要，§5.6）、`main.c:1001`（`prof_finish(g_vm)`
+    之前调 `vm->inspect_stop_hook(g_vm)`，§5.6）、`vm_new`（`api.c:217-223` 那块加
     `pthread_mutex_init(&vm->oom_mutex, NULL)` + `vm_free` 里 destroy）、`TraceSink.file_bytes` 改原子（§5.5）
     ——都要跑满
     `make test` + `run_1m_actor.sh` + TSan 门；(b) 服务线程是新线程源，漏 join 会挂进程/TSan 报 leak（场景 18）；
@@ -1013,7 +1081,71 @@ $ echo "mem 91" | tinyactor attach /tmp/ta.sock      # 从标准输入喂命令
 30. **崩溃行里的 actor 名不过滤控制字符**：stderr 的 `** CRASH pid N (name): 'reason` 与 `oom.last.report`
     都原样带名字（名字来自程序自身的 `inspect.name` 调用，不是网络输入）；JSON 侧一律过同一个转义，协议不会被
     名字里的引号/换行打穿。`oom.last` 的 8 KiB 缓冲按**行边界**截、只留最近一份；`trace.set` 的参数校验先查
-    「已有 sink」（-32000）再查目录（-32602）；拨组是一次原子写（增量拨组走 `trace.groups`）。
+            「已有 sink」（-32000）再查目录（-32602）；拨组是一次原子写（增量拨组走 `trace.groups`）。
+
+**实现后补记（P2 落地后回填；都是已知取舍，不是待修 bug）：**
+
+31. **`prof.dump` 只有一个出口 `prof_dump_kinds`**：files 与 top 必须同源（同一个 `n`、同一份
+    `prof_snapshot_take`、同一套分母），所以导出面上没有第二条「只渲染 top 不写文件」的路
+    （`ta.h:1216-1223` 写死了）。代价：只想看 top 也得付写文件那步（每轮 2–4 个小文件，1M 下
+    0.28 ms）；反过来说，若拆成两个入口，就得自己保证两次 take 之间表没变（多一份一致性负担）。
+    `prof_snapshot_take` 是公开的（`prof.status` 与测试用），但它不写文件 ⇒ 拿它拼第二份输出
+    是「绕过契约」，不是「第二条路」。
+32. **`ProfState.inspect_armed` 让 `prof_finish` 收场不留痕**（`src/prof.c:92`；`prof_arm_kinds` 置 1、
+    `prof_arm` 标回 0）：inspect 会话（哪怕只是 `prof.start`/`prof.stop` 跑过一轮）在进程退出时只
+    清表释放，不写 `<dir>/prof-live.*`、不打那两行 `profiler:` 摘要 —— 否则 D9（inspect 不留痕）
+    在退出那一刻失效（§5.6）。代价：多一个位要维护「谁是主人」（`prof_arm` 那一次标回 0），且它
+    不在 `ta.h` 里（`ProfState` 私有，只有 `prof.c` 看得见）。验收口径：`--profile`/SIGUSR2 那条老路
+    要「零变化」，但采样权重是墙上钟，**逐字节比对本来就不可能** ⇒ 判据是**归一化结构零 diff**
+    （同层级/同函数名形状），再加 `src/prof.c`/`src/main.c` 对老路零改动。
+33. **top 是文本契约**（`prof_dump_kinds` 的 `top` 参数），不是结构体数组：一行一条
+    `<kind>\t<weight>\t<pct>\t<stack>\n`（`ta.h:1233-1246`），lib 只负责包成
+    `{cpu:[{stack,weight_us,pct}],alloc:[{stack,bytes,pct}]}`。代价：改列/改分隔符就是改契约，
+    测试要按文本钉；好处是 `ProfTopEntry` 那套结构不必在 ABI 上过一遍（真有人要结构化 top 再做）。
+    装不下就停在最后一个完整行（不留半行）、权重 0 的不列。
+34. **`prof.stop` 先收口槽里那份待认领的 `prof.start`**（`inspect_method_prof_stop`）：`prof.start` 是
+    fire-and-forget（没有屏障，worker 最长 ~100 ms 后才在 `worker_loop` 顶部认领），只关两个门的话
+    那次 start 会在 `prof.stop` 返回**之后**照旧生效 —— 客户端以为停了、进程却在采，再 start 还会被
+    `-32000` 拒。所以 `atomic_exchange(&vm->inspect_prof_req, 0)` 写在「`vm->prof == NULL` → -32000」
+    的判断**之前**，拿到就 free（所有权约定与 `src/api.c` 的 `vm_free` 同一处：槽里的请求归认领者，
+    谁取出来谁 free）。代价：`prof.stop` 不能把「刚撤掉一次未生效 start」回成 `-32000`（客户端刚收到
+    过 `armed:true`，回 `{armed:false}` 才是实话）⇒ 那一次走幂等分支、`last_dump` 原样回上一次的。
+35. **`inspect_prof_consume` 里空 dir 的死分支删了**（`src/scheduler.c`）：`InspectProfReq.dir` 非空
+    由投递方保证（`prof_dir_param` 的 `required` + `strdup`，`ta.h:1181`），认领侧再判一次
+    `dir == NULL` / 空串就是永远不成立的防御，留着反而让人以为存在「带空 dir 的请求」。代价：契约
+    从「两侧都判」变成「构造方判一次」，以后改投递路径的人得看到 `ta.h:1181` 那句注释。
+36. **装不下的 params 键名整条 `-32602`**（`params_keys_fit`，派发层，判在「必须是空对象」之前）：
+    handler 的 `params_find` 用定长键名缓冲，解不开的键会被当成「没这个字段」⇒ 可选参数静默取缺省、
+    必填参数回一条指错方向的 `-32602`（`alloc_sample_bytes` 就踩过一次）。代价：每请求多一遍键名
+    扫描（O(键数)），且文案是「键名读不懂」不是「你多给了个字段」；`INSPECT_PARAM_KEY_MAX` 就是那道限。
+37. **`describe` 的可选数组写键后缀 `"kinds?":["string"]`**（不是 `"kinds":["string"]?` —— 那不是合法
+    JSON）：可选标量照旧写类型后缀 `"limit":"int?"`，两种记法混着是因为后者表达不了「可选数组」。
+    代价：读 `describe` 的客户端要认出两种写法；换来的是 `inspect_methods[].params` 每一行都能直接
+    当 JSON 解析（`describe` 吐的就是它原文）。
+38. **没有 `prof.start` 会话时（`--profile`/USR2 武装的进程）的口径**：`prof.status.out_base` 是 `null`、
+    `alloc_sample_bytes` 是 `0`（不猜 `TA_PROF`；`out_base` 只记本次 inspect 会话的 `prof.start` 给的
+    `base`，落过会话就是上次夹完的值）；`prof.dump`/`prof.stop` **必须传 `dir`**（`prof_used_dir`：`st->prof_dir == NULL` ⇒
+    `"params.dir is required (no prof.start session; --profile process must pass dir)"`）；`kinds` 缺省
+    `["cpu"]`（与 `prof.start` 同缺省）；要了没武装的 kind ⇒ `-32602 "cpu sampling not armed"` /
+    `"alloc sampling not armed"`（不静默回空表）；已经停了再 `prof.stop` 幂等，**不发明**一个
+    「已经停了 → -32000」的拒绝。代价：客户端得自己带 `dir`（服务端不猜 cwd、也不拿 `TA_PROF_REQ`
+    顶）；好处是服务端没有「猜路径」分支 —— 写进别的目录比报错更难查。
+39. **热路径成本实测**：关着 = 一次 TLS 读 + 一次 relaxed load + 一个分支（`ta_alloc_prof_on`，
+    `ta.h:1196`；唯一调用点在 `ta_inline.h:1119` 的 bump 之后）；**stub 插桩测到关闭时
+    `alloc_prof_bump` 调用数 = 0**、开着时 1M 场景 = 56860931 次。没有 per-proc 计数器、没有随机数
+    （§5.8.1）。代价：热路径多一条分支与一个 TLS 槽；场景 28 的 2% 门在负载机器上还没结论（§6 实测表）。
+40. **`lib/inspect.c` 是一个 ~3.3k 行的单 `.c`，不急着拆**：拆成多文件要把 `InspectState`、全部
+    helper、`inspect_methods[]` 的可见性摆平（模块 = 一个文件，`docs/c-module.md` §1），现在只会把
+    「一屏看完一个方法」变成「三处跳」。**门槛：>3.5k 行再谈**。也**不抽共享 C 测试头**（每个
+    `test/inspect/*.c` 自带 mini 断言）：抽头就要维护那套断言 API，而每个夹具只有几十行。
+41. **已知缺口的实测回填**（`test/run_1m_inspect.sh`）：
+    - **D1 `heap.stats` 在 1M 余量只 ~1.5–1.9×**（`vm_proc_meta` 4 对锁/actor，单样本 103 ms 已越
+      100 ms 门）—— 修法候选：批量元数据读，或把门改成中位数（§6 实测）。
+    - **D3 `test/run_1m_actor.sh` 在 macOS 上跑不了**（读 `/proc`，exit 2）：`test/run_1m_inspect.sh`
+      （`feat/inspect-t7` 支线）
+      用 `ps` 复刻了它的稳态 RSS / CPU 两项口径（`make test-1m-inspect`，opt-in）。
+    - **D5 采样可见性**：活集 ≲128 KiB 的 actor 在 `shift=18` 下**恒 0 样本**（§7-25 的边界，实测复现）
+      —— 这正是 §6-27 那句前提的来源；要采它们只能把 `alloc_sample_bytes` 降到 4096。
 
 ## 8. 决策清单对照
 
