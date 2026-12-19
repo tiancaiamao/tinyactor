@@ -94,9 +94,12 @@ static void *scenario(void *arg) {
         vm_wait_unregister(vm, entry);
         wake_storm(vm, c->decoy_pid, HANDOFF_MS);
     }
-    /* 收尾：挂回去（判据看到「有挂起者」），再请 VM 停。 */
+    /* 收尾：挂回去（判据看到「有挂起者」），再保持 300 ms 才请停。
+     * 100 ms 的采样间隔内，任何一路从交接窗带空窗起点过来的 worker 都会
+     * 先采到 wait 表非空、把起点清掉；否则 stop 抢在采样前置位，末尾会误报。 */
     atomic_store(&entry->state, PROC_WAIT_IO);
     vm_wait_register(vm, entry);
+    usleep(300 * 1000);
     vm_request_stop(vm);
     return NULL;
 }

@@ -1324,9 +1324,8 @@ static void *worker_thread_entry(void *arg) {
  * 而「唤醒交接」本身在判据眼里就是一个真空窗：投递方把
  * 【state 发布成 PROC_RUNNING + 摘 wait 表】做完、还没走到【入 runq】的那
  * 一段，busy_workers/rq_count/wait_count 三个数全为 0（这段还要抢 rq_lock，
- * 而 idle worker 每拍都要拿它，被排队/抢占就是十微秒到毫秒级）。数拍子
- * 会把这种瞬态当成死锁报掉并 exit 1 —— 于是测试驱动进程在
- * case_churn 里 2–27% 假 deadlock（P3-T9b）。
+ * 而 idle worker 每拍都要拿它，被排队/抢占就是十微秒到毫秒级）。数拍会把
+ * 这种瞬态当成死锁报掉并 exit 1（加载的测试机上 1–7% 假 deadlock）。
  * 改成「连续空窗 ≥ DEADLOCK_IDLE_MS」：真死锁（没人可跑、没人挂起、entry
  * 还活着）永远满足；任何一次采到「有活可跑 / 有挂起者」都把起点清掉，
  * 所以毫秒级的交接瞬态再也凑不满时长。数值沿用旧版 2 拍 × 100ms 的

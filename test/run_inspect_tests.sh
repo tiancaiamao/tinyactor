@@ -197,16 +197,11 @@ else
   FAILED_TESTS+=("inspect (exit $status, missing:${missing:- none})")
 fi
 
-print_summary
-# 退出码只在文件末尾结算一次（s6 那趟也要计入 FAILED）：这里不再提前判。
 # ===== P3-T7b-audit：§6 覆盖审计补缺的 11 条用例 =====
 # 与上面那一趟完全同构（同一份 fixture.tabc、同一组环境变量），只是驱动换成
 # test/inspect/scenarios.ta（原来 driver.ta 里没有用例钉住的子句，矩阵见
 # .pge/coverage-s6.md），外加一条 C 层直证（名字表不涨，build/scenarios_test*）。
 # 用例名一律 s6-<场景号>-<slug>。
-# 为什么自己一份 slog 而不是接着 driver 的 $log：上面那一趟已经判完并打过
-# 一趟 print_summary（本脚本是只追加的，行数、计数、横幅都不回头改），这两趟
-# 各有各的退出码与 sanitizer 面，混在一个日志里就说不清是谁的。
 slog="$WORK/scenarios.log"
 # 预算按变体抬：非 SAN 实测 12s 左右（其中 s6-20 是场景表原文要求的 10 秒压测），
 # 但这一趟是「编译 scenarios.ta + 起 10 个 fixture 子进程 + 10 秒压测」，在
@@ -251,6 +246,7 @@ for c in $s6_cases; do
   grep -qF "PASS - $c" "$slog" || s6_missing="$s6_missing $c"
 done
 s6_reports="$(sanitizer_reports "$slog")"
+TOTAL=$((TOTAL + 1))
 
 if [ "$s6_status" -eq 0 ] && [ -z "$s6_missing" ] && ! grep -qF "FAIL - " "$slog" && [ -z "$s6_reports" ]; then
   grep -F "PASS - " "$slog"
@@ -265,13 +261,5 @@ else
   FAILED_TESTS+=("inspect-s6 (exit $s6_status, missing:${s6_missing:- none})")
 fi
 
-# 不再调 print_summary：上面那一趟末尾已经打过同一份横幅（PASSED/FAILED 是
-# 先打后改，第二遍只会把同一个 Total 打两次）。失败明细在 FAILED_TESTS 里，
-# 由上面那份 summary 之外的这一行带走；退出码才是判据。
-if [ "$FAILED" -gt 0 ]; then
-  echo -e "${YELLOW}inspect-s6 之后仍有失败项：${NC}"
-  for t in "${FAILED_TESTS[@]}"; do
-    echo -e "  ${RED}❌${NC} $t"
-  done
-fi
+print_summary
 [ "$FAILED" -eq 0 ]

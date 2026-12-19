@@ -403,8 +403,8 @@ int vm_proc_meta(VM *vm, int pid, ProcMeta *out) {
     pthread_mutex_unlock(&p->mbox_lock);
 
     /* wait_fd 只有 WAIT_IO 才有值，所以只有 WAIT_IO 才付这把锁。在
-     * procs_lock 里取 wait_lock 是**已有的正向边**：proc_die（scheduler.c:661）
-     * 持 procs_lock 投 DOWN → mbox_deliver → vm_wait_unregister 就在取它
+     * procs_lock 里取 wait_lock 是**已有的正向边**：proc_die 持 procs_lock
+     * 投 DOWN → mbox_deliver → vm_wait_unregister 就在取它
      * （§5.4：procs_lock → mbox_lock → wait_lock）。禁的是反向边
      * wait_lock → procs_lock/mbox_lock；上一个设计为了躲它才「先单独持
      * wait_lock、放掉、再取 procs_lock」，代价是每 actor 多两对锁。

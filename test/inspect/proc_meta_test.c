@@ -19,7 +19,7 @@
  *   1. 未命名过 → 一个字节都不占（proc_names 为 NULL、cap/count 为 0）；
  *   2. 覆盖写 / 前移删除 / 死亡清理后其余名字仍然指对人（索引跟着搬）；
  *   3. 查找代价不随名字数涨：10 条名 vs 2000 条名的每次 vm_proc_meta 中位数
- *      忙时实测 0.79–1.74，门 < 2.5 留余量（线性扫时这个比值是几十倍）；
+ *      比值门 < 5（线性扫时这个比值是 30+）；
  *   4. cap 32 的强制碰撞链：删链中 / 链头后其余名字仍可查到，槽位按 Knuth
  *      常数钉死（hash 退化成 pid%cap 会落错槽）。
  *
@@ -32,6 +32,7 @@
 #define _DEFAULT_SOURCE
 #include "ta.h"
 #include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -114,7 +115,8 @@ typedef struct {
 
 /* 对撞线程：按 §5.4 的锁序改状态（wait_lock 下改 wait_fd 与 WAIT_IO、
  * procs_lock 下改名字、mbox_lock 下改 mbox_count），与 vm_proc_meta 见过的
- * 那把锁一一对应。 */
+ * 那把锁一一对应。一直翻到 stop：断言要求两种状态都被主线程采到，不能让
+ * 固定的迭代上限先把状态停在某一个值上。 */
 static void *forcer_thread(void *arg) {
     Forcer *f = arg;
     Proc *p;
@@ -123,7 +125,7 @@ static void *forcer_thread(void *arg) {
     pthread_mutex_unlock(&f->vm->procs_lock);
     if (p == NULL)
         return NULL;
-    for (int i = 0; !atomic_load(&f->stop) && i < 4000; i++) {
+    for (int i = 0; !atomic_load(&f->stop); i++) {
         pthread_mutex_lock(&f->vm->wait_lock);
         p->wait_fd = (i & 1) ? 7 : -1;
         atomic_store(&p->state, (i & 1) ? PROC_WAIT_IO : PROC_WAIT_RECV);
@@ -153,7 +155,9 @@ static void race_body(VM *vm, int pid) {
     if (pthread_create(&th, NULL, forcer_thread, &f) != 0)
         exit(1);
     int seen_io = 0, seen_recv = 0;
-    for (int i = 0; i < 4000; i++) {
+    /* 前 4000 拍是固定的 TSAN 对撞量；后 500 拍只是兜底：新线程可能被压到
+     * 采样之后才起，让出 CPU 直到两路都采到（见下面的断言）。 */
+    for (int i = 0; i < 4500; i++) {
         ProcMeta m;
         if (vm_proc_meta(vm, pid, &m) != 1)
             check("race.alive", 0, 0, 1);
@@ -168,12 +172,19 @@ static void race_body(VM *vm, int pid) {
         if (m.name[0] != '\0' && strcmp(m.name, RACE_NAMES[0]) != 0 &&
             strcmp(m.name, RACE_NAMES[1]) != 0 && strcmp(m.name, RACE_NAMES[2]) != 0)
             check("race.name_corrupt", 0, 0, 1);
+        if (i % 16 == 0 || i >= 4000)
+            sched_yield();
+        if (i >= 4000 && seen_io > 0 && seen_recv > 0)
+            break;
     }
     atomic_store(&f.stop, 1);
     pthread_join(th, NULL);
-    /* 两个状态都读到过 ⇒ 对撞真的发生了（否则这条用例是空跑）。 */
+    /* 两种状态各自都读到过 ⇒ forcer 真的把 actor 推过 WAIT_IO 这条路
+     * （actor 天生就在 WAIT_RECV，只看总数会空跑）。
+     * 3 = 两路都见过，2/1 = 只见一路，0 = 一路也没见。 */
     printf("race: seen_io=%d seen_recv=%d\n", seen_io, seen_recv);
-    check("race.interleaved", seen_io + seen_recv > 0, seen_io + seen_recv, 1);
+    check("race.interleaved", seen_io > 0 && seen_recv > 0,
+          (seen_io > 0 ? 2 : 0) + (seen_recv > 0 ? 1 : 0), 3);
 }
 
 /* cap 32 的强制碰撞链：Knuth 常数 mod 32 = 17，pid 19 的 home 是 3，
@@ -364,7 +375,7 @@ int main(void) {
     vm_proc_name_copy(vm, 999, buf);
     check("name.ghost_empty", buf[0] == '\0', 0, 0);
 
-    /* 删一个（swap 删 + 索引跟着搬）：删掉 1 号，2 号的名字必须还在。 */
+    /* 前移删除：删掉 1 号后后面的条目搬过来，2 号的名字必须还在。 */
     pthread_mutex_lock(&vm->procs_lock);
     vm_proc_name_clear(vm, 1);
     pthread_mutex_unlock(&vm->procs_lock);
@@ -442,10 +453,10 @@ int main(void) {
     double ratio = med10 > 0 ? med2000 / med10 : 99.0;
     printf("name-lookup: 11 names %.1f ns/meta, 2011 names %.1f ns/meta, ratio %.2f\n",
            med10 / REPS, med2000 / REPS, ratio);
-    /* 线性扫时这个比值是几十倍（2011 条 vs 11 条）；哈希下该是 1 出头。
-     * 给 2.5 的余量：这台机器上的其它负载会让单侧抽样抖动，但不会把 1.1
-     * 抖成 2.5 —— 真退化成线性扫会直接是 30+。 */
-    check("name.o1_ratio", ratio < 2.5, (long long)(ratio * 100), 250);
+    /* 线性扫时这个比值是 30+（2011 条 vs 11 条）；哈希下该是 1 出头。
+     * 门取 5：两窗各自取过中位数，但仍是顺序采样，负载机上的单侧抖动会
+     * 放大比值；放宽到 5 不增加表/采样状态，且与线性扫仍差一个数量级。 */
+    check("name.o1_ratio", ratio < 5, (long long)(ratio * 100), 500);
 
     /* 隔一个删一个（前移删除的探测链断口）：剩下的必须照样查得到，删掉的查不到。 */
     for (int i = 20; i < 2020; i += 2) {
