@@ -1300,6 +1300,9 @@ fn case_dead(base) {
   match start("stack-dead", base <> "-X") {
     Fixture(p, out, sock, ready) -> {
       let c = connect_retry(sock, 500)
+      // 和 fixture 的 wait_dead_go 配对：连接成了才放行它去死。否则 READY
+      // 之后 crash 与 connect 抢跑，RPC 全拿到空包，看起来像没采到栈。
+      let _ = send_cmd(p, "go")
       // main 一崩，proc_die 就在 procs_lock 下把两条 parked 标 DEAD（既没清槽、
       // 也没放 mem）；64 个 blocker 咬住整个池子，所以 vm->stop 不置位、服务线程
       // 照旧答 proc.list / proc.stack / vm.dump（否则除 describe 都回 -32002）。
@@ -1343,7 +1346,8 @@ fn case_dead(base) {
         // 池子确实被 blocker 咬住（这是 vm->stop 不置位的前提，不是巧合）。
         && stuck_rows >= 1
       finish_case("stack-dead", ok,
-        "ready=" <> ready <> " chain=" <> json.write(r_chain)
+        "ready=" <> ready <> " fd=" <> str.from_int(c)
+          <> " chain=" <> json.write(r_chain)
           <> " deep=" <> json.write(r_deep) <> " info=" <> json.write(info_chain)
           <> " drow=" <> json.write(drow) <> " stuck=" <> str.from_int(stuck_rows)
           <> " code=" <> str.from_int(code))

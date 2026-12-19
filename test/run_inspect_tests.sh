@@ -65,11 +65,30 @@ export TA_INSPECT_TRACE_DECODE="$PROJECT_DIR/tools/trace_decode"
 log="$WORK/driver.log"
 # 用例起步就要起 20+ 个 fixture 子进程（stack-stuck / stack-dead 还要等 flock
 # 冻池；heap / heapbig 要现攒 10 万 / 21 万个对象），都不是慢在计算上：
-# 实测本机整趟 4.6s、树外 TSAN 副本 driver 49s（整脚本 79s）。默认 360s 是按
-# TSAN × 机器忙时留的余量（被别的构建压住时 TSAN 真的会摸到 180s），本机紧时
-# 用 TA_INSPECT_TIMEOUT 抬。
-run_with_timeout "${TA_INSPECT_TIMEOUT:-360}" "$PROJECT_DIR/tinyactor" run "$SCRIPT_DIR/inspect/driver.ta" >"$log" 2>&1
+# 实测本机整趟 4.6s、树外 TSAN 副本 driver 49s（整脚本 79s）。默认 360s 是
+# 按非 SAN 留的余量；sanitizer 变体再翻一番（eval-p3-t9a 在 TSAN + load 12–22
+# 撞过 360s、第一条 PASS 都没打出来，重跑只要 49–95s）。显式值优先，便于
+# 注入 timeout 路径做诊断检查。
+if [ -n "${TA_INSPECT_TIMEOUT:-}" ]; then
+  driver_timeout="$TA_INSPECT_TIMEOUT"
+elif [ -n "${MOD_SUFFIX:-}" ]; then
+  driver_timeout=900
+else
+  driver_timeout=360
+fi
+run_with_timeout "$driver_timeout" "$PROJECT_DIR/tinyactor" run "$SCRIPT_DIR/inspect/driver.ta" >"$log" 2>&1
 status=$?
+# 超时也得说出「跑了哪些、卡在哪条」：driver 的 print 每条都 fflush，日志
+# 上文就是已跑完的用例；只报 46 条 missing + 一条假 crash-name 没有定位价值。
+if [ "$status" -eq 124 ]; then
+  driver_ran="$(grep -cE '^(PASS|FAIL) - ' "$log" 2>/dev/null || true)"
+  driver_last="$(grep -E '^(PASS|FAIL) - ' "$log" 2>/dev/null | tail -1 || true)"
+  driver_msg="FAIL - driver-timeout (run_with_timeout ${driver_timeout}s 预算用尽，已跑完 ${driver_ran:-0} 条用例，最后完成：${driver_last:-无}；下一条就是卡点，细节见日志上文)"
+  echo "$driver_msg" >>"$log"
+  # 只有 driver.log 会被后续判据读，摘要只 tail 12 行会把这条挤掉；超时时
+  # 同时打一份到外层日志，跑门的人不用翻临时目录就能看到卡在哪条。
+  echo "$driver_msg" >&2
+fi
 
 cases="describe-shape unknown-method params-error garbage-line half-packet stop-eof
        exit-without-stop serve-twice serve-fd serve-unix-fail busy-reject proc-meta
