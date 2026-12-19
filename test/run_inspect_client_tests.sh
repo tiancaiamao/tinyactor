@@ -297,7 +297,7 @@ verdict oneshot-mem-pid 0 "total" -
 # leak 差分：两次采样之间没涨 ⇒ 「无变化」；涨了 ⇒ +/− 行。
 attach_run "$SOCK_M" mem 1 --diff 0.2s
 if [ "$RC" = 0 ] && [ -n "$OUT" ] && { printf '%s' "$OUT" | grep -qF "无变化" \
-   || printf '%s' "$OUT" | grep -qE '^[+-]'; }; then
+   || printf '%s' "$OUT" | grep -qE '^ *[+-]'; }; then
   ok oneshot-mem-diff
 else
   bad oneshot-mem-diff "rc=$RC out=[$(printf '%s' "$OUT" | head -3 | tr '\n' '|')]"
@@ -507,13 +507,405 @@ else
   bad cli-no-args "rc=$RC err=[$(printf '%s' "$ERR" | head -1)]"
 fi
 
+# ------------------------------------------------------- §5.9 样例 1–8 + §6-25/27
+#
+# docs/inspect-design.md §5.9 的八个「用户视角」样例各一条用例（s59-<n>-*），加
+# §6 场景 25（leak 差分）与 27（flame alloc，正例 + 反例）。断言的是样例里写出来的
+# 形状（字段名、记号 ! / ? / + / -、退出码），不逐字比整段文本；时序/机器相关的
+# 数字（毫秒、RSS、精确字节）只在「涨没涨 / 空不空」这种结论上出现。
+#
+# 这一段要的夹具在用例里现起、用完 stop：stack / heap 带死循环 actor（陪跑一路烧
+# CPU），trace 得等进程收场 ring 才 flush，leak / allocbig 要按用例喂消息和分配量。
+# prof / oom 两个沿用上面已有的夹具。
+
+# bytes_s：fmt_bytes 的取值形状（`-` / `12 B` / `1.2 MiB`），省得每条正则重抄。
+BYTES_RE='(-|[0-9]+(\.[0-9]+)? (B|KiB|MiB|GiB))'
+
+# trace 的解码器（例 7 验 sink 文件）：tools/trace_decode 在 TEST_DEPS 里，直接跑
+# 脚本时可能还没建 —— 缺了现建一次（同 run_inspect_tests.sh）。
+TRACE_DECODE="$PROJECT_DIR/tools/trace_decode"
+[ -x "$TRACE_DECODE" ] || make -C "$PROJECT_DIR" tools/trace_decode >/dev/null 2>&1
+
+# wait_log <夹具名> <文本> [第几次=1]：等到夹具日志里那行出现够次数。判据是夹具
+# 自己打的回执（READY / SPUN / BIG / FED），不猜时间；10 ms 一档、上限 3 s。
+wait_log() {
+  local name="$1" want="$2" nth="${3:-1}" i=0 have=0
+  while [ "$i" -lt 300 ]; do
+    have="$(grep -cF -- "$want" "$WORK/$name.log" 2>/dev/null || true)"
+    [ "${have:-0}" -ge "$nth" ] && return 0
+    sleep 0.01
+    i=$((i + 1))
+  done
+  return 1
+}
+
+# wait_gone <pid>：等进程真的没了（trace 的 ring 要等进程收场才 flush）。10 ms
+# 一档、上限 5 s。
+wait_gone() {
+  local pid="$1" i=0
+  while [ "$i" -lt 500 ]; do
+    kill -0 "$pid" 2>/dev/null || return 0
+    sleep 0.01
+    i=$((i + 1))
+  done
+  return 1
+}
+
+# ge <数> <门限>：浮点比大小（bash 3.2 没有浮点算术；pct 是浮点）。
+ge() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a + 0 >= b + 0) }'; }
+
+# json_int <json 片段> <键>：这段里该键的第一个整数值（没有 → -1）。
+json_int() {
+  local v
+  v="$(printf '%s' "$1" | grep -oE "\"$2\":[0-9]+" | head -1)"
+  printf '%s' "${v#*:}" | grep -E '^[0-9]+$' || echo -1
+}
+
+# bytes_token <events 的输出>：抠 `dropped N   bytes <字节>` 那一行的字节格。
+bytes_token() { printf '%s' "$1" | sed -nE 's/^dropped [0-9]+ +bytes (.+)$/\1/p' | head -1; }
+
+# ---- §5.9 例 1：卡住了，谁卡在哪 —— ps 看到 wait_recv，where 给三段 + 缩进的 frames。
+# stack 夹具里链式 parked 的那个叫 chain（pid 2）：帧名来自 .tabc 名字表，链尾是
+# `run_stack>lambda#<fid>`（§5.9 例 1 的 `worker_recv>lambda#3` 那个形状）。
+SOCK_ST="$WORK/st.sock"
+if ! start_fixture stack "$SOCK_ST" "$TAVM" -q "$FIXTURE" stack "$SOCK_ST"; then
+  bad s59-1-parked-where-frames "stack fixture did not start"
+else
+  attach_run "$SOCK_ST" ps
+  ps_ok=1
+  printf '%s' "$OUT" | grep -qE '^PID +STATE +NAME +MBLK / MB +ARENA +HEAP$' || ps_ok=0
+  printf '%s' "$OUT" | grep -qE "^2 +wait_recv +chain +0 / 0 B +$BYTES_RE +$BYTES_RE\$" || ps_ok=0
+  attach_run "$SOCK_ST" where 2
+  if [ "$RC" = 0 ] && [ "$ps_ok" = 1 ] \
+     && printf '%s' "$OUT" | grep -qE '^pid 2 +chain +state wait_recv +exact true$' \
+     && printf '%s' "$OUT" | grep -qE "^  arena $BYTES_RE +heap_used $BYTES_RE +gc_trigger $BYTES_RE +gc_pending (true|false)\$" \
+     && printf '%s' "$OUT" | grep -qE "^  mbox [0-9]+ msgs / $BYTES_RE +recv_deadline_ms (-|[0-9,]+) +watchers \[[0-9, ]*\]\$" \
+     && printf '%s' "$OUT" | grep -qE '^  frames:$' \
+     && printf '%s' "$OUT" | grep -qE '^    park_leaf$' \
+     && printf '%s' "$OUT" | grep -qE '^    stack_mid$' \
+     && printf '%s' "$OUT" | grep -qE '^    run_stack>lambda#[0-9]+$'; then
+    ok s59-1-parked-where-frames
+  else
+    bad s59-1-parked-where-frames "rc=$RC ps_ok=$ps_ok out=[$(printf '%s' "$OUT" | head -6 | tr '\n' '|')]"
+  fi
+fi
+
+# ---- §5.9 例 2：有个 actor 在空转 —— ps --state running 挑出来，flame cpu 的 top 就是它。
+# RUNNING 不给栈（§5.3），但 CPU 采样自己在切片边界取栈 ⇒ 整张图被它的那条占满。
+send_cmd prof 'spin 2900'
+if ! wait_log prof 'SPUN 2900'; then
+  bad s59-2-running-flame-cpu "prof fixture did not spawn the spinner"
+else
+  # 刚 spawn 的 actor 还没被调度器认领时 ps 里还看不到 running —— 轮询到看见为止
+  # （判据是 ps 的输出本身，上限 1 s）。
+  running_ok=0
+  i=0
+  while [ "$i" -lt 20 ]; do
+    attach_run "$SOCK_P" ps --state running
+    if [ "$RC" = 0 ] && printf '%s' "$OUT" | grep -qE '^[0-9]+ +running +'; then
+      running_ok=1
+      break
+    fi
+    sleep 0.05
+    i=$((i + 1))
+  done
+  F_CPU="$WORK/s59-2"
+  attach_run "$SOCK_P" flame cpu 0.5s --out "$F_CPU"
+  pct="$(printf '%s' "$OUT" | grep -E '^  [0-9.]+%  +[0-9.]+(ms|s)  .*spin_until$' | head -1 \
+         | sed -E 's/^  ([0-9.]+)%.*/\1/')"
+  if [ "$RC" = 0 ] && [ "$running_ok" = 1 ] && [ -n "$pct" ] && ge "$pct" 50 \
+     && printf '%s' "$OUT" | grep -qE '^sampling CPU for 0\.500s …$' \
+     && printf '%s' "$OUT" | grep -qE '^files: .*prof-[0-9]+\.json \([1-9]' \
+     && printf '%s' "$OUT" | grep -qE '^files: .*prof-[0-9]+\.folded \([1-9]' \
+     && printf '%s' "$OUT" | grep -qE '^top stacks by time:$' \
+     && printf '%s' "$OUT" | grep -qF "speedscope.app"; then
+    ok s59-2-running-flame-cpu
+  else
+    bad s59-2-running-flame-cpu "rc=$RC running_ok=$running_ok pct=[$pct] out=[$(printf '%s' "$OUT" | head -5 | tr '\n' '|')]"
+  fi
+fi
+
+# ---- §5.9 例 3：内存涨到 1.8 G，谁吃的 —— mem 的五个汇总字段 + 「只测到一部分」的
+# 醒目记号 + TOP actors 表（heap 夹具里 spin/spin2 是 RUNNING，永远读不到堆）。
+SOCK_H="$WORK/h.sock"
+if ! start_fixture heap "$SOCK_H" "$TAVM" -q "$FIXTURE" heap "$SOCK_H"; then
+  bad s59-3-mem-summary "heap fixture did not start"
+  bad s59-4-mem-pid-histogram "heap fixture did not start"
+else
+  attach_run "$SOCK_H" mem
+  if [ "$RC" = 0 ] \
+     && printf '%s' "$OUT" | grep -qE "^peak_rss_bytes +$BYTES_RE\$" \
+     && printf '%s' "$OUT" | grep -qE "^arena_sum +$BYTES_RE\$" \
+     && printf '%s' "$OUT" | grep -qE "^heap_used_sum +$BYTES_RE\$" \
+     && printf '%s' "$OUT" | grep -qE "^mbox_bytes_total +$BYTES_RE\$" \
+     && printf '%s' "$OUT" | grep -qE '^actors_measured +[0-9]+ / [0-9]+$' \
+     && printf '%s' "$OUT" | grep -qF "! actors_measured != actors_total" \
+     && printf '%s' "$OUT" | grep -qE '^TOP actors:$' \
+     && printf '%s' "$OUT" | grep -qE '^PID +NAME +ARENA +HEAP_USED +MB$' \
+     && printf '%s' "$OUT" | grep -qE "^1 +keeper +$BYTES_RE +$BYTES_RE +$BYTES_RE\$"; then
+    ok s59-3-mem-summary
+  else
+    bad s59-3-mem-summary "rc=$RC out=[$(printf '%s' "$OUT" | head -8 | tr '\n' '|')]"
+  fi
+
+  # ---- §5.9 例 4：某个 actor 堆里到底是什么 —— 一行头（名字 / exact / total /
+  # truncated）+ 类型直方图 + TOP objects（OFF 是十六进制偏移，PREVIEW 打引号）。
+  attach_run "$SOCK_H" mem 1
+  if [ "$RC" = 0 ] \
+     && printf '%s' "$OUT" | grep -qE "^pid 1 +keeper +exact true +total [0-9,]+ objs / $BYTES_RE +\(truncated false\)\$" \
+     && printf '%s' "$OUT" | grep -qE '^TYPE +OBJS +BYTES +AVG$' \
+     && printf '%s' "$OUT" | grep -qE '^string +[0-9,]+ +' \
+     && printf '%s' "$OUT" | grep -qE '^TOP objects$' \
+     && printf '%s' "$OUT" | grep -qE '^SIZE +TYPE +OFF +PREVIEW$' \
+     && printf '%s' "$OUT" | grep -qE "^$BYTES_RE +string +0x[0-9a-f]+ +\""; then
+    ok s59-4-mem-pid-histogram
+  else
+    bad s59-4-mem-pid-histogram "rc=$RC out=[$(printf '%s' "$OUT" | head -8 | tr '\n' '|')]"
+  fi
+  # heap 夹具带两个死循环 actor（spin / spin2）：用完收场，别烧着 CPU 陪跑。
+  send_cmd heap stop
+fi
+
+GPID=""
+DPID=""
+
+# ---- §5.9 例 5：是不是在漏？谁在分 —— leak 夹具的两个 actor 都在收消息：grower 每轮
+# append 进列表（活集涨、pair 涨），dropper 每轮丢掉（一个不涨）。`mem PID --diff` 的
+# 差分行是两空格缩进的 `  +N × type`（§5.9 例 5 的样例、docs/debugging.md §4 都是这个
+# 缩进）—— 所以判别式的 `[+-]` 前面必须允许空格（nit a：原来是 `^[+-]`，永远不中）。
+SOCK_L="$WORK/l.sock"
+if ! start_fixture leak "$SOCK_L" "$TAVM" -q "$FIXTURE" leak "$SOCK_L"; then
+  bad s59-5-mem-diff-shape "leak fixture did not start"
+else
+  LPIDS="$(sed -n 's/^READY //p' "$WORK/leak.log" | head -1)"
+  GPID="${LPIDS%% *}"
+  DPID="${LPIDS##* }"
+  send_cmd leak 'feed 3000'
+  wait_log leak 'FED 3000' || true
+  attach_run "$SOCK_L" mem "$GPID" --diff 0.5s
+  if [ "$RC" = 0 ] \
+     && printf '%s' "$OUT" | grep -qE '^sampling twice, 0\.500s apart …$' \
+     && printf '%s' "$OUT" | grep -qE '^total_objs [0-9,]+ → [0-9,]+ {4}\+[0-9,]+$' \
+     && printf '%s' "$OUT" | grep -qE '^ *\+[0-9,]+ × pair( +\+[0-9.,]+ (B|KiB|MiB))?$'; then
+    ok s59-5-mem-diff-shape
+  else
+    bad s59-5-mem-diff-shape "rc=$RC gpid=$GPID out=[$(printf '%s' "$OUT" | head -5 | tr '\n' '|')]"
+  fi
+fi
+
+# ---- §5.9 例 6：已经 'oom 死过一个 actor（事后才 attach）—— oom 夹具在起服务前就打
+# 了两次 'oom（连续两次只留最近一份），进程没退出，事后 attach 照样读得到。
+attach_run "$SOCK_O" oom
+if [ "$RC" = 0 ] \
+   && printf '%s' "$OUT" | grep -qE '^ts [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z +truncated false$' \
+   && printf '%s' "$OUT" | grep -qE '^\*\* CRASH pid [0-9]+ ' \
+   && printf '%s' "$OUT" | grep -qF "'oom" \
+   && printf '%s' "$OUT" | grep -qF "arena walk:" \
+   && printf '%s' "$OUT" | grep -qE 'arena walk: .* in [0-9]+ objects' \
+   && printf '%s' "$OUT" | grep -qE '^tavm: +string +[0-9.]+ (B|KiB|MiB) ' \
+   && printf '%s' "$OUT" | grep -qE '^tavm: +pair +'; then
+  ok s59-6-oom-after-the-fact
+else
+  bad s59-6-oom-after-the-fact "rc=$RC out=[$(printf '%s' "$OUT" | head -6 | tr '\n' '|')]"
+fi
+
+# ---- §5.9 例 7：打开事件流 —— events on 落 sink 目录，events 看状态，events off 关组；
+# 落下来的 trace-*.bin 要能被 tools/trace_decode 解开（ring 要等进程收场才 flush，
+# 所以先 stop 夹具、等进程没了再解）。
+SOCK_T="$WORK/t.sock"
+TRD="$WORK/tr"
+if ! start_fixture trace "$SOCK_T" "$TAVM" -q "$FIXTURE" trace "$SOCK_T"; then
+  bad s59-7-events-on-trace-decode "trace fixture did not start"
+else
+  attach_run "$SOCK_T" events on sched,gc --out "$TRD"
+  b0="$(bytes_token "$OUT")"
+  on_ok=1
+  [ "$RC" = 0 ] || on_ok=0
+  printf '%s' "$OUT" | grep -qE "^sink +$TRD\$" || on_ok=0
+  printf '%s' "$OUT" | grep -qE '^groups +sched\|gc$' || on_ok=0
+  printf '%s' "$OUT" | grep -qE "^dropped +0 +bytes $BYTES_RE\$" || on_ok=0
+  ls "$TRD"/trace-*.bin >/dev/null 2>&1 || on_ok=0
+
+  # 灌事件（6 个 parked actor 的 spawn / run / park），再看 events 的状态：bytes 涨了。
+  send_cmd trace spawn
+  wait_log trace 'SPAWNED' || true
+  attach_run "$SOCK_T" events
+  b1="$(bytes_token "$OUT")"
+  st_ok=1
+  [ "$RC" = 0 ] || st_ok=0
+  printf '%s' "$OUT" | grep -qE '^groups +sched\|gc$' || st_ok=0
+  printf '%s' "$OUT" | grep -qE "^dropped +0 +bytes $BYTES_RE\$" || st_ok=0
+  [ "$b1" != "$b0" ] || st_ok=0
+
+  attach_run "$SOCK_T" events off
+  off_ok=1
+  [ "$RC" = 0 ] || off_ok=0
+  printf '%s' "$OUT" | grep -qE '^groups +-$' || off_ok=0
+
+  # 收场 → flush → 解码。
+  send_cmd trace stop
+  wait_gone "$FIXPID_trace" || true
+  ring="$(ls "$TRD"/trace-0*.bin 2>/dev/null | head -1)"
+  "$TRACE_DECODE" "$ring" >"$WORK/s59-dec.out" 2>"$WORK/s59-dec.err"
+  rc_dec=$?
+  dec_ok=1
+  [ "$rc_dec" = 0 ] || dec_ok=0
+  grep -qE '^\{"ts_ns":[0-9]+,"file":[0-9]+,"kind":"[a-z_]+"' "$WORK/s59-dec.out" || dec_ok=0
+  [ "$(grep -c '"kind":"spawn"' "$WORK/s59-dec.out")" -ge 1 ] || dec_ok=0
+  [ "$(grep -c '"kind":"park"' "$WORK/s59-dec.out")" -ge 1 ] || dec_ok=0
+
+  if [ "$on_ok" = 1 ] && [ "$st_ok" = 1 ] && [ "$off_ok" = 1 ] && [ "$dec_ok" = 1 ]; then
+    ok s59-7-events-on-trace-decode
+  else
+    bad s59-7-events-on-trace-decode "on=$on_ok st=$st_ok off=$off_ok dec=$dec_ok b0=[$b0] b1=[$b1] ring=[$ring] decrc=$rc_dec"
+  fi
+fi
+
+# ---- §5.9 例 8：脚本里一次性问完（不进 REPL）——`--json` 的三种信封形状 + 管道喂命令。
+#   where → {result:{info,stack}}；mem --diff → {result:{before,after}}；
+#   flame → {result:{files,top}}；`echo … | attach <sock>` 一次性跑一条。
+send_cmd prof 'spin 2400'
+wait_log prof 'SPUN 2400' || true
+attach_run "$SOCK_ST" --json where 2
+jw_ok=1
+[ "$RC" = 0 ] || jw_ok=0
+printf '%s' "$OUT" | grep -qF '"result":{"info":{' || jw_ok=0
+printf '%s' "$OUT" | grep -qF '"stack":{' || jw_ok=0
+printf '%s' "$OUT" | grep -qE '"frames":\["[^"]+"' || jw_ok=0
+printf '%s' "$OUT" | grep -qF '"exact":true' || jw_ok=0
+
+attach_run "$SOCK_L" --json mem "$GPID" --diff 0.2s
+jm_ok=1
+[ "$RC" = 0 ] || jm_ok=0
+printf '%s' "$OUT" | grep -qF '"result":{"after":{' || jm_ok=0
+printf '%s' "$OUT" | grep -qF '"before":{' || jm_ok=0
+printf '%s' "$OUT" | grep -qF '"total_objs":' || jm_ok=0
+
+F_J="$WORK/s59-8"
+attach_run "$SOCK_P" --json flame cpu 0.3s --out "$F_J"
+jf_ok=1
+[ "$RC" = 0 ] || jf_ok=0
+printf '%s' "$OUT" | grep -qF '"result":{"files":[' || jf_ok=0
+printf '%s' "$OUT" | grep -qF '"top":{' || jf_ok=0
+printf '%s' "$OUT" | grep -qE '"cpu":\[\{"pct":[0-9.]+,.*"stack":"[^"]*spin_until' || jf_ok=0
+
+attach_pipe 'mem 1\n' "$SOCK_M"
+jp_ok=1
+[ "$RC" = 0 ] || jp_ok=0
+printf '%s' "$OUT" | grep -qE "^pid 1 +recvr +exact true +total [0-9,]+ objs / $BYTES_RE +\(truncated false\)\$" || jp_ok=0
+
+if [ "$jw_ok" = 1 ] && [ "$jm_ok" = 1 ] && [ "$jf_ok" = 1 ] && [ "$jp_ok" = 1 ]; then
+  ok s59-8-oneshot-json-envelope
+else
+  bad s59-8-oneshot-json-envelope "where=$jw_ok memdiff=$jm_ok flame=$jf_ok pipe=$jp_ok rc=$RC"
+fi
+# stack 夹具到这儿最后一次用（where 用了两处）——收场。
+send_cmd stack stop
+
+# ---- §6-25：leak 差分 ——「每轮 recv 后丢掉」vs「append 进自己的列表」。
+# 文本看差分行，原始回包看 before/after 的 total_objs 数值（不是形状，是真涨）。
+send_cmd leak 'feed 3000'
+wait_log leak 'FED 3000' 2 || true
+attach_run "$SOCK_L" mem "$GPID" --diff 0.5s
+s625_txt=1
+[ "$RC" = 0 ] || s625_txt=0
+printf '%s' "$OUT" | grep -qE '^ *\+[0-9,]+ × pair' || s625_txt=0
+
+attach_run "$SOCK_L" --json mem "$GPID" --diff 0.5s
+# 信封是 {result:{after,before}}：按 `"before":` 切开，两半各挖自己的 total_objs，
+# 不看键序（json.write 按键名排序，那样断言就锁死了实现）。
+g_after="$(json_int "${OUT%%\"before\":*}" total_objs)"
+g_before="$(json_int "\"before\":${OUT#*\"before\":}" total_objs)"
+
+attach_run "$SOCK_L" --json mem "$DPID" --diff 0.5s
+d_after="$(json_int "${OUT%%\"before\":*}" total_objs)"
+d_before="$(json_int "\"before\":${OUT#*\"before\":}" total_objs)"
+
+if [ "$s625_txt" = 1 ] && [ "$RC" = 0 ] && [ "$g_after" -gt "$g_before" ] \
+   && [ "$d_after" = "$d_before" ]; then
+  ok s6-25-leak-diff-grow-vs-drop
+else
+  bad s6-25-leak-diff-grow-vs-drop "txt=$s625_txt grow=${g_before}→${g_after} drop=${d_before}→${d_after}"
+fi
+send_cmd leak stop
+
+# ---- §6-27：flame alloc —— 正例（每 epoch 的分配量 > 2^shift，默认 256 KiB 档采得到）
+# 与反例（每轮只分 4 KiB 就丢的小 actor 在默认档下恒 0 样本 ⇒ 客户端必须给出空图提示，
+# §7-25）。夹具：`big <n>` = 每轮 1 MiB、n 轮；`small <n>` = 每轮 4 KiB 就丢、n 轮。
+SOCK_A="$WORK/a.sock"
+if ! start_fixture allocbig "$SOCK_A" "$TAVM" -q "$FIXTURE" allocbig "$SOCK_A"; then
+  bad s6-27-flame-alloc-256k-bands "allocbig fixture did not start"
+  bad s6-27-flame-alloc-small-empty "allocbig fixture did not start"
+else
+  F_BIG="$WORK/s627-big"
+  send_cmd allocbig 'big 200'
+  wait_log allocbig 'BIG 200' || true
+  attach_run "$SOCK_A" flame alloc 0.5s --out "$F_BIG"
+  stack_top="$(printf '%s' "$OUT" | grep -E '^  [0-9.]+%  .*alloc_big$' | head -1 \
+               | sed -E 's/^  ([0-9.]+)%.*/\1/')"
+  folded="$(ls "$F_BIG"/alloc-*.folded 2>/dev/null | head -1)"
+  jsonf="$(ls "$F_BIG"/alloc-*.json 2>/dev/null | head -1)"
+  pos_ok=1
+  [ "$RC" = 0 ] || pos_ok=0
+  printf '%s' "$OUT" | grep -qE '^sampling 256\.0 KiB bands for 0\.500s …$' || pos_ok=0
+  printf '%s' "$OUT" | grep -qE '^files: .*alloc-[0-9]+\.json \([1-9]' || pos_ok=0
+  printf '%s' "$OUT" | grep -qE '^files: .*alloc-[0-9]+\.folded \([1-9]' || pos_ok=0
+  printf '%s' "$OUT" | grep -qE '^top stacks by bytes:$' || pos_ok=0
+  [ -n "$stack_top" ] && ge "$stack_top" 50 || pos_ok=0
+  printf '%s' "$OUT" | grep -qF "没有样本" && pos_ok=0
+  [ -s "$folded" ] || pos_ok=0
+  [ -s "$jsonf" ] || pos_ok=0
+  grep -q ';alloc_big' "$folded" 2>/dev/null || pos_ok=0
+
+  # 原始回包那一半：top.alloc[0].stack 就是那条（档位级的）栈。
+  send_cmd allocbig 'big 200'
+  wait_log allocbig 'BIG 200' 2 || true
+  F_BIG2="$WORK/s627-big2"
+  attach_run "$SOCK_A" --json flame alloc 0.5s --out "$F_BIG2"
+  top_stack="$(printf '%s' "$OUT" | grep -oE '"alloc":\[\{"bytes":[0-9]+,"pct":[0-9.]+,"stack":"[^"]*"' | head -1)"
+  jpos_ok=1
+  [ "$RC" = 0 ] || jpos_ok=0
+  printf '%s' "$OUT" | grep -qF '"top":{"alloc":[{' || jpos_ok=0
+  case "$top_stack" in *alloc_big*) : ;; *) jpos_ok=0 ;; esac
+
+  if [ "$pos_ok" = 1 ] && [ "$jpos_ok" = 1 ]; then
+    ok s6-27-flame-alloc-256k-bands
+  else
+    bad s6-27-flame-alloc-256k-bands "pos=$pos_ok json=$jpos_ok top=[$stack_top] stack=[$top_stack] out=[$(printf '%s' "$OUT" | head -4 | tr '\n' '|')]"
+  fi
+
+  # 反例：4 KiB 一轮就丢 ⇒ 活集 ≲4 KiB、gc_trigger ≈ 8 KiB ⇒ 永远跨不过 256 KiB
+  # 那一档。必须另起一个干净进程：上一段 `big 200` 攒下的 200 MiB 还攥在旧 actor
+  # 手里（活集），同一进程里再采照样有样本（实测 218 MiB，栈仍是 alloc_big）。
+  S_SMALL="$WORK/as.sock"
+  F_SMALL="$WORK/s627-small"
+  if ! start_fixture allocsm "$S_SMALL" "$TAVM" -q "$FIXTURE" allocbig "$S_SMALL"; then
+    bad s6-27-flame-alloc-small-empty "allocbig (small) fixture did not start"
+  else
+  send_cmd allocsm 'small 4000'
+  wait_log allocsm 'SMALL 4000' || true
+  attach_run "$S_SMALL" flame alloc 0.5s --out "$F_SMALL"
+  if [ "$RC" = 0 ] \
+     && printf '%s' "$OUT" | grep -qE '^sampling 256\.0 KiB bands for 0\.500s …$' \
+     && printf '%s' "$OUT" | grep -qF '没有样本' \
+     && printf '%s' "$OUT" | grep -qF -- '--sample 4096' \
+     && printf '%s' "$OUT" | grep -qE '^files: .*alloc-[0-9]+\.json \([1-9]'; then
+    ok s6-27-flame-alloc-small-empty
+  else
+    bad s6-27-flame-alloc-small-empty "rc=$RC out=[$(printf '%s' "$OUT" | head -4 | tr '\n' '|')]"
+  fi
+  send_cmd allocsm stop
+  fi
+  send_cmd allocbig stop
+fi
+
 # ---------------------------------------------------------------- 判决
 
 reports="$(sanitizer_reports "$LOG")"
 if [ -z "$(grep -F "FAIL - " "$LOG")" ] && [ -z "$reports" ]; then
   grep -F "PASS - " "$LOG"
   npass="$(grep -cF "PASS - " "$LOG")"
-  echo -e "${GREEN}✅ PASS${NC} (inspect-client: $npass cases: 3 call shapes + flame 谁开的谁关 + fake protocol + scenario 7)"
+  echo -e "${GREEN}✅ PASS${NC} (inspect-client: $npass cases: 3 call shapes + flame 谁开的谁关 + fake protocol + scenario 7 + §5.9 例 1–8 + §6-25/27)"
   PASSED=$((PASSED + 1))
 else
   echo -e "${RED}❌ FAIL${NC} (inspect-client: $(grep -cF 'FAIL - ' "$LOG") failed)"
