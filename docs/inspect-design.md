@@ -63,7 +63,7 @@ debug 能力（阻塞边界的现场发布、栈走查、per-actor arena 与邮�
   活着的 actor 堆里是什么、有没有一个 40 MiB 的 string 攥着，问不到。
 - **leak 没有手段**：运行时无进程级内存账、无分配归因、无快照对比 —— 1M actor 的 RSS 门
   只在测试里看，跑起来以后「谁在涨」只能猜。
-- **没有分配归因（heap profile）**：`gc_heap_report` 给的是**此刻活着的对象**按 
+- **没有分配归因（heap profile）**：`gc_heap_report` 给的是**此刻活着的对象**按
   `HeapHeader->type` 的直方图（6 种类型），回答不了「这 2 GiB 是**哪条调用栈**分出来的」；
   而 CPU 火焰图（`prof.c`）只按时间记账 —— 时间高的不一定分配多（等锁 / 空转），
   分配高的也未必耗 CPU（一次性 copy 大 buffer）。**两个维度都得有，且用同一套输出格式。**
