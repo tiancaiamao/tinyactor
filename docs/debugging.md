@@ -1,7 +1,8 @@
 # 调试与观测 —— 现有能力怎么用
 
 使用指南。机制层面的 why 在各自的 design note 里（[trace-design.md](trace-design.md)、
-[oom-isolation-design.md](oom-isolation-design.md)、[coverage-design.md](coverage-design.md)），
+[oom-isolation-design.md](oom-isolation-design.md)、[coverage-design.md](coverage-design.md)、
+[inspect-design.md](inspect-design.md)），
 本文只回答「出了问题按什么顺序、拿什么命令查」。最后一节是对照 Go 的缺口清单。
 
 ## 0. 一张地图
@@ -17,9 +18,13 @@
 | 谁 spawn/send/GC 了、各多久 | `trace.set_sink` + `trace.enable("sched"/"gc")` | `trace-*.bin` → `trace_decode` |
 | 业务自己的分段/事件 | `trace.span` / `trace.emit` | 同上 + `trace-spans.bin` |
 | 哪个 TA 函数没被跑到 | `tinyactor build --cov` / `make coverage-ta` | `.covmap` + dump → HTML |
+| **谁在等什么**、某个 actor 此刻在干什么 | `tinyactor attach` → `ps` / `dump` / `where PID` | 终端（§4） |
+| 内存涨在哪、谁在猛分配 | 同上 → `mem` / `mem PID --diff 5s` / `flame alloc` | 终端 + `alloc-*.json`（§4） |
+| 已经 `'oom` 死过一个 actor（事后才来查） | 同上 → `oom` | 终端（§4） |
 
 **排查顺序**：崩了先看 stderr（信息量最大，且不需要任何开关）；没崩但慢 → profiler；
-没崩但内存涨 → trace 的 `gc` 事件；**活着但不崩不慢的某个 actor 现在在干什么 —— 目前没有答案**（§8）。
+没崩但内存涨 → trace 的 `gc` 事件；**活着但不崩不慢、想知道某个 actor 此刻在干什么 →
+`tinyactor attach`**（§4，进程自己开一个 socket，从终端一条条问）。
 
 ## 1. 崩溃现场（默认开，零开关）
 
@@ -208,7 +213,86 @@ $ cat /tmp/live.folded
 `vm.prof_dump` 在调用者线程里**同步**写（没有信号、没有跨线程读栈），写的是到目前为止
 的累计快照，写完继续采样；`prof_finish` 的收尾 dump 是另一份。
 
-## 4. 事件流：trace sink → Perfetto
+## 4. 活体体检：`tinyactor attach`
+
+不崩不慢、只是想问「里面现在什么情况」—— 进程开一个 Unix socket，你从终端连上去一条条问（机制与协议在 [inspect-design.md](inspect-design.md)）。
+
+### 4.1 服务端：在程序里开一个 socket
+
+```ta
+import "tinyactor:lib/inspect"
+// 在 main 里：
+let rc = inspect.serve_unix("/tmp/ta.sock")  // 0 = 建好了；-1 = sun_path 超长 / 已有服务 / 绑不上
+...                                          // 你的程序照常跑（服务线程不是调度器池线程）
+let _ = inspect.stop()                       // 停服务线程、join、删 socket（幂等）
+```
+
+同一时刻只服务一条连接：第二个并发连接立刻回 `-32000 busy: a connection is already being served`。
+
+### 4.2 客户端：三种形态
+
+```console
+$ tinyactor attach /tmp/ta.sock                    # REPL（? 打命令表，quit 退出）
+$ tinyactor attach /tmp/ta.sock --json             # 自己写 JSON-RPC，一行一问一行一答
+$ tinyactor attach /tmp/ta.sock where 9            # 一次问完就退
+$ echo "mem 91" | tinyactor attach /tmp/ta.sock    # 从 stdin 喂命令（非 tty 不打 ta> 提示符）
+```
+
+退出码：`0` 成功 / `1` 服务端拒了这条命令 / `2` 连不上、握手失败或参数写错。`--json` 的一次性
+形态回一个信封（`where` → `{result:{info,stack}}`、`flame` → `{result:{files,top}}`、`mem PID --diff` → `{result:{before,after}}`），单方法命令即该方法的原始响应 —— 能直接 `jq`。
+
+### 4.3 子命令
+
+| 输入 | 打什么 |
+|---|---|
+| `ps [--state S] [--name SUBSTR] [--limit N]` | 一行一个 actor：`PID STATE NAME MBLK / MB ARENA HEAP`（`MBLK / MB` = 还没取的消息条数 / 字节；`S` ∈ `running`/`wait_recv`/`wait_io`/`dead`；`--name` 是字面子串不是正则；自动翻页） |
+| `where PID` | 状态 + arena/heap/`gc_trigger`/`gc_pending` + 邮箱 + `watchers` + 栈（最常用的那条） |
+| `dump [--limit N]` | 每个 pin 得住的 actor 一份栈 |
+| `mem [PID] [--top N] [--diff 5s]` | 不带 PID：`peak_rss_bytes` + arena / heap / 邮箱汇总 + top actor；带 PID：类型直方图 + 最大对象 + 预览，`--diff` 隔 N 秒采两次打差分（无差打「无变化」） |
+| `oom` / `vm` | 最近一份 `'oom` 报告原文（没人 `'oom` 过 → `report null — …`）/ 进程级计数：actor 数、worker 忙闲、队列、邮箱字节 |
+| `flame cpu\|alloc [SECONDS] [--out DIR] [--sample BYTES]` | top 10 栈 + 落盘文件路径（缺省采 5s、`--out ./ta-flame/`） |
+| `events on sched,gc` / `off` / `events` | trace sink / 组位图 / dropped（缺省 sink `./ta-trace/`，`--out DIR` 改；首次 `on` 把 sink 建起来） |
+| `?` / `quit` / `<method> [--param VALUE …]` | 命令表 / 退出 / 原始方法直通（如 `proc.info --pid 1`） |
+
+### 4.4 两个记号：`?` 与 `!`
+
+```console
+$ tinyactor attach /tmp/ta.sock where 1
+pid 1  keeper  state wait_recv  exact true
+  arena 512 B   heap_used 48 B   gc_trigger 0 B   gc_pending true
+  mbox 0 msgs / 0 B   recv_deadline_ms -   watchers []
+  frames:
+    heap_keeper
+    run_heap>lambda#160
+$ tinyactor attach /tmp/ta.sock where 3
+pid 3  spin  state running  exact false  ?
+  arena -   heap_used -   gc_trigger -   gc_pending -
+  mbox 3 msgs / 72 B   recv_deadline_ms -   watchers []
+  ! exact: false — 这个状态 pin 不住栈，frames 是空的（不是「没有栈」）
+```
+
+- `exact:false`（行尾标 `?`）= 这个状态读不到栈：`running`（此刻在某个 worker 上跑）与 `wait_io` 的现场 pin 不住，**不是「没有栈」**（§2 讲过为什么）；只有 `wait_recv` / `dead` 是 `exact:true`。
+- `! truncated: true — …` = 这份输出不全（栈撞 64 帧上限、一页没扫完、`mem PID` 扫到 200k 对象 / 8 MiB 就停、`watchers` 只列前几个）—— 别当全量读。
+- 结果走 stdout、提示与拒绝走 stderr ⇒ `attach <sock> where 9 > stack.txt` 是干净结果。
+
+### 4.5 火焰图：`flame cpu` / `flame alloc`
+
+```console
+$ tinyactor attach /tmp/ta.sock flame cpu 5s --out /tmp/ta-prof
+files: /tmp/ta-prof/prof-4.json (413 B)  /tmp/ta-prof/prof-4.folded (18 B)
+top stacks by time:
+  100%  986ms  spin_until
+open /tmp/ta-prof/prof-4.json at speedscope.app，或 `flamegraph.pl /tmp/ta-prof/prof-4.folded > /tmp/ta-prof/flame.svg`
+```
+
+- **谁开的谁关**：先问 `prof.status`；进程已经在采（`--profile` 或 USR2 武装的）就只
+  `prof.dump`（多打一行「这个进程已经在采：只 dump，不停 —— 谁开的谁关」），没在采才
+  `prof.start` → 等够秒数 → `prof.dump` → 自己 `prof.stop`。
+- 要的那种没武装（对 `--profile` 的进程跑 `flame alloc`）不静默给空表，直接回「alloc 采样未武装（不能中途加开，需在非 `--profile` 的进程里由 `prof.start` 武装）」，退出码 2。
+- `flame alloc` 出 `alloc-<n>.{json,folded}`，权重是**累计分配量**（不是活集）；默认采样档 256 KiB，小堆 actor 跨不过一个档 ⇒ 空图就降档：`flame alloc 5s --sample 4096`。
+- 文件落在目标机本地的 `--out DIR`（缺省 `./ta-flame/`）；`top stacks` 只是文字摘要，真看图照 §3.1：`.json` 拖进 speedscope.app，`.folded` 喂 `flamegraph.pl`。
+
+## 5. 事件流：trace sink → Perfetto
 
 默认全关，应用自己开。
 
@@ -280,7 +364,7 @@ jsonl 是下面这样（选摘，`...` 是中间省略的上百条）：
 **`gc` 事件是目前唯一的活体内存曲线**：`(ts_ns, b)` 就是「某个 actor 的活集随时间」。
 配上 `sched` 的 spawn/die，能看出是哪个 actor 在涨、涨之前发生了什么。
 
-## 5. 程序覆盖率：哪个 TA 函数没跑到
+## 6. 程序覆盖率：哪个 TA 函数没跑到
 
 ```console
 $ ./tinyactor build --cov prog.ta /tmp/prog.tabc      # 顺手写 /tmp/prog.tabc.covmap
@@ -293,14 +377,16 @@ $ ./tinyactor run tools/coverage_html.ta <map> <dumps> out.html misses.txt sourc
 粒度是**函数入口**（phase 1）：一个函数只要进过就算覆盖，没有行级/表达式级数据。
 详见 [coverage-design.md](coverage-design.md)。
 
-## 6. 测试里怎么用到这些
+## 7. 测试里怎么用到这些
 
 - `test/run_crash_tests.sh`：崩溃/`'oom` 报告的输出断言（报告文本是契约，改格式要同步）。
 - `test/basic/backtrace_test.ta`：`vm.backtrace()` 的行序与匿名帧规避。
 - `test/run_cli_tests.sh`：trace 的六种 kind、selector、环覆盖、`--perfetto`、span 层级。
+- `test/run_inspect_tests.sh` / `test/run_inspect_client_tests.sh`：`attach` 的服务端方法表与
+  客户端渲染（`test/inspect/fixture.ta` 是那个能被 attach 的进程）。
 - profiler 的 knob 在 `src/prof.c` 顶部注释里。
 
-## 7. 旋钮表
+## 8. 旋钮表
 
 | 旋钮 | 作用 | 什么时候用 |
 |---|---|---|
@@ -313,31 +399,35 @@ $ ./tinyactor run tools/coverage_html.ta <map> <dumps> out.html misses.txt sourc
 | `TA_GC_STRESS=N` | 每 N 次分配逼一次 GC | GC 语义 / 搬运 / 收敛 bug |
 | `make GC_DEBUG=1` | 打开 GC_ASSERT | 怀疑 GC 不变量被破坏 |
 | `TA_DUMP_INTERNS=path` | 退出时 dump 全局 intern 表 | 查符号表膨胀 |
-| `trace.set_sink` / `enable` | §4 | 要时间线 |
+| `trace.set_sink` / `enable` | §5 | 要时间线 |
+| `inspect.serve_unix(path)`（socket 路径） | 服务端自己选一个本地路径，客户端原样传 | 要 attach 一个长跑进程 / 把 socket 放固定位置 |
+| `flame alloc --sample BYTES` | `alloc_sample_bytes`（默认 256 KiB，夹在 4 KiB–16 MiB） | `alloc` 图是空的：小堆 actor 跨不过采样档 |
+| 一条连接（不是旋钮） | 第二个并发 attach 被 `-32000 busy` 拒 | attach 报 busy：先退出另一个客户端 |
 
-## 8. 缺口（对照 Go）
+## 9. 缺口（对照 Go）
 
 Go 的 `runtime/pprof` 六件套 + `GODEBUG` 逐项对：
 
 | Go | TinyActor | 差距 |
 |---|---|---|
 | CPU profile（SIGPROF） | ✅ `--profile` → folded / speedscope | 机制不同（预算边界采样），图是同一个 |
-| goroutine 全量栈（`SIGQUIT` dump） | ❌ | `vm.backtrace()` 只能抓**自己**；没有「按 pid 抓」「全部 actor 的栈」 |
-| `heap` profile（活对象分布 + 调用点归因） | ⚠️ 只有 GC 事件的 `live_bytes` 一个数 | 没有对象分布，没有「谁分配」 |
-| `allocs` profile | ❌ | 同上；`TA_COPY_SKETCH` 只管「进不去的那一次拷贝」 |
-| `block` / `mutex` profile | ❌ | TA 没有锁，但「谁在等、等了多久、谁堵住了谁」同样是空白 |
-| execution trace | ✅ `trace.set_sink` + `trace_decode` | 事件种类少，形状对得上 |
-| `runtime.MemStats`（RSS / 系统占用） | ❌ | 进程级数字只能靠 `ps` / `top` / macOS `heap` |
+| goroutine 全量栈（`SIGQUIT` dump） | ✅ `attach` 的 `dump` / `where PID` | `RUNNING` / `WAIT_IO` 的栈 pin 不住（`exact:false`，§4.4），只能从 `flame cpu` 的采样里看到它们；`vm.backtrace()` 仍然只能抓**自己** |
+| `heap` profile（活对象分布 + 调用点归因） | ⚠️ `mem PID` 给类型直方图 + 最大对象；`mem` / `vm` 给进程级账 | 没有「哪个调用点留下的」；`mem PID` 扫到 200k 对象 / 8 MiB 就停（`truncated`）；`heap.stats` 的 `arena_sum`/`heap_used_sum` 只覆盖 `actors_measured` 个（含 1M actor 时的耗时只有实测口径，设计场景 26 的 <100 ms 是目标不是承诺） |
+| `allocs` profile | ✅ `flame alloc`（档位级归因） | 归因到采样档不是语句；小堆 actor 要手动降档 `--sample 4096` |
+| `block` / `mutex` profile | ⚠️ `ps` 的 `MBLK / MB` + `where` 的 `watchers` / `recv_deadline_ms` | 横截面有了，「等了多久、谁堵住了谁」的累计仍然空白 |
+| execution trace | ✅ `trace.set_sink` + `trace_decode`；挂运行中的进程用 `attach` 的 `events` | 事件种类少，形状对得上 |
+| `runtime.MemStats`（RSS / 系统占用） | ⚠️ `mem` 的 `peak_rss_bytes`（`ru_maxrss`）+ 各 actor 的 arena / heap / 邮箱 | 只有峰值 RSS，没有「此刻 RSS」；堆外 malloc 不记账 |
 | `GODEBUG=...` 一组 | ⚠️ `TA_GC_STRESS` / `GC_DEBUG` / `TA_DUMP_INTERNS` | 零散，且只在源码注释里有文档 |
 | `go test -cover` | ✅ `build --cov` / `make coverage-ta` | 函数入口粒度 |
 
-按「查问题有多难」排，三条最疼：
+按「查问题有多难」排，还剩三条：
 
-1. **活着的某个 actor 的现场**（栈 + 内存 + 现在在等什么）。同一套东西现在**只有死了
-   才有**——这正是 ai6 `ai serve` 那 38.9 MiB 卡住的直接原因：进程活着、没崩、没触发
-   `'oom`，于是什么都不吐。
-2. **进程级内存**。RSS / malloc 总量 / 堆外占用全不记账；火焰图只有时间维，没有字节维。
-3. **mailbox / 等待的横向视角**。OOM 报告能告诉你「有 206 KiB 消息积压」，但没人能
-   回答「谁在等谁、等了多久」。
+1. **正在跑的 actor 的栈**。`attach` 能给你状态、邮箱和内存账，但 `RUNNING` / `WAIT_IO`
+   的栈 pin 不住（`exact:false`，§4.4）—— 只能靠 `flame cpu` 的采样看见（§4.5）。
+2. **进程级内存的「此刻」**。`mem` 的 `peak_rss_bytes` 只是 `ru_maxrss` 峰值；堆外 malloc
+   （C 模块的 buffer 等）仍然不记账。
+3. **等待的横向视角**。`ps` 有每个 actor 的邮箱计数 / 字节、`where` 有 `watchers` 和
+   `recv_deadline_ms`，但没有「等了多久、谁堵住了谁」的累计。
 
-怎么补是另一个话题，这里只记录现状。
+怎么补是另一个话题，这里只记录现状（活体体检的设计在 [inspect-design.md](inspect-design.md)，
+它的 §7 写了边界与风险、§9 写了非目标）。

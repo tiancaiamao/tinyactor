@@ -36,6 +36,7 @@ $ ./tinyactor run hello.ta
 - **Builtin modules** — `net` / `http` / `bufio` / `result` / `option` / `list` / `str` / `math`.
 - **Lightweight** — the C VM is only a few thousand lines (VM / scheduler / per-process GC / NaN-boxed values). Full design in [docs/design.md](docs/design.md).
 - **Observability** — sampling profiler (`tavm --profile[=base]`: speedscope json + folded stacks at run end) and a unified event sink (`trace.set_sink`, see [docs/trace-design.md](docs/trace-design.md)). With `--profile` + `TA_PROF=1`, a running image can dump live TA-level flame graphs mid-run via `vm.prof_dump(path)` — no restart needed.
+- **Live inspection** — a running image serves the inspect protocol on a Unix socket (`inspect.serve_unix(path)`, [docs/inspect-design.md](docs/inspect-design.md)), and `tinyactor attach <socket>` asks it things: `ps` / `where PID` / `dump` / `mem` / `oom` / `vm` / `flame cpu|alloc` / `events`, as a REPL, one-shot, or `--json`. How-to in [docs/debugging.md](docs/debugging.md) §4.
 
 ## Quick start
 
@@ -90,9 +91,10 @@ Upgrade with `tinyactor vendor --update tinyactor` (see docs/modules.md §10).
 | Path | Contents |
 |------|----------|
 | `src/` | The C VM: `vm.c` (bytecode execution), `scheduler.c` (scheduler / processes / mailboxes), `gc.c` (per-process semispace GC), `val.c` (NaN-boxing), `net.c` (network builtins) |
-| `lib/` | TA compiler sources in `lib/bootstrap/` (`tokenizer.ta` / `parser.ta` / `typecheck.ta` / `compile.ta` / `lower-ast.ta` / `kl.ta` / `modsig.ta` / `bytecode.ta` / `fmt.ta` / `driver.ta`) + standard library + the C module `demo.c` + the build artifact `bootstrap.tabc` |
+| `lib/` | TA compiler sources in `lib/bootstrap/` (`tokenizer.ta` / `parser.ta` / `typecheck.ta` / `compile.ta` / `lower-ast.ta` / `kl.ta` / `modsig.ta` / `bytecode.ta` / `fmt.ta` / `driver.ta`) + standard library + the C modules `demo.c` (template) / `inspect.c` (live inspection, `tinyactor attach`'s server side) + the build artifact `bootstrap.tabc` |
 | `vendor/` | Dependency trees — **generated, not committed**. `import "<tree>:<path>"` resolves mechanically to `vendor/<tree>/<path>.ta` (root = first ancestor of the entry file holding `vendor/`). `tinyactor.deps` is the only file in git: one line per tree (`[local] <tree> <source> [ref]`, where source is a local directory, `.` for the project itself, `git+<url>` for a clone, or a bare `host/path` tree name that means `git+https://host/path`), and `tinyactor vendor` materialises `vendor/` from it. Because resolution sees exactly one root, `vendor` also merges the deps files of the trees it pulls in (A→B→C needs only B listed, or C is `module not found`); a line prefixed `local` is this repo's own build-only tree and is not propagated, and one tree name pinned to two different sources is an error (top-level wins with a note). Resolved commits are pinned in `tinyactor.lock` (committed; one line per git tree: `tree \t url \t ref \t sha`), so `vendor/` is reproducible: an upstream branch moving is not followed — `tinyactor vendor --update [tree]` is the explicit way to re-resolve — see [docs/modules.md](docs/modules.md) §10, §12 |
 | `test/` | 11 test suites (basic / gc / actor / module / compiler / example / cli / unit-gate / kl-link / kl-sem / fmt-guard) |
+| `tools/` | Developer tools run through the CLI: `inspect_client.ta` (the `tinyactor attach` client), `trace_decode` (trace ring files → jsonl / Perfetto), `coverage_html.ta` + `coverage_ta.py` (coverage reports) |
 | `example/scripts/` | Runnable examples (echo server, KV server, http server, ...) |
 | `docs/` | Design docs, language spec, Playground |
 | `scripts/` | WASM build (`build-wasm.sh`) |
@@ -135,6 +137,7 @@ $ ./tinyactor run lib/serve.ta 8080 /path/to/www
 - [Design decisions](docs/design-decisions.md)
 - [Writing C modules](docs/c-module.md)
 - [Debugging & observability — what works today](docs/debugging.md)
+- [Live inspection (`tinyactor attach`) — design](docs/inspect-design.md)
 - [Improvement plan](docs/improvement-plan.md)
 - [Typecheck performance analysis](docs/typecheck-performance.md)
 
