@@ -20,10 +20,11 @@
 #   - 假服务端（test/inspect/fake_server.ta，不用 python/socat）：describe 回
 #     protocol 2 → 客户端必须拒绝并退出非 0；protocol 1 的合成对端（不跑调度
 #     器）给「大输入 / 不守时 / 换 cwd」这些只能靠对端配合的门用：200k 行
-#     `ps` 的流式（峰值 RSS 门）、prof.start 收了却一直没武装时的收尾
-#     （prof.stop）、`--out` 相对路径按客户端 cwd 解析；
+#     `ps` / 50k 行 `--json ps` 的流式（峰值 RSS 门）、prof.start 收了却一直没
+#     武装时的收尾（prof.stop）、`--out` 相对路径按客户端 cwd 解析；
 #   - `--json` 信封：`ps` 的结果是真实的 {procs,truncated}（不是 null），
-#     `id` 是这条命令的第一条请求；
+#     `id` 是这条命令的第一条请求；没发出过请求的命令（`?` / `quit`）不得
+#     造一个 id 对不上任何请求的信封；
 #   - `?` 的命令表与坏参数 usage 行同源（提示里的用法能在表里原样找到）；
 #   - 场景 7：1 worker + 池子被 flock 冻住时 `vm` / `ps` / `where` 的墙钟耗时
 #     （记数字，不设硬门：CI 机器忙时 100 ms 不是稳定承诺）。
@@ -234,6 +235,18 @@ if [ "$RC" = 0 ] && printf '%s' "$OUT" | grep -qF '"id":2' \
   ok json-envelope-first-id
 else
   bad json-envelope-first-id "rc=$RC out=[$(printf '%s' "$OUT" | cut -c1-120)]"
+fi
+
+# 没发出过请求的命令（`?` 只打用法，`quit` 直接走）就没有回包 —— 不许造一个
+# id 对不上任何请求的信封（`{"id":2,…,"result":null}` 是假的：服务端从没收到
+# 过 id=2 的那条请求）。
+attach_run "$SOCK_M" --json '?'
+help_rc=$RC; help_out=$OUT
+attach_run "$SOCK_M" --json quit
+if [ "$help_rc" = 0 ] && [ "$RC" = 0 ] && [ -z "$help_out" ] && [ -z "$OUT" ]; then
+  ok json-no-request-no-envelope
+else
+  bad json-no-request-no-envelope "? rc=$help_rc out=[$(printf '%s' "$help_out" | cut -c1-80)] quit rc=$RC out=[$(printf '%s' "$OUT" | cut -c1-80)]"
 fi
 
 # 一次性 --json + 服务端拒绝：仍是一行合法 JSON，但退出码 1。
@@ -493,6 +506,73 @@ if start_fake_p1 big 200000 0; then
 else
   bad ps-stream-200k "fake p1 big did not start"
 fi
+
+# `--json ps` 同一条门：一个信封是一份文档（§5.9 例 8），所以它**分片打**
+# —— 前缀 → 每页的元素（逗号相接）→ 尾巴。攒着打的那条路在 50k 行就把客户端
+# 自己的 64 MiB arena 吃干（0 字节 stdout + `'oom` rc=1）。
+# json_shape.py：整份 stdout 交给 json.load（多一行、少一块都算坏）后印形状。
+cat >"$WORK/json_shape.py" <<'PY'
+import json, sys
+try:
+    with open(sys.argv[1]) as f:
+        doc = json.load(f)
+except Exception as e:
+    print("bad-json: %s" % e)
+    sys.exit(0)
+res = doc.get("result") if isinstance(doc, dict) else None
+if not isinstance(res, dict):
+    print("bad-shape: no result object")
+    sys.exit(0)
+print("id=%s jsonrpc=%s n=%d truncated=%s" % (
+    doc.get("id"), doc.get("jsonrpc"), len(res.get("procs") or []),
+    "true" if res.get("truncated") else "false"))
+PY
+
+if start_fake_p1 bigj 50000 0; then
+  maxrss=0
+  "$PROJECT_DIR/tinyactor" attach "$FAKESOCK_bigj" --json ps \
+    >"$WORK/psj50k.out" 2>"$WORK/psj50k.err" &
+  cpid=$!
+  while kill -0 "$cpid" 2>/dev/null; do
+    r="$(ps -o rss= -p "$cpid" 2>/dev/null | tr -d ' ')"
+    if [ -n "$r" ] && [ "$r" -gt "$maxrss" ]; then maxrss="$r"; fi
+    sleep 0.2
+  done
+  wait "$cpid"; RC=$?
+  shape="$(python3 "$WORK/json_shape.py" "$WORK/psj50k.out" 2>&1)"
+  if [ "$RC" = 0 ] && [ "$shape" = "id=2 jsonrpc=2.0 n=50000 truncated=false" ] \
+     && [ "${maxrss:-0}" -lt 122880 ]; then
+    ok "json-ps-stream-50k (procs=50000 peak_rss=${maxrss}KB < 122880KB)"
+  else
+    bad json-ps-stream-50k "rc=$RC shape=[$shape] peak_rss=${maxrss}KB bytes=$(wc -c <"$WORK/psj50k.out" | tr -d ' ') err=[$(head -1 "$WORK/psj50k.err")]"
+  fi
+else
+  bad json-ps-stream-50k "fake p1 bigj did not start"
+fi
+
+# 小规模那两条规则：`--limit` 截断 ⇒ truncated:true；翻完了 ⇒ truncated:false
+# （同一份形状检查，形状被上面那个 json_shape.py 钉死）。
+json_ps_case() { # <用例名> <假服务端名> <总行数> <期望形状> [attach 参数...]
+  local cname="$1" fname="$2" total="$3" want="$4"; shift 4
+  if ! start_fake_p1 "$fname" "$total" 0; then
+    bad "$cname" "fake p1 $fname did not start"
+    return
+  fi
+  local sock shape
+  eval "sock=\$FAKESOCK_$fname"
+  "$PROJECT_DIR/tinyactor" attach "$sock" --json ps "$@" \
+    >"$WORK/$cname.out" 2>"$WORK/$cname.err"
+  RC=$?
+  shape="$(python3 "$WORK/json_shape.py" "$WORK/$cname.out" 2>&1)"
+  if [ "$RC" = 0 ] && [ "$shape" = "$want" ]; then
+    ok "$cname ($shape)"
+  else
+    bad "$cname" "rc=$RC shape=[$shape] want=[$want] err=[$(head -1 "$WORK/$cname.err")]"
+  fi
+}
+
+json_ps_case json-ps-limit-capped 100lim 100 "id=2 jsonrpc=2.0 n=30 truncated=true" --limit 30
+json_ps_case json-ps-truncated-false 100full 100 "id=2 jsonrpc=2.0 n=100 truncated=false"
 
 # `--out` 的相对路径按**客户端** cwd 解析（写进 params.dir 的已是绝对路径）：
 # 两边 cwd 不同时，文件该落在敲命令的地方，服务端 cwd 下不许被建出空目录。

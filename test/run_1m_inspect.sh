@@ -750,7 +750,7 @@ PY
     if [ "$smoke_rc" = 0 ] && lt "$smoke_ms" "$RESP_LIMIT_MS" && [ "$smoke_lines" -ge 11 ] &&
         grep -qF "! truncated: true" "$WORK/ps_smoke.out"; then
         scene_pass "B/attach" "$smoke_detail"
-        else
+    else
         scene_fail "B/attach" "$smoke_detail（rc=0 / <${RESP_LIMIT_MS} ms / ≥11 行 / 含 \`! truncated: true\` 四条全要过；输出在 $WORK/ps_smoke.out）"
     fi
 

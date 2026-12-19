@@ -41,13 +41,17 @@ type Session {
 // 照抄：-32601 未知方法 / -32602 参数 / -32603 内部 / -32000 状态拒绝）；
 // AGone 是对端关了连接（进程已退出也走这条：连上的 socket 一断，客户端没法
 // 再问）；ABroken 是对端在但说的不是人话（非 JSON / 不是 JSON-RPC / protocol
-// 对不上）；ALocal 是本地这边的问题（参数错、编排超时）—— 都没到服务端。
+// 对不上）；ALocal 是本地这边的问题（参数错、编排超时）—— 都没到服务端；
+// AEmitted 是「结果已经边算边打到 stdout 上了」（`--json ps` 的流式信封）：
+// 没有信封要再打，rc 是该退的码 —— 中途垮了也走这条路（原因已经打到
+// stderr），半截文档收不回来。
 type Ans {
   ARes(res : json.Json)
   AErr(code : Int, msg : String)
   AGone
   ABroken(msg : String)
   ALocal(msg : String)
+  AEmitted(rc : Int)
 }
 
 // Rpc：一次请求之后的会话与答案（会话往前走了：id、缓冲）。
@@ -112,6 +116,14 @@ fn emit(lines : List(String)) -> Nil {
   list.each(fn(l) { print(l) }, lines)
 }
 
+// out_raw：不打换行地写 stdout（print 每次补 '\n'，而 `--json ps` 的信封是
+// 分片拼出来的一份文档）。fd 1 就是 stdout；写不进去不在这里报 —— 跟 print
+// 一样，stdout 断了就是断了。
+fn out_raw(s : String) -> Nil {
+  let _ = write_all(1, s)
+  nil
+}
+
 // note：一行打到 stderr（`/dev/stderr` 走 append：stderr 重定向成文件时不会
 // 把前面几行截掉）。
 fn note(s : String) -> Nil {
@@ -135,6 +147,7 @@ fn ans_note(ans : Ans) -> option.Option(String) {
     AGone -> option.Some("进程已退出")
     ABroken(msg) -> option.Some(msg)
     ALocal(msg) -> option.Some(msg)
+    AEmitted(_) -> option.None
   }
 }
 
@@ -170,6 +183,7 @@ fn ans_exit(ans : Ans) -> Int {
     AGone -> 2
     ABroken(_) -> 2
     ALocal(_) -> 2
+    AEmitted(rc) -> rc
   }
 }
 
@@ -799,6 +813,13 @@ fn render_named(method : String, res : json.Json) -> List(String) {
 
 // ---------------------------------------------------------------- ps
 
+// PsSt：翻页的累积状态。人读 = 跨页累积的列宽（nil = 还没打表头）；`--json`
+// = 信封 id、信封前缀是否已经写出去、已经打出的元素个数（那个逗号靠它定）。
+type PsSt {
+  PsText(ws : List(Int))
+  PsJson(env : Int, open : Bool, n : Int)
+}
+
 fn ps_header() -> List(String) {
   cons("PID", cons("STATE", cons("NAME", cons("MBLK / MB", cons("ARENA", cons("HEAP", nil))))))
 }
@@ -843,22 +864,25 @@ fn cmd_ps(sess : Session, fl : List(Flag), pos : List(String), json_mode : Bool)
       match fint(fl, "limit", 1) {
         IBad(msg) -> bad_out(sess, "ps", msg)
         IOk(lim) -> ps_walk(sess, 0, lim, fn(p) { ps_keep(p, want_state, want_name) },
-          json_mode, nil, nil)
+          if json_mode { PsJson(sess_id(sess) + 1, false, 0) } else { PsText(nil) })
       }
     }
   }
 }
 
-// ps_walk：一页一页翻 proc.list（它只有 offset/limit）。**人读模式边翻边打**
-// —— 行不落内存 ⇒ O(1)：1M actor 也只占一页（filter → 表格 → 打）。
-// `--json` 要回**一个**结果对象（§5.9 例 8 的信封），那一份结果就是整个集合，
-// 攒的就是它自己（要流式请直接翻 proc.list）。
+// ps_walk：一页一页翻 proc.list（它只有 offset/limit）。**两种模式都边翻边打**
+// —— 行/对象不落内存 ⇒ O(1)：30 万 actor 也只占一页（filter → 表格/元素 →
+// 打）。
+// `--json` 的信封是一份文档（§5.9 例 8），所以它**分片打**：前缀 → 每页的
+// 元素（逗号相接）→ 尾巴。truncated 在末尾，所以边翻边打不受影响。契约：
+// rc=0 ⇒ stdout 恰好一份合法 JSON；半路垮了 ⇒ 文档断在半截（已经打出去的
+// 收不回来），原因在 stderr、rc≠0。
 // 先判 --limit 再看 next_offset：服务端一页就能给完时 next_offset 是 null，
 // 那时「够了」与「翻完了」是两件事，别把截断说成全部。
 //   left  还能收多少行（None = 不限）       keep  客户端过滤
-//   ws    跨页累积的列宽（nil = 还没打表头）    acc  `--json` 攒的原始对象（逆序）
+//   st    跨页累积的状态（列宽 / 信封进度）
 fn ps_walk(sess : Session, off : Int, left : option.Option(Int), keep : fn(a) -> Bool,
-           json_mode : Bool, ws : List(Int), acc : List(json.Json)) -> Out {
+           st : PsSt) -> Out {
   let params = json.JObj(put(put(dict.str_new(), "offset", json.JInt(off)),
     "limit", json.JInt(ps_page_size())))
   match rpc(sess, "proc.list", params) {
@@ -869,23 +893,28 @@ fn ps_walk(sess : Session, off : Int, left : option.Option(Int), keep : fn(a) ->
         option.None -> kept
       }
       let next = jint(res, "next_offset", -1)
-      let acc2 = if json_mode { list.rev_append(page, acc) } else { acc }
-      let ws2 = if json_mode { ws } else { ps_emit(page, ws) }
+      let st2 = ps_step(st, page)
       let enough = match left {
         option.Some(n) -> list.length(kept) >= n
         option.None -> false
       }
       if enough {
-        ps_done(s1, json_mode, acc2, next >= 0 || list.length(page) < list.length(kept))
+        ps_done(s1, st2, next >= 0 || list.length(page) < list.length(kept))
       } else if next >= 0 {
-        ps_walk(s1, next, option.map(fn(k) { k - list.length(kept) }, left), keep, json_mode,
-          ws2, acc2)
+        ps_walk(s1, next, option.map(fn(k) { k - list.length(kept) }, left), keep, st2)
       } else {
-        ps_done(s1, json_mode, acc2, false)
+        ps_done(s1, st2, false)
       }
     }
-    // 连接没了：已经打出去的页留在 stdout（流式的代价），尾注照旧打 stderr。
-    Rpc(s1, a) -> Out(s1, a, nil)
+    Rpc(s1, a) -> ps_fail(s1, st, a)
+  }
+}
+
+// ps_step：一页到手就走账 —— 人读打表格，`--json` 打数组元素（两种都不攒）。
+fn ps_step(st : PsSt, page : List(json.Json)) -> PsSt {
+  match st {
+    PsText(ws) -> PsText(ps_emit(page, ws))
+    PsJson(env, open, n) -> ps_json_page(env, open, n, page)
   }
 }
 
@@ -899,18 +928,66 @@ fn ps_emit(page : List(json.Json), ws : List(Int)) -> List(Int) {
   ws2
 }
 
-// ps_done：收尾。人读模式的表已经一页页打完了，这里只补那句截断提示；
-// `--json` 把攒下的对象包成结果对象（合成命令的真实结果，不是 `null`）。
-fn ps_done(sess : Session, json_mode : Bool, acc : List(json.Json), capped : Bool) -> Out {
-  if json_mode {
-    let d = put(put(dict.str_new(), "procs", json.JArr(list.reverse(acc))),
-      "truncated", json.JBool(capped))
-    Out(sess, ARes(json.JObj(d)), nil)
+// ps_json_open / ps_json_tail：`--json ps` 信封的两头，中间是 procs 数组的
+// 元素（一页一页打）。键序照 json.write 的字典序（id < jsonrpc < result，
+// procs < truncated）⇒ 拼出来的字节和一次性 json_one 打的那份一模一样。
+fn ps_json_open(env : Int) -> String {
+  "{\"id\":" <> str.from_int(env) <> ",\"jsonrpc\":\"2.0\",\"result\":{\"procs\":["
+}
+
+fn ps_json_tail(capped : Bool) -> String {
+  "],\"truncated\":" <> bstr(capped) <> "}}"
+}
+
+// ps_json_page：一页的对象写成 procs 数组的元素（json.write 逐个，逗号相接；
+// n > 0 才补前导逗号），连同信封前缀（first page）一起一笔打出去。
+fn ps_json_page(env : Int, open : Bool, n : Int, page : List(json.Json)) -> PsSt {
+  let items = list.foldl(fn(acc, p) { acc <> "," <> json.write(p) }, "", page)
+  let elems = if n > 0 || str.length(items) == 0 {
+    items
   } else {
-    if capped {
-      emit(cons("! truncated: true — 还有更多 actor（--limit 截断了，要全量就去掉 --limit）", nil))
+    str.substr(items, 1, str.length(items) - 1)
+  }
+  let head = if open { "" } else { ps_json_open(env) }
+  let _ = if str.length(head) + str.length(elems) > 0 {
+    out_raw(head <> elems)
+  } else {
+    nil
+  }
+  PsJson(env, true, n + list.length(page))
+}
+
+// ps_fail：翻页翻到一半垮了。已经打到 stdout 的收不回来 —— `--json` 的信封
+// 若已经开了头，就让它断在半截（契约：rc=0 才是完整的一份文档），原因自己
+// 打 stderr 并带上退出码；一个字都还没打的（第一页就垮）照别的一次性命令走，
+// one_shot 会打一个正常的错误信封。
+fn ps_fail(sess : Session, st : PsSt, a : Ans) -> Out {
+  let open = match st {
+    PsJson(_, open, _) -> open
+    PsText(_) -> false
+  }
+  if open {
+    let _ = note_of(a)
+    Out(sess, AEmitted(ans_exit(a)), nil)
+  } else {
+    Out(sess, a, nil)
+  }
+}
+
+// ps_done：收尾。人读的表已经一页页打完了，这里只补那句截断提示；`--json`
+// 补信封的尾巴。两种模式的输出都已经在 stdout 上了 ⇒ Ans 是 AEmitted。
+fn ps_done(sess : Session, st : PsSt, capped : Bool) -> Out {
+  match st {
+    PsText(_) -> {
+      if capped {
+        emit(cons("! truncated: true — 还有更多 actor（--limit 截断了，要全量就去掉 --limit）", nil))
+      }
+      Out(sess, ARes(json.JNull), nil)
     }
-    Out(sess, ARes(json.JNull), nil)
+    PsJson(_, _, _) -> {
+      print(ps_json_tail(capped))
+      Out(sess, AEmitted(0), nil)
+    }
   }
 }
 
@@ -1864,6 +1941,7 @@ fn json_one(id : Int, ans : Ans) -> String {
     AGone -> ""
     ABroken(_) -> ""
     ALocal(_) -> ""
+    AEmitted(_) -> ""
   }
 }
 
@@ -1897,14 +1975,16 @@ fn stdin_reader() -> bufio.Reader {
 // one_shot：`attach <sock> [--json] <command> …` —— 一次问完就退。
 fn one_shot(sock : String, cmds : List(String), json_mode : Bool) -> Int {
   with_session(sock, false, fn(s1) {
-    // 信封里的 id 是**这条命令的第一条请求**（握手占了 1，命令从 2 起），不是
-    // 最后一条 —— `--json ps` 底下就有好几条 proc.list。
-    let env_id = sess_id(s1) + 1
+    let before = sess_id(s1)
     match dispatch(s1, cmds, json_mode) {
       Bye(s2) -> close_sess(s2)
       Out(s2, ans, lines) -> {
         if json_mode {
-          let env = json_one(env_id, ans)
+          // 信封里的 id 是**这条命令的第一条请求**（握手占了 1，命令从 2 起），
+          // 不是最后一条 —— `--json ps` 底下就有好几条 proc.list。没发出过请求
+          // 的命令（`?` 只打用法）也就没有回包：别造一个 id 对不上任何请求的
+          // 信封。
+          let env = if sess_id(s2) != before { json_one(before + 1, ans) } else { "" }
           if str.length(env) > 0 {
             print(env)
           }
