@@ -17,9 +17,11 @@
  * B（名字表 O(1) 索引）：名字查找从「线性扫 proc_names」变成「pid 哈希」。
  * 断言口径只认外部行为 + ta.h 里写明的两条结构性质：
  *   1. 未命名过 → 一个字节都不占（proc_names 为 NULL、cap/count 为 0）；
- *   2. 覆盖写 / swap 删 / 死亡清理后其余名字仍然指对人（索引跟着搬）；
+ *   2. 覆盖写 / 前移删除 / 死亡清理后其余名字仍然指对人（索引跟着搬）；
  *   3. 查找代价不随名字数涨：10 条名 vs 2000 条名的每次 vm_proc_meta 中位数
- *      比值 < 2（线性扫时这个比值是几十倍）。
+ *      忙时实测 0.79–1.74，门 < 2.5 留余量（线性扫时这个比值是几十倍）；
+ *   4. cap 32 的强制碰撞链：删链中 / 链头后其余名字仍可查到，槽位按 Knuth
+ *      常数钉死（hash 退化成 pid%cap 会落错槽）。
  *
  * Build（仓库根，目标由 Makefile 按当前变体建；run_inspect_tests.sh 只负责跑）:
  *   make build/proc_meta_test$(MOD_SUFFIX)      # MOD_SUFFIX 空 / _asan / _tsan / _cov
@@ -94,6 +96,15 @@ static void check_zero_bytes(VM *vm, const char *tag) {
           vm->proc_names_cap, 0);
 }
 
+/* 一个 pid 实际落在哪个槽（未命中 -1）：名字表由 VM 私有，但 ta.h 暴露了
+ * ProcName[]；O(1) 查找用的 hash 常数只能靠槽位来钉住。 */
+static int name_slot(const VM *vm, int pid) {
+    for (int i = 0; i < vm->proc_names_cap; i++)
+        if (vm->proc_names[i].name != NULL && vm->proc_names[i].pid == pid)
+            return i;
+    return -1;
+}
+
 /* ---- 3：两线程对撞（TSAN）---- */
 typedef struct {
     VM *vm;
@@ -165,6 +176,66 @@ static void race_body(VM *vm, int pid) {
     check("race.interleaved", seen_io + seen_recv > 0, seen_io + seen_recv, 1);
 }
 
+/* cap 32 的强制碰撞链：Knuth 常数 mod 32 = 17，pid 19 的 home 是 3，
+ * pid 3/35/67 的 home 都是 19。先按 home 0..11 各插一条（12 条触发 cap 32，
+ * 且互不碰撞），再插链上三条：slot19=3 → slot20=35 → slot21=67。
+ * 删中间 35 / 删链头 3 后 67 必须仍查得到（前移删除；关掉它就会断链）。
+ * 槽位断言把 hash 钉在 pid*2654435761（换成 pid%cap 会落错槽）。 */
+static void check_collision_chain(void) {
+    VM *v = vm_new();
+    if (v == NULL) {
+        check("chain.vm", 0, 0, 1);
+        return;
+    }
+    for (int pid = 0; pid < 68; pid++)
+        (void)proc_new(v); /* 这 68 个 pid 都得有槽，名字才挂得上 */
+    const int home_pid[12] = {0, 17, 2, 19, 4, 21, 6, 23, 8, 25, 10, 27};
+    char nm[16], buf[VM_PROC_NAME_MAX + 1];
+    for (int h = 0; h < 12; h++) {
+        snprintf(nm, sizeof nm, "h%d", h);
+        check("chain.set", vm_proc_name_set(v, home_pid[h], nm, (int)strlen(nm)) == 0, 0, 0);
+    }
+    check("chain.count", v->proc_names_count == 12, v->proc_names_count, 12);
+    check("chain.cap", v->proc_names_cap == 32, v->proc_names_cap, 32);
+    for (int h = 0; h < 12; h++)
+        check("chain.home", name_slot(v, home_pid[h]) == h, name_slot(v, home_pid[h]), h);
+
+    const int chain_pid[3] = {3, 35, 67}; /* home 全是 19 */
+    for (int k = 0; k < 3; k++) {
+        snprintf(nm, sizeof nm, "c%d", chain_pid[k]);
+        check("chain.set2", vm_proc_name_set(v, chain_pid[k], nm, (int)strlen(nm)) == 0, 0, 0);
+    }
+    check("chain.count2", v->proc_names_count == 15, v->proc_names_count, 15);
+    check("chain.cap_stable", v->proc_names_cap == 32, v->proc_names_cap, 32);
+    for (int k = 0; k < 3; k++) {
+        check("chain.slot", name_slot(v, chain_pid[k]) == 19 + k, name_slot(v, chain_pid[k]),
+              19 + k);
+        vm_proc_name_copy(v, chain_pid[k], buf);
+        snprintf(nm, sizeof nm, "c%d", chain_pid[k]);
+        check("chain.name", strcmp(buf, nm) == 0, 0, 0);
+    }
+
+    pthread_mutex_lock(&v->procs_lock);
+    vm_proc_name_clear(v, 35); /* 链中间 */
+    pthread_mutex_unlock(&v->procs_lock);
+    check("chain.del_mid.count", v->proc_names_count == 14, v->proc_names_count, 14);
+    check("chain.del_mid.slot", name_slot(v, 67) == 20, name_slot(v, 67), 20);
+    vm_proc_name_copy(v, 67, buf);
+    check("chain.del_mid.tail", strcmp(buf, "c67") == 0, 0, 0);
+    vm_proc_name_copy(v, 3, buf);
+    check("chain.del_mid.head", strcmp(buf, "c3") == 0, 0, 0);
+
+    pthread_mutex_lock(&v->procs_lock);
+    vm_proc_name_clear(v, 3); /* 链头 */
+    pthread_mutex_unlock(&v->procs_lock);
+    check("chain.del_head.count", v->proc_names_count == 13, v->proc_names_count, 13);
+    check("chain.del_head.slot", name_slot(v, 67) == 19, name_slot(v, 67), 19);
+    vm_proc_name_copy(v, 67, buf);
+    check("chain.del_head.tail", strcmp(buf, "c67") == 0, 0, 0);
+
+    vm_free(v);
+}
+
 int main(void) {
     VM *vm = vm_new();
     check("vm", vm != NULL, 0, 1);
@@ -173,6 +244,9 @@ int main(void) {
 
     /* 没起过名：名字表一个字节都不占（B 的懒分配）。 */
     check_zero_bytes(vm, "unnamed.zero_bytes");
+
+    /* 碰撞链另起一张 VM，免得污染下面 2100 个 pid 与计时样本。 */
+    check_collision_chain();
 
     /* ============ A：五种状态的字段可读性（§5.5） ============ */
     Proc *p_recv = heap_proc(vm); /* pid 0 */
