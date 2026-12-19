@@ -144,6 +144,7 @@ run_ctest walk_dirty_test walk-dirty "walk-dirty ok"
 run_ctest oom_report_test oom-report "oom-report ok"
 run_ctest alloc_prof_test alloc-prof "alloc-prof ok"
 run_ctest prof_dump_test prof-dump "prof-dump ok"
+run_ctest deadlock_report_test deadlock-report "deadlock-report ok"
 
 # 命名 actor 崩掉时，stderr 的崩溃报告那一行必须点名（driver 的 proc-meta 起了
 # 名叫 crashy 的 actor 触发 divzero；子进程 stderr 继承自 driver，落在 $log）。
