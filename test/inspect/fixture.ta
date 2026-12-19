@@ -1171,7 +1171,7 @@ fn main() {
   } else if mode == "oom" {
     run_oom(sock)
     command_loop()
-    } else if mode == "stack-dead" {
+  } else if mode == "stack-dead" {
     // 不读命令：run_stack_dead 返回 = main 正常死（批量标 DEAD 的触发点）。
     run_stack_dead(sock)
   } else if mode == "deadline" {

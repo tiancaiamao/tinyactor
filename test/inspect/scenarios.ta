@@ -1,4 +1,6 @@
-// test/inspect/scenarios.ta — P3-T7b 覆盖审计补缺的 9 条 §6 验收用例。
+// test/inspect/scenarios.ta — P3-T7b 覆盖审计补缺的 10 条 §6 验收用例
+// （本文件 10 条 driver case + scenarios_test.c 那 1 条名字表直证 = 11 条，
+// 由 test/run_inspect_tests.sh 的 s6 段一起跑）。
 //
 // 与 driver.ta 同一个套路（起 fixture 子进程 → UDS 走真实 JSON-RPC 行协议 →
 // 每条用例打一行 `PASS - <case>` / `FAIL - <case> (...)`），名字一律
@@ -25,24 +27,33 @@ import "tinyactor:lib/time"
 
 type Fixture { Fixture(proc, out, sock, ready) }
 
-// 压测计数器：内层 check 只填 (bad, sampled)，外层 hammer 三条全用。
-type Tally { Tally(rounds, bad, sampled) }
+// 压测计数器：内层 check 只填 (bad, sampled, real)，外层 hammer 四条全用。
+// real = 真回了一份栈形状的条数（不含 -32602 空槽），单列出来才钉得住「不是
+// 一律回 -32602」（§6 场景 20 判的是「狂刷 proc.stack 不出错」，不是「服务线程
+// 只会答错误码」）。
+type Tally { Tally(rounds, bad, sampled, real) }
 
 fn tally_rounds(t) -> Int {
   match t {
-    Tally(r, _, _) -> r
+    Tally(r, _, _, _) -> r
   }
 }
 
 fn tally_bad(t) -> Int {
   match t {
-    Tally(_, b, _) -> b
+    Tally(_, b, _, _) -> b
   }
 }
 
 fn tally_sampled(t) -> Int {
   match t {
-    Tally(_, _, s) -> s
+    Tally(_, _, s, _) -> s
+  }
+}
+
+fn tally_real(t) -> Int {
+  match t {
+    Tally(_, _, _, r) -> r
   }
 }
 
@@ -702,7 +713,11 @@ fn case_half_eof(base) {
 // 的实现才会在这里断连。判据是可观测面：风暴期间每条 describe 都拿到合法回包、
 // 连接一直活着。
 // 注：信号落点由内核选线程（本进程有 worker 池 + 服务线程），且 macOS 的
-// signal() 带 SA_RESTART，所以这条是概率性的（详见矩阵里的 PARTIAL 说明）。
+// signal() 带 SA_RESTART（poll 在内核里被重启）⇒ EINTR 分支在本平台**不可达**，
+// 「把 EINTR 当 EOF」的变异在这里仍是 3/3 绿（eval 的变异 E 实测）。所以本平台
+// 这条钉的是「信号风暴下服务不断」，**EINTR 真判据在 Linux CI**（那边 poll 不被
+// SA_RESTART 重启，同一个变异会红）—— 别把这边通过当成覆盖过了。
+// 详见 .pge/coverage-s6.md 里场景 17 的 PARTIAL 分类。
 fn case_eintr(base) {
   match start("serve", base <> "-ei") {
     Fixture(p, out, sock, ready) -> {
@@ -767,29 +782,29 @@ fn case_exit_funnel(base) {
 // 一轮：取全表（limit 上限 1000），对尾部（pid 最大 = 刚 spawn 出来的那些）
 // 各来一发 proc.stack。每条回包要么是合法栈形状，要么是 -32602（列完就死了
 // 的槽 —— §7-2 的口径：槽空了才是 -32602）。
-fn check_tail_stacks(c, id, rows, i, n, bad, sampled) -> Tally {
+fn check_tail_stacks(c, id, rows, i, n, bad, sampled, real) -> Tally {
   if i <= 0 || n <= 0 {
-    Tally(0, bad, sampled)
+    Tally(0, bad, sampled, real)
   } else {
     let pid = num_field(elem_at(rows, n - i), "pid")
     let resp = ask_stack(c, id, pid)
-    let ok = if error_code(resp) == -32602 {
-      true
-    } else {
-      stack_shape_ok(result_of(resp))
-    }
-    check_tail_stacks(c, id, rows, i - 1, n, bad + (if ok { 0 } else { 1 }), sampled + 1)
+    let slot_gone = error_code(resp) == -32602
+    let is_stack = !slot_gone && stack_shape_ok(result_of(resp))
+    let ok = slot_gone || is_stack
+    check_tail_stacks(c, id, rows, i - 1, n, bad + (if ok { 0 } else { 1 }),
+      sampled + 1, real + (if is_stack { 1 } else { 0 }))
   }
 }
 
-fn hammer_loop(c, deadline, rounds, bad, sampled) -> Tally {
+fn hammer_loop(c, deadline, rounds, bad, sampled, real) -> Tally {
   if time.monotonic_ms() >= deadline {
-    Tally(rounds, bad, sampled)
+    Tally(rounds, bad, sampled, real)
   } else {
     let rows = procs_of(ask_list(c, 2000, 0, 1000))
     let n = size_of(rows)
-    let chk = check_tail_stacks(c, 2001, rows, 8, n, 0, 0)
-    hammer_loop(c, deadline, rounds + 1, bad + tally_bad(chk), sampled + tally_sampled(chk))
+    let chk = check_tail_stacks(c, 2001, rows, 8, n, 0, 0, 0)
+    hammer_loop(c, deadline, rounds + 1, bad + tally_bad(chk), sampled + tally_sampled(chk),
+      real + tally_real(chk))
   }
 }
 
@@ -797,25 +812,33 @@ fn hammer_loop(c, deadline, rounds, bad, sampled) -> Tally {
 // 每条回包都合法、服务线程活到 10 秒之后（describe 照常、能正常收场）、进程
 // 退出码 0；ASan/TSan 报告由 run_inspect_tests.sh 在日志上判。
 // 时间裕度：deadline 用 monotonic_ms 现算（不赌 round 数），10 秒是场景表原文。
+// 另钉一条「不是恒答 -32602」：必须真回出一批栈形状（tally_real，见下）。
 fn case_spawn_die(base) {
   match start("rapid", base <> "-rp") {
     Fixture(p, out, sock, ready) -> {
       let c = connect_retry(sock, 500)
-      let t = hammer_loop(c, time.monotonic_ms() + 10000, 0, 0, 0)
+      let t = hammer_loop(c, time.monotonic_ms() + 10000, 0, 0, 0, 0)
       let after = ask(c, 2002, "describe", "{}")
       let _ = send_cmd(p, "stop")
       let stopped = str.trim(read_line(out))
       let code = process.wait(p)
       let _ = net.close(c)
+      // 判据：
+      //  • 非空转：10 秒里真的抓到了一批槽（本机实测 ~4000 轮 / 3 万发）；
+      //  • 真栈形状的下界：eval 实测真栈约占 1/4（72416 发里 18102 发是真栈，
+      //    其余是「列完就死了」的 -32602）。只要求「有过一批」而不卡比例，
+      //    因为轮数受机器忙闲与 sanitizer 影响（TSAN 下慢一个量级）；
+      //    把 -32602 当唯一合法回包的实现钉死在这里。
       let ok = str.eq(ready, "READY")
         && tally_bad(t) == 0
-        // 非空转：10 秒里真的抓到了一批槽（本机实测 ~4000 轮 / 3 万发）。
         && tally_rounds(t) >= 20 && tally_sampled(t) >= 160
+        && tally_real(t) >= 20
         && num_field(result_of(after), "protocol") == 1
         && str.eq(stopped, "STOPPED 0") && code == 0
       finish_case("s6-20-spawn-die", ok,
         "rounds=" <> str.from_int(tally_rounds(t))
           <> " sampled=" <> str.from_int(tally_sampled(t))
+          <> " real=" <> str.from_int(tally_real(t))
           <> " bad=" <> str.from_int(tally_bad(t))
           <> " stopped=" <> stopped <> " code=" <> str.from_int(code))
     }

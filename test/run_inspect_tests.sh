@@ -176,7 +176,7 @@ else
 fi
 
 print_summary
-[ "$FAILED" -eq 0 ]
+# 退出码只在文件末尾结算一次（s6 那趟也要计入 FAILED）：这里不再提前判。
 # ===== P3-T7b-audit：§6 覆盖审计补缺的 11 条用例 =====
 # 与上面那一趟完全同构（同一份 fixture.tabc、同一组环境变量），只是驱动换成
 # test/inspect/scenarios.ta（原来 driver.ta 里没有用例钉住的子句，矩阵见
@@ -186,10 +186,26 @@ print_summary
 # 一趟 print_summary（本脚本是只追加的，行数、计数、横幅都不回头改），这两趟
 # 各有各的退出码与 sanitizer 面，混在一个日志里就说不清是谁的。
 slog="$WORK/scenarios.log"
-# 实测本机 12s 左右（其中 s6-20 是场景表原文要求的 10 秒压测），TSAN × 机器忙
-# 时按 180s 留余量（driver 那趟 4.6s→49s 的比值实在太宽，这里不跟它等比）。
-run_with_timeout "${TA_INSPECT_S6_TIMEOUT:-180}" "$PROJECT_DIR/tinyactor" run "$SCRIPT_DIR/inspect/scenarios.ta" >"$slog" 2>&1
+# 预算按变体抬：非 SAN 实测 12s 左右（其中 s6-20 是场景表原文要求的 10 秒压测），
+# 但这一趟是「编译 scenarios.ta + 起 10 个 fixture 子进程 + 10 秒压测」，在
+# sanitizer 下慢一个量级（TSAN 实跑撞过默认 180s：exit 124）。变体判据只用
+# Makefile 导出的事实来源 MOD_SUFFIX（非空 = sanitizer 变体），不另起开关。
+if [ -n "${TA_INSPECT_S6_TIMEOUT:-}" ]; then
+  s6_timeout="$TA_INSPECT_S6_TIMEOUT"
+elif [ -n "${MOD_SUFFIX:-}" ]; then
+  s6_timeout=600
+else
+  s6_timeout=180
+fi
+run_with_timeout "$s6_timeout" "$PROJECT_DIR/tinyactor" run "$SCRIPT_DIR/inspect/scenarios.ta" >"$slog" 2>&1
 s6_status=$?
+# 超时也要有可诊断输出：超时落点若在 driver 的编译半程，日志此刻是空的（一条
+# 场景行都没有），下面的 print_fail_context 只能打空行。补一行写明预算与预算
+# 用尽前已跑完的用例数（PASS/FAIL 行都在日志上文，print 每条都 fflush）。
+if [ "$s6_status" -eq 124 ]; then
+  s6_ran="$(grep -cE '^(PASS|FAIL) - ' "$slog" 2>/dev/null || true)"
+  echo "FAIL - s6-timeout (run_with_timeout ${s6_timeout}s 预算用尽，已跑完 ${s6_ran:-0} 条用例；超时前的用例见日志上文)" >>"$slog"
+fi
 
 # 名字表「不涨」的直证（场景 11 末句）：2000 轮起名+死亡后表长回 0、容量不涨。
 # 二进制由 Makefile 的 INSPECT_CTESTS 按当前变体建好，这边只管跑。
