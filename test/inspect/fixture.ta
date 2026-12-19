@@ -113,6 +113,19 @@ fn command_loop() {
   }
 }
 
+// stack-dead 专用握手：驱动连上 socket 才发 go。main 收到 go 之前不去死，
+// 免得 READY 之后、客户端 connect 之前就走到收场（那时 proc.list / proc.stack
+// 全回空，看起来像栈没采集到，其实是服务端已经不在了）。stdin 关掉也放行，
+// 不留一个没人叫醒的 actor。
+fn wait_dead_go() {
+  let cmd = str.trim(read_line(""))
+  if cmd == "go" || cmd == "" {
+    0
+  } else {
+    wait_dead_go()
+  }
+}
+
 fn run_serve(sock) {
   let rlong = inspect.serve_unix(sock <> repeat("/x", 64))
   let r1 = inspect.serve_unix(sock)
@@ -599,12 +612,16 @@ fn run_stack_dead(sock) {
   match recv() {
     'locked -> {
       print("READY")
+      wait_dead_go()
       // 同一片里 spawn 完 64 个 blocker 立刻崩：不等预算耗尽，blocker 已在
       // runq 里，任何 worker 都不会看到空 runq（→ 不会走到收场分支）。
       spawn_blockers(lockpath, 64)
       1 / 0
     }
-    _ -> print("READY")
+    _ -> {
+      print("READY")
+      wait_dead_go()
+    }
   }
 }
 
