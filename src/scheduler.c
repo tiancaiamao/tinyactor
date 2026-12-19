@@ -340,6 +340,40 @@ int runq_trydequeue(VM *vm) {
 /* ================================================================
  * Process lifecycle
  * ================================================================ */
+
+/* 构造并**发布**一个新 Proc。
+ *
+ * 发布点 = 挂表（procs[pid] = p + procs_count++，procs_lock 下），它是
+ * proc_new 的**最后**一步：挂表一经落笔，并发读者（vm_proc_meta /
+ * vm_proc_stack / vm_proc_heap / vm_proc_scan）就能从表里拿到这个指针，
+ * 所以在那之前全部字段必须已写完 —— atomic_init 的 mbox_bytes /
+ * wait_deadline_ms / recv_deadline_ms、pthread_mutex_init 的 mbox_lock、
+ * wait_fd / watchers 初值都在前面。在那之前 p 只有本函数持有，写它不需要锁。
+ * 读者都在这把 procs_lock 下取指针 ⇒ 挂表的 unlock→lock 就是一条 hb 边，
+ * 读者看到的永远是一个完整的 Proc。
+ *
+ * 挪到末尾后三处仍安全：
+ *   • proc.send 到刚 spawn 的 pid：挂表没搬出 proc_new，所以父拿到返回的
+ *     pid 时子必然已在表里，vm_proc_lookup 查得到。
+ *   • 调度器拾取（runq_enqueue 按 pid 查表）：同理，入队时槽里一定有 p。
+ *   • 读者：只读已发布字段的路径（state/mbox_bytes/两个 deadline/owner/
+ *     mbox_count/watchers/名字）看到的都是终值；走堆走栈的路径（mem_size /
+ *     heap_ptr / gc_* / sp / mem）另有 state 门 —— 只在 WAIT_RECV / DEAD 下读，
+ *     而 state 只有当该进程真的被调度、跑到阻塞或死亡之后才会变成那两个值，
+ *     所以调用方在 proc_new 之后补的堆与帧（proc_ensure_heap /
+ *     proc_frame_init）也不落在读者窗口里。
+ *
+ * 旧顺序（先挂表 + procs_count++，解锁后再初始化上面那批字段）就是
+ * 「先发布后初始化」：并发读者拿到半成品 —— TSAN 报 vm_proc_meta 读
+ * mbox_bytes ↔ 此处 atomic_init 的 data race，语义上两个 deadline 还会瞬时
+ * 读成 calloc 的 0 而不是 -1（本该无限期，读者看成立刻超时）。
+ *
+ * 顺序语义（不许动）：pid 仍由 next_pid 单调取号、永不复用 ⇒ procs_cap 门是
+ * 唯一的失败路径，它在挂表**之前** abort，所以 proc_new 一旦返回指针就已经
+ * 发布，没有「已发布但失败」的中间态。调用方（proc_spawn_begin）的失败回滚
+ * 走 proc_die：同一把 procs_lock 下清槽 + procs_count--，再 active_procs--，
+ * 与这里的 procs_count++ / active_procs++ 逐一对称。
+ * procs_count++ 与 active_procs++ 的相对位置保持原样（都在挂表之后）。 */
 Proc *proc_new(VM *vm) {
     Proc *p = calloc(1, sizeof(Proc)); /* 解释器恢复态（Proc 内联字段）也靠这条归零 */
     p->pid = atomic_fetch_add(&vm->next_pid, 1);
@@ -361,13 +395,7 @@ Proc *proc_new(VM *vm) {
 
     atomic_store(&p->state, PROC_RUNNING);
 
-    /* procs[] is pre-allocated to procs_cap — never realloc'd; the pid
-     * bound above is what keeps the index inside it */
-    pthread_mutex_lock(&vm->procs_lock);
-    vm->procs[p->pid] = p;
-    vm->procs_count++;
-    pthread_mutex_unlock(&vm->procs_lock);
-    atomic_fetch_add(&vm->active_procs, 1);
+    /* ---- 以下全是私有初始化（p 还没发布，读者看不到它）---- */
 
     /* execution context — heap lazily allocated on first use */
     proc_set_mem(p, NULL, 0);
@@ -399,6 +427,15 @@ Proc *proc_new(VM *vm) {
     p->watcher_cap = 0;
     p->watchers = NULL;
     p->watcher_refs = NULL;
+
+    /* ---- 发布点（见函数头）：这一步之后 p 对所有并发读者可见 ----
+     * procs[] is pre-allocated to procs_cap — never realloc'd; the pid
+     * bound above is what keeps the index inside it */
+    pthread_mutex_lock(&vm->procs_lock);
+    vm->procs[p->pid] = p;
+    vm->procs_count++;
+    pthread_mutex_unlock(&vm->procs_lock);
+    atomic_fetch_add(&vm->active_procs, 1);
 
     return p;
 }
