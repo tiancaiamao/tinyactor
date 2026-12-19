@@ -193,6 +193,14 @@ if [ "$status" -eq 0 ] && [ -z "$missing" ] && ! grep -qF "FAIL - " "$log" && [ 
 else
   echo -e "${RED}❌ FAIL${NC} (exit $status, missing:${missing:- none}, sanitizer: $([ -n "$reports" ] && echo yes || echo none))"
   print_fail_context "$log"
+  # print_fail_context 只看日志末尾，而 driver 跑完后上面又追加了 C 直证的行 ——
+  # 真正定位用的 `FAIL - <case> (…)` 行会被挤出去（CI 上只能看到 missing）。把
+  # driver 自己的 FAIL 行整行打出来；一条都没有的 missing 就是 driver 没跑完
+  # 那条（超时/夹具没起来），这时列出它前后最近完成的用例名。
+  if grep -qE "^FAIL - " "$log"; then
+    grep -E "^FAIL - " "$log" | cut -c1-1200 | sed 's/^/    ! /'
+  fi
+  echo "    ? completed: $(grep -cE '^PASS - ' "$log") PASS, last: $(grep -E '^(PASS|FAIL) - ' "$log" | tail -1 | cut -c1-60)"
   FAILED=$((FAILED + 1))
   FAILED_TESTS+=("inspect (exit $status, missing:${missing:- none})")
 fi
