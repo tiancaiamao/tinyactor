@@ -1,0 +1,876 @@
+// test/inspect/scenarios.ta — P3-T7b 覆盖审计补缺的 9 条 §6 验收用例。
+//
+// 与 driver.ta 同一个套路（起 fixture 子进程 → UDS 走真实 JSON-RPC 行协议 →
+// 每条用例打一行 `PASS - <case>` / `FAIL - <case> (...)`），名字一律
+// `s6-<场景号>-<slug>`，对应 docs/inspect-design.md §6 里原先没有用例钉住的
+// 子句（审计矩阵见 .pge/coverage-s6.md）。helper 从 driver.ta 原样抄来
+// （那里是自包含的，没有可 import 的公共模块 —— 照既有做法复制，不新起一层）。
+//
+// 用例：s6-2-recv-deadline / s6-13-usr2-armed / s6-15-half-close /
+//       s6-17-long-line / s6-17-junk-nonl / s6-17-half-eof / s6-17-eintr /
+//       s6-18-exit-funnel / s6-20-spawn-die / s6-29-alloc-sample
+//
+// main 返回失败数（非 0 = 有用例失败）。
+
+import "tinyactor:lib/file"
+import "tinyactor:lib/json"
+import "tinyactor:lib/list"
+import "tinyactor:lib/net"
+import "tinyactor:lib/option"
+import "tinyactor:lib/os"
+import "tinyactor:lib/process"
+import "tinyactor:lib/result"
+import "tinyactor:lib/str"
+import "tinyactor:lib/time"
+
+type Fixture { Fixture(proc, out, sock, ready) }
+
+// 压测计数器：内层 check 只填 (bad, sampled)，外层 hammer 三条全用。
+type Tally { Tally(rounds, bad, sampled) }
+
+fn tally_rounds(t) -> Int {
+  match t {
+    Tally(r, _, _) -> r
+  }
+}
+
+fn tally_bad(t) -> Int {
+  match t {
+    Tally(_, b, _) -> b
+  }
+}
+
+fn tally_sampled(t) -> Int {
+  match t {
+    Tally(_, _, s) -> s
+  }
+}
+
+fn env_or(name) {
+  match os.getenv(name) {
+    option.Some(v) -> v
+    option.None -> ""
+  }
+}
+
+fn bool_str(b) {
+  if b {
+    "1"
+  } else {
+    "0"
+  }
+}
+
+// -q 抑制 tavm 收场时对 main 返回值的尾巴打印。
+fn spawn_fixture(mode, sock) {
+  let tavm = env_or("TA_INSPECT_TAVM")
+  let fixture = env_or("TA_INSPECT_FIXTURE")
+  match process.run(tavm, ["-q", fixture, mode, sock]) {
+    result.Ok(p) -> p
+    result.Err(_) -> {
+      print("FAIL - setup (cannot spawn " <> tavm <> ")")
+      os.exit(1)
+    }
+  }
+}
+
+fn start(mode, sock) {
+  let p = spawn_fixture(mode, sock)
+  let out = process.stdout_r(p)
+  let ready = str.trim(read_line(out))
+  Fixture(p, out, sock, ready)
+}
+
+fn read_line_acc(fd, acc) {
+  if str.index_of(acc, "\n") >= 0 {
+    acc
+  } else {
+    match net.read_timeout(fd, 4096, 5000) {
+      nil -> read_line_acc(fd, acc)
+      'timeout -> acc
+      'eof -> acc
+      d when string?(d) -> read_line_acc(fd, acc <> d)
+      _ -> acc
+    }
+  }
+}
+
+fn read_line(fd) {
+  read_line_acc(fd, "")
+}
+
+// 5s 内必须看到对端关闭：读到数据（协议多发了不该发的）或 'timeout 都算失败。
+fn expects_eof(fd) {
+  match net.read_timeout(fd, 4096, 5000) {
+    'eof -> true
+    nil -> expects_eof(fd)
+    _ -> false
+  }
+}
+
+fn write_from(fd, s, off) {
+  if off >= str.length(s) {
+    0
+  } else {
+    match net.write(fd, str.substr(s, off, str.length(s) - off)) {
+      nil -> write_from(fd, s, off)
+      n when int?(n) && n > 0 -> write_from(fd, s, off + n)
+      _ -> -1
+    }
+  }
+}
+
+fn write_str(fd, s) {
+  write_from(fd, s, 0)
+}
+
+fn send_line(fd, body) {
+  write_str(fd, body <> "\n")
+}
+
+fn connect_retry(path, tries) {
+  if tries <= 0 {
+    -1
+  } else {
+    match net.connect_unix(path) {
+      fd when int?(fd) && fd >= 0 -> fd
+      _ -> {
+        let _ = time.sleep(10)
+        connect_retry(path, tries - 1)
+      }
+    }
+  }
+}
+
+fn send_cmd(p, cmd) {
+  let fd = process.stdin_w(p)
+  write_str(fd, cmd <> "\n")
+}
+
+// SIGUSR2 的编号跨平台不同（Linux 12 / macOS 31）：交给 /bin/kill 按名字发，
+// 用例就不必猜平台。一次发 n 个（n=1 就是武装门铃），返回 0 成功 / -1 没发出去。
+fn kill_cmd(pid, n, acc : String) -> String {
+  if n <= 0 {
+    acc
+  } else {
+    kill_cmd(pid, n - 1, acc <> "/bin/kill -USR2 " <> str.from_int(pid) <> "; ")
+  }
+}
+
+fn kill_usr2(p, n) -> Int {
+  let pid = process.pid(p)
+  if pid <= 0 {
+    -1
+  } else {
+    match process.run("/bin/sh", ["-c", kill_cmd(pid, n, "")]) {
+      result.Ok(k) -> process.wait(k)
+      result.Err(_) -> -1
+    }
+  }
+}
+
+// 让 fixture main 直接返回（不调 inspect.stop）：收场钩子 join 线程、删
+// socket、退出码 0。
+fn finish_child(p, cfd) {
+  let _ = send_cmd(p, "exit")
+  let code = process.wait(p)
+  let _ = net.close(cfd)
+  code
+}
+
+// "FDS 12" 这种一行的第 i 个 token 当整数取；缺了回哨兵。
+fn token_str(s, i) {
+  match list.nth(str.split(s, " "), i) {
+    t when string?(t) -> t
+    _ -> ""
+  }
+}
+
+fn token_int(s, i) {
+  let t = token_str(s, i)
+  if str.length(t) == 0 {
+    -999999
+  } else {
+    str.to_int(t)
+  }
+}
+
+// ---- JSON 安全取值：缺失/类型不符一律回 JNull 或哨兵 ----
+
+fn json_of(text) {
+  match json.try_parse(str.trim(text)) {
+    result.Ok(v) -> v
+    result.Err(_) -> json.parse("null")
+  }
+}
+
+fn field_of(j, key) {
+  if json.is_object(j) {
+    let v = json.object_get(j, key)
+    if null?(v) {
+      json.parse("null")
+    } else {
+      v
+    }
+  } else {
+    json.parse("null")
+  }
+}
+
+fn num_field(j, key) {
+  match field_of(j, key) {
+    v when json.is_int(v) -> json.int_value(v)
+    _ -> -999999
+  }
+}
+
+fn str_field(j, key) {
+  match field_of(j, key) {
+    v when json.is_string(v) -> json.string_value(v)
+    _ -> "<missing>"
+  }
+}
+
+fn elem_at(j, i) {
+  if json.is_array(j) {
+    match json.array_get(j, i) {
+      v when null?(v) -> json.parse("null")
+      v -> v
+    }
+  } else {
+    json.parse("null")
+  }
+}
+
+fn size_of(j) {
+  if json.is_array(j) {
+    json.array_size(j)
+  } else {
+    0
+  }
+}
+
+fn error_code(resp) {
+  num_field(field_of(resp, "error"), "code")
+}
+
+fn has_error_message(resp) {
+  str.length(str_field(field_of(resp, "error"), "message")) > 0
+}
+
+fn err_with_id(resp, id, code) {
+  str.eq(str_field(resp, "jsonrpc"), "2.0")
+    && num_field(resp, "id") == id
+    && error_code(resp) == code
+    && has_error_message(resp)
+}
+
+fn err_with_null_id(resp, code) {
+  str.eq(str_field(resp, "jsonrpc"), "2.0")
+    && json.is_null(field_of(resp, "id"))
+    && error_code(resp) == code
+    && has_error_message(resp)
+}
+
+fn finish_case(label, ok, detail) {
+  if ok {
+    print("PASS - " <> label)
+    0
+  } else {
+    print("FAIL - " <> label <> " (" <> detail <> ")")
+    1
+  }
+}
+
+fn ask(c : Int, id : Int, method : String, params : String) -> json.Json {
+  let _ = send_line(c, "{\"jsonrpc\":\"2.0\",\"id\":" <> str.from_int(id)
+    <> ",\"method\":\"" <> method <> "\",\"params\":" <> params <> "}")
+  json_of(read_line(c))
+}
+
+fn ask_list(c : Int, id : Int, off : Int, lim : Int) -> json.Json {
+  ask(c, id, "proc.list",
+    "{\"offset\":" <> str.from_int(off) <> ",\"limit\":" <> str.from_int(lim) <> "}")
+}
+
+fn ask_info(c : Int, id : Int, pid : Int) -> json.Json {
+  ask(c, id, "proc.info", "{\"pid\":" <> str.from_int(pid) <> "}")
+}
+
+fn ask_stack(c : Int, id : Int, pid : Int) -> json.Json {
+  ask(c, id, "proc.stack", "{\"pid\":" <> str.from_int(pid) <> "}")
+}
+
+fn result_of(resp) -> json.Json { field_of(resp, "result") }
+
+// 是不是一份合法的 JSON-RPC 响应（空串/半个对象/被对端直接关掉的都不算）。
+fn is_response(r) -> Bool {
+  str.eq(str_field(r, "jsonrpc"), "2.0")
+    && (has_key(r, "result") || has_key(r, "error"))
+}
+
+fn procs_of(resp) -> json.Json { field_of(result_of(resp), "procs") }
+
+fn has_key(j, key : String) -> Bool {
+  if json.is_object(j) {
+    !null?(json.object_get(j, key))
+  } else {
+    false
+  }
+}
+
+fn bool_is(j, key : String, want : Bool) -> Bool {
+  match field_of(j, key) {
+    v when json.is_bool(v) -> json.bool_value(v) == want
+    _ -> false
+  }
+}
+
+fn bool_field(j, key : String) -> Bool {
+  match field_of(j, key) {
+    v when json.is_bool(v) -> json.bool_value(v)
+    _ -> false
+  }
+}
+
+fn null_at(j, key : String) -> Bool { json.is_null(field_of(j, key)) }
+
+fn row_by_name(procs, name : String, i : Int, n : Int) -> json.Json {
+  if i >= n {
+    json.parse("null")
+  } else {
+    let row = elem_at(procs, i)
+    if str.eq(str_field(row, "name"), name) {
+      row
+    } else {
+      row_by_name(procs, name, i + 1, n)
+    }
+  }
+}
+
+fn pid_by_name(procs, name : String) -> Int {
+  num_field(row_by_name(procs, name, 0, size_of(procs)), "pid")
+}
+
+// proc.stack 结果的通用形状（与 driver.ta 同一条，抄来给压测判「这一条是
+// 合法回包」用）：字段齐、depth 与 frames 长度一致、≤64 帧、truncated 只在
+// 撞上限时出现、exact 与空栈配对。
+fn stack_shape_ok(r) -> Bool {
+  json.is_object(r)
+    && has_key(r, "pid") && has_key(r, "state") && has_key(r, "exact")
+    && has_key(r, "depth") && has_key(r, "truncated") && has_key(r, "frames")
+    && !has_key(r, "wait_fd") && !has_key(r, "watchers")
+    && json.is_array(field_of(r, "frames"))
+    && num_field(r, "depth") == size_of(field_of(r, "frames"))
+    && num_field(r, "depth") >= 0 && num_field(r, "depth") <= 64
+    && str.length(str_field(r, "state")) > 0
+    && (bool_is(r, "truncated", true) || bool_is(r, "truncated", false))
+    && (!bool_is(r, "truncated", true) || num_field(r, "depth") == 64)
+    && ((bool_is(r, "exact", true) && num_field(r, "depth") >= 1)
+      || (bool_is(r, "exact", false) && num_field(r, "depth") == 0))
+}
+
+// prof.start 是 fire-and-forget：真状态只有 prof.status 的两个门说得准。
+// 有界轮询到 (want_cpu, want_alloc)，超时回最后一次快照（断言自己红）。
+fn wait_armed(c, id, want_cpu : Bool, want_alloc : Bool, tries) -> json.Json {
+  let st = result_of(ask(c, id, "prof.status", "{}"))
+  if tries <= 0
+    || (bool_field(st, "cpu_armed") == want_cpu && bool_field(st, "alloc_armed") == want_alloc) {
+    st
+  } else {
+    let _ = time.sleep(10)
+    wait_armed(c, id, want_cpu, want_alloc, tries - 1)
+  }
+}
+
+fn trace_dir(base, tag : String) -> String {
+  let d = base <> "-" <> tag
+  let _ = file.mkdir_p(d)
+  d
+}
+
+// SIGUSR2 需要 TA_PROF_REQ 才有真动作（没有就是门铃空响），但 stderr 会多一行
+// 既有摘要 —— 落到独立文件，别混进 driver 日志。
+fn start_usr2(mode, sock, live_dir, errfile) {
+  let tavm = env_or("TA_INSPECT_TAVM")
+  let fixture = env_or("TA_INSPECT_FIXTURE")
+  let cmd = "TA_PROF_REQ='" <> live_dir <> "'; export TA_PROF_REQ; exec '" <> tavm
+    <> "' -q '" <> fixture <> "' " <> mode <> " '" <> sock <> "' 2>'" <> errfile <> "'"
+  match process.run("/bin/sh", ["-c", cmd]) {
+    result.Ok(p) -> {
+      let out = process.stdout_r(p)
+      Fixture(p, out, sock, str.trim(read_line(out)))
+    }
+    result.Err(_) -> {
+      print("FAIL - setup (cannot spawn /bin/sh)")
+      os.exit(1)
+    }
+  }
+}
+
+// ---------------- 场景 2：recv_after 的 recv_deadline_ms 武装面 ----------------
+
+// 有界轮询到「这个 pid 停成 want 状态」；超时回最后一次快照（断言自己红）。
+fn wait_state(c, id : Int, pid : Int, want : String, tries : Int) -> json.Json {
+  let info = result_of(ask_info(c, id, pid))
+  if tries <= 0 || str.eq(str_field(info, "state"), want) {
+    info
+  } else {
+    let _ = time.sleep(10)
+    wait_state(c, id, pid, want, tries - 1)
+  }
+}
+
+// 场景 2 的后半句：两个 actor 都 parked（一个 recv()、一个 recv_after(60s)），
+// 两个 pid 都在、state 都是 wait_recv；前者 recv_deadline_ms == -1（disarmed），
+// 后者 >= 0（armed，ta.h:383-388）。driver 的 proc-meta 只钉了 disarmed 那半边。
+fn case_recv_deadline(base) {
+  match start("deadline", base <> "-dl") {
+    Fixture(p, out, sock, ready) -> {
+      let c = connect_retry(sock, 500)
+      let rows0 = procs_of(ask_list(c, 1200, 0, 100))
+      let p_recv = pid_by_name(rows0, "drecv")
+      let p_dl = pid_by_name(rows0, "ddl")
+      let i_recv = wait_state(c, 1201, p_recv, "wait_recv", 200)
+      let i_dl = wait_state(c, 1202, p_dl, "wait_recv", 200)
+      let rows = procs_of(ask_list(c, 1203, 0, 100))
+      let r_recv = row_by_name(rows, "drecv", 0, size_of(rows))
+      let r_dl = row_by_name(rows, "ddl", 0, size_of(rows))
+      let code = finish_child(p, c)
+      let ok = str.eq(ready, "READY")
+        && p_recv >= 1 && p_dl >= 1 && p_recv != p_dl
+        && str.eq(str_field(i_recv, "state"), "wait_recv")
+        && str.eq(str_field(i_dl, "state"), "wait_recv")
+        // disarmed 那一半：-1（driver 的 proc-meta 已钉）。
+        && num_field(i_recv, "recv_deadline_ms") == -1
+        // armed 那一半：deadline 是 monotonic ms（now + 60s），必然 > 0。
+        && num_field(i_dl, "recv_deadline_ms") > 0
+        // 两个都是「等消息」不是「等 fd」：wait_deadline_ms 都是 -1。
+        && num_field(i_recv, "wait_deadline_ms") == -1
+        && num_field(i_dl, "wait_deadline_ms") == -1
+        // proc.list 那一侧两个都在、state 一致。
+        && str.eq(str_field(r_recv, "state"), "wait_recv")
+        && str.eq(str_field(r_dl, "state"), "wait_recv")
+        && code == 0
+      finish_case("s6-2-recv-deadline", ok,
+        "ready=" <> ready <> " p=" <> str.from_int(p_recv) <> "/" <> str.from_int(p_dl)
+          <> " recv=" <> json.write(i_recv) <> " dl=" <> json.write(i_dl)
+          <> " code=" <> str.from_int(code))
+    }
+  }
+}
+
+// ---------------- 场景 13：已有 profiler（USR2 那条）时 start 必拒 ----------------
+
+// SIGUSR2 武装之后（不经 --profile、不经 prof.start）再 prof.start {kinds:[cpu]}：
+// 必须 -32000，而且两个 profiler 不抢一份状态 —— 门还是原来那个，prof.start
+// 的会话没被建起来（out_base 仍 null），USR2 武装的 live_dir 就是 TA_PROF_REQ。
+fn case_usr2_armed(base) {
+  let dir = trace_dir(base, "u2d")
+  match start_usr2("prof", base <> "-u2", dir, base <> "-u2.err") {
+    Fixture(p, out, sock, ready) -> {
+      let c = connect_retry(sock, 500)
+      let st0 = result_of(ask(c, 1300, "prof.status", "{}"))
+      let ok0 = !bool_field(st0, "cpu_armed") && !bool_field(st0, "alloc_armed")
+        && !bool_field(st0, "has_state")
+      // SIGUSR2 = 武装门铃（scheduler.c:prof_attach_consume）。
+      let sig = kill_usr2(p, 1)
+      let st1 = wait_armed(c, 1301, true, false, 300)
+      let start = ask(c, 1302, "prof.start", "{\"kinds\":[\"cpu\"],\"dir\":\"" <> dir <> "\"}")
+      let st2 = result_of(ask(c, 1303, "prof.status", "{}"))
+      let ok1 = bool_field(st1, "cpu_armed") && bool_field(st1, "has_state")
+        && !bool_field(st1, "alloc_armed")
+        && str.eq(str_field(st1, "live_dir"), dir)
+        && err_with_id(start, 1302, -32000)
+        // 拒绝之后门没被拆、也没被换成 prof.start 的会话。
+        && bool_field(st2, "cpu_armed")
+        && null_at(st2, "out_base")
+      let _ = send_cmd(p, "stop")
+      let stopped = str.trim(read_line(out))
+      let code = process.wait(p)
+      let _ = net.close(c)
+      let ok = str.eq(ready, "READY") && ok0 && sig == 0 && ok1
+        && str.eq(stopped, "STOPPED 0") && code == 0
+      finish_case("s6-13-usr2-armed", ok,
+        "st0=" <> json.write(st0) <> " sig=" <> str.from_int(sig)
+          <> " st1=" <> json.write(st1) <> " start=" <> json.write(start)
+          <> " st2=" <> json.write(st2) <> " stopped=" <> stopped
+          <> " code=" <> str.from_int(code))
+    }
+  }
+}
+
+// ---------------- 场景 15：写一半就 close（服务线程不退出 / fd 不泄漏） ----------------
+
+// 探针连接：拿到 -32000 = 服务线程正忙着上一条（就是我们刚写的半条那条），
+// 这是「那条半截连接真的被 accept 并被服务」的直接证据。拿到正常回包 = 那条
+// 半截的撞了忙拒，返 0。
+fn probe_busy(sock, id, tries) -> Int {
+  if tries <= 0 {
+    0
+  } else {
+    let fd = connect_retry(sock, 200)
+    if fd < 0 {
+      0
+    } else {
+      let r = ask(fd, id, "describe", "{}")
+      let _ = net.close(fd)
+      if num_field(field_of(r, "error"), "code") == -32000 {
+        1
+      } else {
+        let _ = time.sleep(5)
+        probe_busy(sock, id, tries - 1)
+      }
+    }
+  }
+}
+
+// 一条完整 describe（新连接）拿到回包 = 服务线程已经收完上一条的 EOF 收尾。
+// -32000（忙）就重试。
+fn sync_served(sock, id, tries) -> json.Json {
+  if tries <= 0 {
+    json.parse("null")
+  } else {
+    let fd = connect_retry(sock, 200)
+    if fd < 0 {
+      json.parse("null")
+    } else {
+      let r = ask(fd, id, "describe", "{}")
+      let _ = net.close(fd)
+      // 忙拒（上一条还没收尾）与「压根没回包」（连上了但被对端直接关掉 ——
+      // 服务线程还在收上一条）都是「还没轮到这条」，一律重试。
+      if is_response(r) && error_code(r) != -32000 {
+        r
+      } else {
+        let _ = time.sleep(5)
+        sync_served(sock, id, tries - 1)
+      }
+    }
+  }
+}
+
+// n 轮「写半条 → 确证它占着服务线程 → close」。回确证到的轮数。
+fn abort_rounds(sock, n, proven) -> Int {
+  if n <= 0 {
+    proven
+  } else {
+    let fd = connect_retry(sock, 200)
+    let got = if fd < 0 {
+      0
+    } else {
+      let _ = write_str(fd, "{\"jsonrpc\":\"2.0\",\"id\":1500,\"method\":\"describe\"")
+      let b = probe_busy(sock, 1501, 60)
+      let _ = net.close(fd)
+      b
+    }
+    let _ = sync_served(sock, 1502, 60)
+    abort_rounds(sock, n - 1, proven + got)
+  }
+}
+
+// 场景 15：客户端写一半就 close。判据三条 —— 服务线程不退出（后面的完整连接
+// 照常回包）、不泄漏 fd（进程内 /dev/fd 条目数不涨：30 轮半路断连若每轮漏一个
+// 就是 +30，这里比的是『一条连接正被服务』的两个同构静默点）、下一个连上照常。
+fn case_half_close(base) {
+  match start("fds", base <> "-hc") {
+    Fixture(p, out, sock, ready) -> {
+      let c0 = connect_retry(sock, 500)
+      let d0 = ask(c0, 1510, "describe", "{}")
+      let _ = send_cmd(p, "fds")
+      let n0 = token_int(str.trim(read_line(out)), 1)
+      let _ = net.close(c0)
+      let proven = abort_rounds(sock, 30, 0)
+      let c1 = connect_retry(sock, 500)
+      let d1 = ask(c1, 1511, "describe", "{}")
+      let _ = send_cmd(p, "fds")
+      let n1 = token_int(str.trim(read_line(out)), 1)
+      let _ = send_cmd(p, "stop")
+      let stopped = str.trim(read_line(out))
+      let code = process.wait(p)
+      let _ = net.close(c1)
+      let ok = str.eq(ready, "READY")
+        && num_field(result_of(d0), "protocol") == 1
+        && num_field(result_of(d1), "protocol") == 1
+        && n0 > 0 && n1 <= n0
+        // 30 轮里至少 20 轮确证过「半截那条真被服务」（余下的与上一轮收尾撞车
+        // 走了忙拒，不影响 fd 与照常服务两条判据）。
+        && proven >= 20
+        && str.eq(stopped, "STOPPED 0") && code == 0
+      finish_case("s6-15-half-close", ok,
+        "n0=" <> str.from_int(n0) <> " n1=" <> str.from_int(n1)
+          <> " proven=" <> str.from_int(proven) <> " d1=" <> json.write(d1)
+          <> " stopped=" <> stopped <> " code=" <> str.from_int(code))
+    }
+  }
+}
+
+// ---------------- 场景 17：超长行 / 无换行的垃圾 / 半条后 EOF ----------------
+
+// 把 s 翻倍到 >= target 字节（对数次拼接，不写 O(n²) 的逐段累加）。
+fn dup_to(s, target) {
+  if str.length(s) >= target {
+    s
+  } else {
+    dup_to(s <> s, target)
+  }
+}
+
+// 场景 17 第一句：超长行（>1 MiB，中间没有换行）→ -32603 + 断连。
+// 触发点写死在 INSPECT_LINE_MAX (=1 MiB) + 1 字节：lib/inspect.c 的
+// `len > INSPECT_LINE_MAX` 是严格大于，所以 1 MiB 整不触发、+1 必触发。
+fn case_long_line(base) {
+  match start("serve", base <> "-ll") {
+    Fixture(p, out, sock, ready) -> {
+      let cfd = connect_retry(sock, 500)
+      let n = 1048576 + 1
+      let _ = write_str(cfd, str.substr(dup_to("0123456789abcdef", n), 0, n))
+      let r = json_of(read_line(cfd))
+      let eof = expects_eof(cfd)
+      let _ = net.close(cfd)
+      // 一条超长行之后服务线程还得活着：新连接照常。
+      let c2 = connect_retry(sock, 500)
+      let r2 = ask(c2, 1101, "describe", "{}")
+      let code = finish_child(p, c2)
+      let ok = num_field(result_of(r2), "protocol") == 1
+        && err_with_null_id(r, -32603)
+        && eof && code == 0
+      finish_case("s6-17-long-line", ok,
+        "r=" <> json.write(r) <> " eof=" <> bool_str(eof)
+          <> " r2=" <> str.substr(json.write(r2), 0, 80) <> " code=" <> str.from_int(code))
+    }
+  }
+}
+
+// 场景 17 第二句：无 `\n` 的垃圾。8 KiB 没有一个换行的字节流攒在缓冲里（没到
+// 上限，所以既不回包也不崩），补上换行才按「不是合法 JSON」回 -32603，并且这条
+// 连接还活着（再来一条 describe 照常答）。
+fn case_junk_nonl(base) {
+  match start("serve", base <> "-jn") {
+    Fixture(p, out, sock, ready) -> {
+      let cfd = connect_retry(sock, 500)
+      let junk = dup_to("not-json-", 8192)
+      let _ = write_str(cfd, junk)
+      // 缓冲里 8 KiB 没换行：这段时间服务端不许回任何东西。
+      let silent = match net.read_timeout(cfd, 4096, 300) {
+        'timeout -> true
+        nil -> true
+        _ -> false
+      }
+      let _ = send_line(cfd, "")
+      let r = json_of(read_line(cfd))
+      let r2 = ask(cfd, 1001, "describe", "{}")
+      let code = finish_child(p, cfd)
+      let ok = str.eq(ready, "READY -1 0 -1")
+        && silent
+        && err_with_null_id(r, -32603)
+        && num_field(result_of(r2), "protocol") == 1
+        && code == 0
+      finish_case("s6-17-junk-nonl", ok,
+        "silent=" <> bool_str(silent) <> " r=" <> json.write(r)
+          <> " r2=" <> str.substr(json.write(r2), 0, 80) <> " code=" <> str.from_int(code))
+    }
+  }
+}
+
+// 场景 17 第三句：半条请求后 EOF —— 干净收尾（无回包、服务线程回到 accept、
+// 下一个连接照常、进程正常退出）。
+fn case_half_eof(base) {
+  match start("serve", base <> "-he") {
+    Fixture(p, out, sock, ready) -> {
+      let cfd = connect_retry(sock, 500)
+      let _ = write_str(cfd, "{\"jsonrpc\":\"2.0\",\"id\":1010,\"method\":\"desc")
+      let _ = net.close(cfd)
+            // 上一条断在半路：无回包可言（连接已关），只看服务线程回到了 accept
+      // —— 下一条完整 describe 拿得到正常回包（sync_served 会跳过忙拒）。
+      let r2 = sync_served(sock, 1011, 100)
+      let c3 = connect_retry(sock, 500)
+      let r3 = ask(c3, 1012, "describe", "{}")
+      let code = finish_child(p, c3)
+      let ok = str.eq(ready, "READY -1 0 -1")
+        && num_field(result_of(r2), "protocol") == 1
+        && num_field(result_of(r3), "protocol") == 1
+        && code == 0
+      finish_case("s6-17-half-eof", ok,
+        "r2=" <> str.substr(json.write(r2), 0, 80)
+          <> " r3=" <> str.substr(json.write(r3), 0, 80) <> " code=" <> str.from_int(code))
+    }
+  }
+}
+
+// 场景 17 最后一句：EINTR 不当 EOF。SIGUSR2 无条件装了 handler（main.c:949），
+// 风暴打进服务线程的 poll/read 会让它们返回 EINTR —— 只有把 EINTR 当错误/EOF
+// 的实现才会在这里断连。判据是可观测面：风暴期间每条 describe 都拿到合法回包、
+// 连接一直活着。
+// 注：信号落点由内核选线程（本进程有 worker 池 + 服务线程），且 macOS 的
+// signal() 带 SA_RESTART，所以这条是概率性的（详见矩阵里的 PARTIAL 说明）。
+fn case_eintr(base) {
+  match start("serve", base <> "-ei") {
+    Fixture(p, out, sock, ready) -> {
+      let cfd = connect_retry(sock, 500)
+      let r0 = ask(cfd, 1020, "describe", "{}")
+      let oks = storm_rounds(cfd, p, 30, 1021, 0)
+      let r1 = ask(cfd, 1022, "describe", "{}")
+      let code = finish_child(p, cfd)
+      let ok = str.eq(ready, "READY -1 0 -1")
+        && num_field(result_of(r0), "protocol") == 1
+        && oks == 30
+        && num_field(result_of(r1), "protocol") == 1
+        && code == 0
+      finish_case("s6-17-eintr", ok,
+        "sent=" <> str.from_int(300) <> " oks=" <> str.from_int(oks)
+          <> " r1=" <> str.substr(json.write(r1), 0, 80) <> " code=" <> str.from_int(code))
+    }
+  }
+}
+
+// 30 轮：每轮往子进程（独立进程组，组里只有它）发 10 个 SIGUSR2，再要一条
+// describe；回包合法的轮数就是 30 轮都活着的证据。
+fn storm_rounds(cfd, p, n, id, oks) {
+  if n <= 0 {
+    oks
+  } else {
+    let _ = storm_signals(p, 10)
+    let r = ask(cfd, id, "describe", "{}")
+    let good = if num_field(result_of(r), "protocol") == 1 { 1 } else { 0 }
+    storm_rounds(cfd, p, n - 1, id, oks + good)
+  }
+}
+
+fn storm_signals(p, n) {
+  let _ = kill_usr2(p, n)
+}
+
+// ---------------- 场景 18：`_exit` 漏斗（os.exit 绕开收场） ----------------
+
+// 客户端还挂着，fixture 走 os.exit（worker 线程里 exit() → 退出漏斗 → _exit）：
+// 客户端必须看到 EOF（不是挂住、不是协议错），退出码原样带到进程外。
+fn case_exit_funnel(base) {
+  match start("hardexit", base <> "-hx") {
+    Fixture(p, out, sock, ready) -> {
+      let cfd = connect_retry(sock, 500)
+      let r = ask(cfd, 1030, "describe", "{}")
+      let _ = send_cmd(p, "exit")
+      let code = process.wait(p)
+      let eof = expects_eof(cfd)
+      let _ = net.close(cfd)
+      let ok = str.eq(ready, "READY")
+        && num_field(result_of(r), "protocol") == 1
+        && code == 7 && eof
+      finish_case("s6-18-exit-funnel", ok,
+        "eof=" <> bool_str(eof) <> " code=" <> str.from_int(code))
+    }
+  }
+}
+
+// ---------------- 场景 20：spawn-die 洪水下狂刷 proc.stack 10 秒 ----------------
+
+// 一轮：取全表（limit 上限 1000），对尾部（pid 最大 = 刚 spawn 出来的那些）
+// 各来一发 proc.stack。每条回包要么是合法栈形状，要么是 -32602（列完就死了
+// 的槽 —— §7-2 的口径：槽空了才是 -32602）。
+fn check_tail_stacks(c, id, rows, i, n, bad, sampled) -> Tally {
+  if i <= 0 || n <= 0 {
+    Tally(0, bad, sampled)
+  } else {
+    let pid = num_field(elem_at(rows, n - i), "pid")
+    let resp = ask_stack(c, id, pid)
+    let ok = if error_code(resp) == -32602 {
+      true
+    } else {
+      stack_shape_ok(result_of(resp))
+    }
+    check_tail_stacks(c, id, rows, i - 1, n, bad + (if ok { 0 } else { 1 }), sampled + 1)
+  }
+}
+
+fn hammer_loop(c, deadline, rounds, bad, sampled) -> Tally {
+  if time.monotonic_ms() >= deadline {
+    Tally(rounds, bad, sampled)
+  } else {
+    let rows = procs_of(ask_list(c, 2000, 0, 1000))
+    let n = size_of(rows)
+    let chk = check_tail_stacks(c, 2001, rows, 8, n, 0, 0)
+    hammer_loop(c, deadline, rounds + 1, bad + tally_bad(chk), sampled + tally_sampled(chk))
+  }
+}
+
+// 场景 20：对着大量 spawn-die 的进程狂刷 proc.stack 10 秒。判据是「无崩溃」：
+// 每条回包都合法、服务线程活到 10 秒之后（describe 照常、能正常收场）、进程
+// 退出码 0；ASan/TSan 报告由 run_inspect_tests.sh 在日志上判。
+// 时间裕度：deadline 用 monotonic_ms 现算（不赌 round 数），10 秒是场景表原文。
+fn case_spawn_die(base) {
+  match start("rapid", base <> "-rp") {
+    Fixture(p, out, sock, ready) -> {
+      let c = connect_retry(sock, 500)
+      let t = hammer_loop(c, time.monotonic_ms() + 10000, 0, 0, 0)
+      let after = ask(c, 2002, "describe", "{}")
+      let _ = send_cmd(p, "stop")
+      let stopped = str.trim(read_line(out))
+      let code = process.wait(p)
+      let _ = net.close(c)
+      let ok = str.eq(ready, "READY")
+        && tally_bad(t) == 0
+        // 非空转：10 秒里真的抓到了一批槽（本机实测 ~4000 轮 / 3 万发）。
+        && tally_rounds(t) >= 20 && tally_sampled(t) >= 160
+        && num_field(result_of(after), "protocol") == 1
+        && str.eq(stopped, "STOPPED 0") && code == 0
+      finish_case("s6-20-spawn-die", ok,
+        "rounds=" <> str.from_int(tally_rounds(t))
+          <> " sampled=" <> str.from_int(tally_sampled(t))
+          <> " bad=" <> str.from_int(tally_bad(t))
+          <> " stopped=" <> stopped <> " code=" <> str.from_int(code))
+    }
+  }
+}
+
+// ---------------- 场景 29：alloc_sample_bytes 的 65536 原样回 ----------------
+
+// 场景 29 的夹取表里唯一没有用例的一档：{65536} → 65536（既不取整也不夹）。
+// 4096 / 1000→4096 / 1<<40→16 MiB 三档由 driver 的 prof-alloc 钉着。
+fn case_alloc_sample(base) {
+  let dir = trace_dir(base, "asd")
+  match start("prof", base <> "-as") {
+    Fixture(p, out, sock, ready) -> {
+      let c = connect_retry(sock, 500)
+      let s1 = result_of(ask(c, 2900, "prof.start",
+        "{\"kinds\":[\"alloc\"],\"dir\":\"" <> dir <> "\",\"alloc_sample_bytes\":65536}"))
+      let st1 = wait_armed(c, 2901, false, true, 200)
+      let ok1 = bool_is(s1, "armed", true)
+        && num_field(s1, "alloc_sample_bytes") == 65536
+        && num_field(st1, "alloc_sample_bytes") == 65536
+        && bool_field(st1, "alloc_armed") && !bool_field(st1, "cpu_armed")
+      let _ = ask(c, 2902, "prof.stop", "{}")
+      let st2 = result_of(ask(c, 2903, "prof.status", "{}"))
+      let ok2 = !bool_field(st2, "alloc_armed") && bool_field(st2, "has_state")
+      let _ = send_cmd(p, "stop")
+      let stopped = str.trim(read_line(out))
+      let code = process.wait(p)
+      let _ = net.close(c)
+      let ok = ok1 && ok2 && str.eq(stopped, "STOPPED 0") && code == 0
+      finish_case("s6-29-alloc-sample", ok,
+        "s1=" <> json.write(s1) <> " st1=" <> json.write(st1)
+          <> " st2=" <> json.write(st2) <> " stopped=" <> stopped
+          <> " code=" <> str.from_int(code))
+    }
+  }
+}
+
+fn main() {
+  let base = env_or("TA_INSPECT_SOCK")
+  let total =
+    case_recv_deadline(base)
+    + case_usr2_armed(base)
+    + case_half_close(base)
+    + case_long_line(base)
+    + case_junk_nonl(base)
+    + case_half_eof(base)
+    + case_eintr(base)
+    + case_exit_funnel(base)
+    + case_spawn_die(base)
+    + case_alloc_sample(base)
+  if total == 0 {
+    print("ALL PASS")
+  } else {
+    print("FAILURES " <> str.from_int(total))
+  }
+  total
+}

@@ -564,7 +564,8 @@ $(INSPECT_MODS): lib/inspect.c $(HDRS) $(STAMP)
 # 四个变体（后缀即 $(MOD_SUFFIX)），脚本不再自己猜 obj_asan/obj_tsan 与
 # -fsanitize 链接参数。产物放 build/（唯一早就在 .gitignore 里的输出目录）。
 INSPECT_CTESTS := build/walk_dirty_test$(MOD_SUFFIX) build/oom_report_test$(MOD_SUFFIX) \
-                  build/alloc_prof_test$(MOD_SUFFIX) build/prof_dump_test$(MOD_SUFFIX)
+                  build/alloc_prof_test$(MOD_SUFFIX) build/prof_dump_test$(MOD_SUFFIX) \
+                  build/scenarios_test$(MOD_SUFFIX)
 export TA_INSPECT_CTEST_DIR := $(CURDIR)/build
 build/%_test$(MOD_SUFFIX): test/inspect/%_test.c $(OBJ) $(HDRS)
 	@mkdir -p build

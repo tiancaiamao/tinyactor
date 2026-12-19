@@ -177,3 +177,63 @@ fi
 
 print_summary
 [ "$FAILED" -eq 0 ]
+# ===== P3-T7b-audit：§6 覆盖审计补缺的 11 条用例 =====
+# 与上面那一趟完全同构（同一份 fixture.tabc、同一组环境变量），只是驱动换成
+# test/inspect/scenarios.ta（原来 driver.ta 里没有用例钉住的子句，矩阵见
+# .pge/coverage-s6.md），外加一条 C 层直证（名字表不涨，build/scenarios_test*）。
+# 用例名一律 s6-<场景号>-<slug>。
+# 为什么自己一份 slog 而不是接着 driver 的 $log：上面那一趟已经判完并打过
+# 一趟 print_summary（本脚本是只追加的，行数、计数、横幅都不回头改），这两趟
+# 各有各的退出码与 sanitizer 面，混在一个日志里就说不清是谁的。
+slog="$WORK/scenarios.log"
+# 实测本机 12s 左右（其中 s6-20 是场景表原文要求的 10 秒压测），TSAN × 机器忙
+# 时按 180s 留余量（driver 那趟 4.6s→49s 的比值实在太宽，这里不跟它等比）。
+run_with_timeout "${TA_INSPECT_S6_TIMEOUT:-180}" "$PROJECT_DIR/tinyactor" run "$SCRIPT_DIR/inspect/scenarios.ta" >"$slog" 2>&1
+s6_status=$?
+
+# 名字表「不涨」的直证（场景 11 末句）：2000 轮起名+死亡后表长回 0、容量不涨。
+# 二进制由 Makefile 的 INSPECT_CTESTS 按当前变体建好，这边只管跑。
+s6_bin="$ctest_dir/scenarios_test${MOD_SUFFIX:-}"
+if [ ! -x "$s6_bin" ]; then
+  echo "FAIL - s6-11-name-table (missing $s6_bin: 先 make test-inspect)" >>"$slog"
+else
+  "$s6_bin" >>"$slog" 2>&1
+fi
+if grep -qF "names-table ok" "$slog"; then
+  echo "PASS - s6-11-name-table" >>"$slog"
+else
+  echo "FAIL - s6-11-name-table (assertions)" >>"$slog"
+fi
+
+s6_cases="s6-2-recv-deadline s6-11-name-table s6-13-usr2-armed s6-15-half-close
+          s6-17-long-line s6-17-junk-nonl s6-17-half-eof s6-17-eintr
+          s6-18-exit-funnel s6-20-spawn-die s6-29-alloc-sample"
+s6_missing=""
+for c in $s6_cases; do
+  grep -qF "PASS - $c" "$slog" || s6_missing="$s6_missing $c"
+done
+s6_reports="$(sanitizer_reports "$slog")"
+
+if [ "$s6_status" -eq 0 ] && [ -z "$s6_missing" ] && ! grep -qF "FAIL - " "$slog" && [ -z "$s6_reports" ]; then
+  grep -F "PASS - " "$slog"
+  # 条数不写死（同上面那一趟）：加一条 s6 用例不必回头改这里。
+  s6_npass="$(grep -cF "PASS - " "$slog")"
+  echo -e "${GREEN}✅ PASS${NC} (inspect-s6: $s6_npass cases, recv-deadline + usr2-armed + half-close + line-limits + eintr + exit-funnel + spawn-die + alloc-sample + name-table)"
+  PASSED=$((PASSED + 1))
+else
+  echo -e "${RED}❌ FAIL${NC} (inspect-s6 exit $s6_status, missing:${s6_missing:- none}, sanitizer: $([ -n "$s6_reports" ] && echo yes || echo none))"
+  print_fail_context "$slog"
+  FAILED=$((FAILED + 1))
+  FAILED_TESTS+=("inspect-s6 (exit $s6_status, missing:${s6_missing:- none})")
+fi
+
+# 不再调 print_summary：上面那一趟末尾已经打过同一份横幅（PASSED/FAILED 是
+# 先打后改，第二遍只会把同一个 Total 打两次）。失败明细在 FAILED_TESTS 里，
+# 由上面那份 summary 之外的这一行带走；退出码才是判据。
+if [ "$FAILED" -gt 0 ]; then
+  echo -e "${YELLOW}inspect-s6 之后仍有失败项：${NC}"
+  for t in "${FAILED_TESTS[@]}"; do
+    echo -e "  ${RED}❌${NC} $t"
+  done
+fi
+[ "$FAILED" -eq 0 ]
