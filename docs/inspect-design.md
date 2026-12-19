@@ -900,12 +900,15 @@ groups -
 
 `sink` 行报的是目录；环文件是 `<sink>/trace-%06llu.bin`（从 `trace-000000.bin` 起，
 `src/trace.c` 的 `rotate_file`），不是 `.log`。**活进程就能读**：文件头创建时立刻落盘，
-首批记录也立刻落盘；之后写者线程每 `TRACE_FLUSH_NS=100 ms` `fflush` 一次，只对有进展的轮
-计门、只 `fflush` 不 `fsync`（显式 `trace.flush` 仍做 `fflush`+`fsync`，测试和关停用）。
-所以滞后上界 ≈100 ms + 一轮 drain，掉电最多丢最后 ~100 ms；撞上末尾半条记录时
+首批记录也立刻落盘；之后写者线程按 `TRACE_FLUSH_NS=100 ms` 时间门 `fflush`：
+长 burst 期间每 ≤100 ms 一次，最后一批在写者追平后门开时落盘（不再依赖后续事件），
+闲着且没有待刷字节时零 syscall；只 `fflush` 不 `fsync`（显式 `trace.flush` 仍做
+`fflush`+`fsync`，测试和关停用）。任意一条记录的滞后上界 ≈100 ms + 一轮 drain，
+掉电最多丢最后 ~100 ms；撞上末尾半条记录时
 `tools/trace_decode` 打 `truncated record at <pos>` 到 stderr、退出码仍是 0。
-`test/inspect/driver.ta` 的 `trace-live` 既验首批立刻可读，也在首批之后再发一批，2 s 内必须
-看到文件继续变长且解码记录数增加 —— 把 `TRACE_FLUSH_NS` 放大到 10 s 会打红这条用例。
+`test/inspect/driver.ta` 的 `trace-live` 验首批立刻可读，再验两件事：发一批后夹具不再
+产事件，2 s 内文件必须继续变长且解码记录数增加（尾巴）；夹具持续造事件 6 s，2 s 内
+文件必须开始增长（门宽）。把 `TRACE_FLUSH_NS` 放大到 10 s 两条都红。
 
 **例 8：脚本里一次性问完（不进 REPL）**
 
@@ -1200,8 +1203,9 @@ stdout 为空。
     200 ms 报；换来的是唤醒交接那几毫秒的瞬态不再误杀测试驱动进程。
 45. **trace 活进程可读靠 `fflush`，不 fsync**（`TRACE_FLUSH_NS=100 ms`，`src/trace.c` 的
     `drain_all`/`flush_buffers`；首批记录因 `last_flush_ns=0` 哨兵立刻落盘）：只写者线程碰
-    `FILE*`，空转轮零 syscall。代价：掉电丢最后 ~100 ms；好处是生产者路径零额外 I/O，
-    显式 `trace.flush` 保留 fsync 供测试/关停用。
+    `FILE*`；有未刷字节时按时间门刷（长 burst 每 ≤100 ms 一次，最后一批在写者追平后门开
+    即刷），没有待刷字节时零 syscall。代价：掉电丢最后 ~100 ms；好处是生产者路径零额外
+    I/O，显式 `trace.flush` 保留 fsync 供测试/关停用。
 46. **`--json ps` 分片流式拼信封**（`ps_json_open/page/tail`，`tools/inspect_client.ta`）：
     每页对象即时序列化输出，30 万 actor 客户端 RSS ~4 MB。代价：中途失败时 stdout 是半截
     JSON，只有 rc=0 才承诺完整文档，`?`/`quit` 在 `--json` 下无输出；换来的是不再把集合攒进

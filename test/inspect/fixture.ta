@@ -979,11 +979,30 @@ fn last_pid(ps, acc) {
 
 // 场景 14：运行时拨 trace。服务先起（driver 才能 trace.set），之后从 stdin
 // 收 `spawn` 才造事件 —— trace 打开之后才动起来的现场。
+// `spawn_parked` 造完就再无事件，用来验「最后一批的尾巴」；`stream <ms>`
+// 则持续到 deadline（比观察窗长）都在造事件，用来验长 burst 的门宽。
+// 低频（200 ms 一批）是故意的：2 s 观察窗内攒下的字节远小于 stdio 缓冲，
+// 不能让缓冲写满的自动 flush 替时间门交卷。
+fn trace_stream_until(deadline) {
+  if time.monotonic_ms() >= deadline {
+    0
+  } else {
+    spawn_parked(1)
+    let _ = time.sleep(200)
+    trace_stream_until(deadline)
+  }
+}
+
 fn trace_cmd_loop() {
   let cmd = str.trim(read_line(""))
   if cmd == "spawn" {
     spawn_parked(6)
     print("SPAWNED")
+    trace_cmd_loop()
+  } else if str.index_of(cmd, "stream ") == 0 {
+    let ms = str.to_int(str.substr(cmd, 7, str.length(cmd) - 7))
+    let _ = spawn(fn { trace_stream_until(time.monotonic_ms() + ms) })
+    print("STREAMING " <> str.from_int(ms))
     trace_cmd_loop()
   } else if cmd == "stop" {
     let r = inspect.stop()
