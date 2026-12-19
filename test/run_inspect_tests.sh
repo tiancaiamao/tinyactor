@@ -96,7 +96,8 @@ cases="describe-shape unknown-method params-error garbage-line half-packet stop-
        reject-inspect-name-type reject-inspect-procs-type
        reject-inspect-proc-info-type reject-inspect-name-arity
        reject-inspect-proc-stack-type reject-inspect-heap-objects-type
-       reject-inspect-heap-objects-top-type walk-dirty crash-name oom-report"
+       reject-inspect-heap-objects-top-type walk-dirty crash-name oom-report
+       proc-meta-c meta-canon name-scaling"
 missing=""
 # 编译期负例（spec L1-4）：build 必须失败且诊断含 E0001/E0002。
 for pair in bad-serve-unix-type:reject-serve-unix-type \
@@ -144,6 +145,7 @@ run_ctest walk_dirty_test walk-dirty "walk-dirty ok"
 run_ctest oom_report_test oom-report "oom-report ok"
 run_ctest alloc_prof_test alloc-prof "alloc-prof ok"
 run_ctest prof_dump_test prof-dump "prof-dump ok"
+run_ctest proc_meta_test proc-meta-c "proc-meta ok"
 
 # 命名 actor 崩掉时，stderr 的崩溃报告那一行必须点名（driver 的 proc-meta 起了
 # 名叫 crashy 的 actor 触发 divzero；子进程 stderr 继承自 driver，落在 $log）。
