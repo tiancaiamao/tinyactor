@@ -6,9 +6,10 @@
 
 - Added a live inspect session over a Unix socket: `tinyactor attach <sock>` exposes REPL,
   one-shot, and `--json` forms so a running VM can be queried without stopping it.
-- Added process, stack, memory, OOM, trace, and profiler methods (`proc.list`, `where`, `dump`,
-  `mem`, `heap.stats`, `oom.last`, `trace.*`, `prof.*`), so diagnosing a live actor system no
-  longer depends on ad-hoc logging. Actor names are stored in a pid-keyed open-addressing table
+- Added inspect methods (`proc.list`, `proc.info`, `proc.stack`, `vm.stats`, `heap.stats`,
+  `heap.objects`, `oom.last`, `trace.*`, `prof.*`) and the `attach` commands built on them
+  (`ps`, `where`, `dump`, `mem`, `flame`, `events`), so diagnosing a live actor system no longer
+  depends on ad-hoc logging. Actor names are stored in a pid-keyed open-addressing table
   that occupies zero bytes until first use; `TA_ABI_VERSION` stays at 12.
 - Added `heap.stats` as a single critical-section read of process metadata, reducing the 1M-actor
   median from 69 ms to 38.7 ms and keeping the query within its 100 ms budget.

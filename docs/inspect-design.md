@@ -177,7 +177,9 @@ void (*inspect_stop_hook)(VM *vm); /* serve 成功时登记 inspect_stop（幂�
                                     * 阻塞的 read/accept → join → 删 socket 文件 → 还状态）；
                                     * vm_free（src/api.c:660）与 main.c:1001 无条件调 */
 
-/* 名字表：只存已命名的 actor（动态数组 {pid,name}，按需增长；不许按 pid 索引 procs_cap） */
+/* 名字表（§5.2 / §7-10）：只存已命名的 actor，pid 索引的开放寻址哈希（api.c 私有实现；
+   * 空槽 name == NULL，cap 是 2 的幂，0 = 没建表 = 0 字节）。cap 随已命名数增长，
+   * 不按 procs_cap 预分配；由 procs_lock 保护，条目在 proc_die 清槽的同一段持锁区里删 */
 void vm_proc_name_set(VM *vm, int pid, const char *s, int len); /* ≤32 B，重复命名=覆盖 */
 const char *vm_proc_name_get(VM *vm, int pid);                  /* 无 → NULL。
                                       * ⚠️ 返回的指针指向表内内存，**只在持 procs_lock 的临界区内
@@ -559,7 +561,7 @@ fire-and-forget：服务线程先回 `{armed:true}`，真状态用 `prof.status`
 
 ### 5.7 客户端：`tinyactor attach`
 
-加在 `tinyactor` 脚本的 `case "$CMD"`（`tinyactor:1079`）里，实现体是
+加在 `tinyactor` 脚本的 `case "$CMD"`（`attach)` 分支）里，实现体是
 `tools/inspect_client.ta`（`lib/net.ta` 的 `net.connect_unix` + `lib/json.ta`）。
 **镜像不入库**：实现体是 `tools/inspect_client.ta`，首次 `attach` 编成
 `tools/inspect_client.tabc`（被 `.gitignore` 的 `*.tabc` 覆盖）后走 `run_image` 通道
@@ -842,7 +844,7 @@ pid 12  json#12  state wait_recv  exact true
   arena 24.0 MiB   heap_used 22.1 MiB   gc_trigger 44.2 MiB   gc_pending false
 ta> flame alloc 5s --out /tmp/ta-prof
 sampling 256 KiB bands for 5s …
-files: /tmp/ta-prof/alloc-1.folded (2.1 KiB)  /tmp/ta-prof/alloc-1.json
+files: /tmp/ta-prof/alloc-1.json (2.2 KiB)  /tmp/ta-prof/alloc-1.folded (2.1 KiB)
 top stacks by bytes:
   97.0%  1.31 GiB  main;lambda#12;parse_json;read_entire_file
    3.0%  42.0 MiB  main;worker_recv
@@ -972,7 +974,7 @@ stdout 为空。
 
 | # | 这一条实测到的 | 值（run1 / run2） | 门 | 结果 |
 |---|---|---|---|---|
-| 8 | `proc.list limit=10`（1M actor） | **0.060 / 0.267 ms**，`next_offset=10`，`truncated=false` | <100 ms | PASS |
+| 8 | `proc.list limit=10`（1M actor） | **0.068 / 0.231 ms**，`next_offset=10`，`truncated=false` | <100 ms | PASS |
 | 19 | 名字表 / `Proc` 形状 / RSS | 抽样 1000 行 `name` 全 `null`（0 条名字，`proc_names==NULL`/`cap==0`）；字段数 **44**、`sizeof(Proc)`=336（base ↔ HEAD 相同）；RSS ≈1.02 GB（1022416 / 1023568 KB）；稳态 CPU 0.10% / 0.07% | RSS ≤1536 MiB；CPU <3.0% | PASS |
 | 26 | `heap.stats {top:10}`（1M actor） | **38.7 ms**（5 次中位数，base 69 ms，−44%；另一负载档 38.2 vs 82.3 ms）；冷首样本 ~287 ms 不当中位数 | <100 ms | PASS（余量 >2×） |
 | 28 | 采样开销（`shift=18` vs 关） | RSS **+0.13% / −0.29%**；CPU 0.10→0.13%、0.07→0.03%（在 10 ms 分辨率噪声底）；spawn ±40% 噪声（符号都翻） | 回归 ≤2% | **SKIP**（本机不安静，待安静机器重跑） |
