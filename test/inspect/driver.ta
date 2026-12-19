@@ -607,10 +607,18 @@ fn case_busy(base) {
       let _ = send_line(c1, "{\"jsonrpc\":\"2.0\",\"id\":93,\"method\":\"describe\"}")
       let r3 = json_of(read_line(c1))
       let _ = net.close(c1)
-      // 第一条断开后，下一条连接恢复正常服务。
-      let c3 = connect_retry(sock, 500)
-      let _ = send_line(c3, "{\"jsonrpc\":\"2.0\",\"id\":94,\"method\":\"describe\"}")
-      let r4 = json_of(read_line(c3))
+      // 第一条断开后，下一条连接恢复正常服务。服务端要等 poller 看见 c1 的 EOF
+      // 才释放会话，这个窗口在 coverage / sanitizer 变体上比「关掉就连」长，
+      // 立即重连会撞上 -32000 —— 带上限地重连，直到被服务为止。
+      let rec = reconnect_served(sock, 94, 200, json.parse("null"))
+      let c3 = match rec {
+        ServedOk(fd, _) -> fd
+        ReconnectFailed(_) -> -1
+      }
+      let r4 = match rec {
+        ServedOk(_, r) -> r
+        ReconnectFailed(r) -> r
+      }
       let code = finish_child(p, c3)
       let ok = str.eq(ready, "READY -1 0 -1")
         && describe_ok(r1, 91)
@@ -622,6 +630,28 @@ fn case_busy(base) {
       finish_case("busy-reject", ok,
         "r1=" <> json.write(r1) <> " r2=" <> json.write(r2) <> " eof2=" <> bool_str(eof2)
           <> " r3=" <> json.write(r3) <> " r4=" <> json.write(r4) <> " code=" <> str.from_int(code))
+    }
+  }
+}
+
+// 连上、问一句 describe：被服务就带着 fd 和回包回来；被拒（-32000：上一条
+// 会话还没被服务端回收）就关掉、歇 10 ms 再试。tries 用尽带最后一次回包回来。
+type Reconnect { ServedOk(fd, resp)  ReconnectFailed(last) }
+
+fn reconnect_served(sock, id, tries, last) {
+  if tries <= 0 {
+    ReconnectFailed(last)
+  } else {
+    let fd = connect_retry(sock, 500)
+    let _ = send_line(fd, "{\"jsonrpc\":\"2.0\",\"id\":" <> str.from_int(id)
+      <> ",\"method\":\"describe\",\"params\":{}}")
+    let r = json_of(read_line(fd))
+    if describe_ok(r, id) {
+      ServedOk(fd, r)
+    } else {
+      let _ = net.close(fd)
+      let _ = time.sleep(10)
+      reconnect_served(sock, id, tries - 1, r)
     }
   }
 }
@@ -2660,11 +2690,15 @@ fn case_prof_stop_pending(base) {
 // 改锁把任何一行的任何字段弄变了就红。（改前/改后两份原始回包的逐字 diff 与
 // 这份常量的算法同源，见 .pge 报告。）
 //
-// 只掩五个键：它们跟时钟 / RSS / 分配尺寸走，改锁不可能影响，而且同一个构建
-// 连跑两次也不等：
-//   wait_deadline_ms（now + X）、peak_rss_bytes（进程 RSS）、wait_fd（宿主给的
-//   fd 号）、heap_used / heap_used_sum（arena bump 指针 —— 跟着 actor 捕获的串
-//   多长走，连 $WORK 路径长度都能动它）。
+// 只掩「同一个构建换台机器 / 换个时刻跑就不等」的键 —— 改锁不可能影响它们，
+// 而 CI 机器的核数、负载、时钟都和开发机不同（第一版只掩五个键，GitHub runner
+// 的 nworkers 是 3/4 不是开发机的 8，四个 job 一起红）：
+//   nworkers（在线核数）、busy_workers / rq_count（查询瞬间的调度状态）、
+//   wait_deadline_ms / recv_deadline_ms（now + X）、peak_rss_bytes（进程 RSS）、
+//   wait_fd（宿主给的 fd 号）、heap_used / heap_used_sum（arena bump 指针 ——
+//   跟着 actor 捕获的串多长走，连 $WORK 路径长度都能动它）。
+// 不掩的：procs_cap（编译期常量）、active_procs / procs_count / wait_count /
+// mbox_*（夹具摆好的 actor 数与消息数，READY 后静止）—— 这些是契约内容。
 // 数值换成 X，null 保持 null：「键在不在、是不是 null」也是契约的一部分。
 fn val_end(s : String, j : Int) -> Int {
   if j >= str.length(s) {
@@ -2697,8 +2731,9 @@ fn mask_key(s : String, key : String) -> String {
 
 fn canon(resp) -> String {
   let s = json.write(resp)
-  mask_key(mask_key(mask_key(mask_key(mask_key(s, "wait_deadline_ms"),
-    "peak_rss_bytes"), "wait_fd"), "heap_used"), "heap_used_sum")
+  mask_key(mask_key(mask_key(mask_key(mask_key(mask_key(mask_key(mask_key(mask_key(s,
+    "wait_deadline_ms"), "recv_deadline_ms"), "peak_rss_bytes"), "wait_fd"),
+    "heap_used"), "heap_used_sum"), "nworkers"), "busy_workers"), "rq_count")
 }
 
 fn poly_chunk(s : String, i : Int, n : Int, h : Int) -> Int {
@@ -2723,7 +2758,7 @@ fn poly(s : String, off : Int, h : Int) -> Int {
 fn digest(resp, h : Int) -> Int { (h * 1000003 + poly(canon(resp), 0, 7)) % 1000000007 }
 
 // 改前（HEAD = 014a43e）那份规范化文本的哈希。改后必须逐字相等。
-const CANON_GOLDEN = 224446959
+const CANON_GOLDEN = -628817472
 
 fn case_meta_canon(base) {
   match start("meta", base <> "-mc") {
