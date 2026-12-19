@@ -1,0 +1,327 @@
+// test/inspect/fake_server.ta — inspect 客户端的「假对端」（run_inspect_client_tests.sh）。
+//
+//   fake_server.tabc protocol2 <sock>
+//   fake_server.tabc p1 <sock> <n> <arm> <log>
+//
+// protocol2：describe 回 protocol 2 —— 客户端必须拒绝并退出非 0，不猜。
+//
+// p1：protocol 1 的**合成**服务端（不跑调度器，没有真 actor），给客户端那些
+// 只能靠「大输入 / 不守时的对端」验的行为门用：
+//   proc.list     合成 <n> 个 actor，一页 20 行（next_offset 翻页，翻完省略）
+//   prof.status   cpu_armed 当且仅当 <arm> 且 prof.start 过（<arm>=0 就是
+//                 「收了 prof.start 却一直没武装」的那个对端）
+//   prof.start / trace.set  认 params.dir：必须已经是目录（同 lib/inspect.c 的
+//                 stat → -32602），**不替客户端建**
+//   prof.dump / prof.stop  回同形的 dump 对象
+//   trace.groups  没有 sink 时回 -32000 `trace sink not started`
+// 每个请求原样追加到 <log>：断言「客户端到底往线上发了什么」。只接一个连接，
+// 读到 EOF 自己退出。状态是一路传下去的值（Fs），没有全局变量。
+import "tinyactor:lib/bufio"
+import "tinyactor:lib/fs"
+import "tinyactor:lib/json"
+import "tinyactor:lib/list"
+import "tinyactor:lib/net"
+import "tinyactor:lib/os"
+import "tinyactor:lib/result"
+import "tinyactor:lib/str"
+
+// Fs：假服务端的全部状态（一个请求进来算下一个状态）。
+type Fs {
+  Fs(proto : Int, total : Int, arm : Bool, log : String, started : Bool,
+     alloc_bytes : Int, dumps : Int, sink : String)
+}
+
+// ---------------------------------------------------------------- 小工具
+
+fn s_of(v, dflt : String) -> String {
+  if json.is_string(v) {
+    json.string_value(v)
+  } else {
+    dflt
+  }
+}
+
+fn i_of(v, dflt : Int) -> Int {
+  if json.is_int(v) {
+    json.int_value(v)
+  } else {
+    dflt
+  }
+}
+
+fn jf(j, key : String) -> Atom {
+  if json.is_object(j) {
+    json.object_get(j, key)
+  } else {
+    nil
+  }
+}
+
+fn jstr(j, key : String, dflt : String) -> String {
+  s_of(jf(j, key), dflt)
+}
+
+fn jint(j, key : String, dflt : Int) -> Int {
+  i_of(jf(j, key), dflt)
+}
+
+fn bool_s(b : Bool) -> String {
+  if b {
+    "true"
+  } else {
+    "false"
+  }
+}
+
+// write_all：net.write 是单次 write(2)，可能短写，循环补齐（同客户端那份）。
+fn write_all(fd : Int, s : String) -> Int {
+  if str.length(s) == 0 {
+    0
+  } else {
+    match net.write(fd, s) {
+      nil -> write_all(fd, s)
+      n when int?(n) -> if n > 0 {
+        write_all(fd, str.substr(s, n, str.length(s) - n))
+      } else {
+        -1
+      }
+      _ -> -1
+    }
+  }
+}
+
+fn reply(fd : Int, id : String, result : String) -> Nil {
+  let _ = write_all(fd, "{\"jsonrpc\":\"2.0\",\"id\":" <> id <> ",\"result\":" <> result <> "}\n")
+  nil
+}
+
+fn reply_err(fd : Int, id : String, code : Int, msg : String) -> Nil {
+  let _ = write_all(fd, "{\"jsonrpc\":\"2.0\",\"id\":" <> id <> ",\"error\":{\"code\":"
+    <> str.from_int(code) <> ",\"message\":\"" <> msg <> "\"}}\n")
+  nil
+}
+
+fn log_req(st : Fs, line : String) -> Nil {
+  if st.log != "" {
+    let _ = fs.append(st.log, line <> "\n")
+    nil
+  } else {
+    nil
+  }
+}
+
+// ---------------------------------------------------------------- 合成的负载
+
+// page_rows：一页 proc 行（[off, stop)），逗号连接（已含每行前的逗号）。
+fn page_rows(i : Int, stop : Int, acc : String) -> String {
+  if i >= stop {
+    acc
+  } else {
+        page_rows(i + 1, stop, acc <> ",{\"pid\":" <> str.from_int(i)
+      <> ",\"state\":\"wait_recv\",\"name\":\"actor-" <> str.from_int(i)
+      <> "\",\"mbox_count\":0,\"mbox_bytes\":0,\"arena\":4096,\"heap_used\":1024}")
+  }
+}
+
+// proc_page：proc.list 的回包（limit 上限 20 行 —— JSON 解析是 O(n²)，
+// 一页越大越慢；翻页交给 next_offset）。
+fn proc_page(st : Fs, lo : Int, lim : Int) -> String {
+  let cap = if lim > 20 || lim <= 0 { 20 } else { lim }
+  let hi = if lo + cap > st.total { st.total } else { lo + cap }
+  let body = page_rows(lo, hi, "")
+  let rows = if body == "" { "" } else { str.substr(body, 1, str.length(body) - 1) }
+  let more = if hi < st.total {
+    ",\"next_offset\":" <> str.from_int(hi)
+  } else {
+    ""
+  }
+  "{\"procs\":[" <> rows <> "]" <> more <> "}"
+}
+
+// dump_json：prof.dump / prof.stop.last_dump 同形（files + top[<kind>]）。
+fn dump_json(dir : String, kind : String, seq : Int) -> String {
+  let base = dir <> "/prof-" <> str.from_int(seq)
+  "{\"dir\":\"" <> dir <> "\",\"files\":[\"" <> base <> ".json\",\"" <> base
+    <> ".folded\"],\"top\":{\"" <> kind
+    <> "\":[{\"pct\":100.0,\"weight_us\":1234,\"bytes\":4096,\"stack\":\"main;work\"}]}}"
+}
+
+// kind_of：params.kinds 的第一项（缺省 cpu，同服务端）。
+fn kind_of(params) -> String {
+  match jf(params, "kinds") {
+    k when json.is_array(k) -> match list.nth(json.array_items(k), 0) {
+      v when json.is_string(v) -> json.string_value(v)
+      _ -> "cpu"
+    }
+    _ -> "cpu"
+  }
+}
+
+fn trace_json(sink : String, groups : String) -> String {
+  "{\"sink_dir\":\"" <> sink <> "\",\"groups\":" <> groups <> ",\"dropped\":0,\"bytes\":0}"
+}
+
+// ---------------------------------------------------------------- 分发
+
+fn dispatch_req(fd : Int, st : Fs, id : String, method : String, params) -> Fs {
+  if method == "describe" {
+    let _ = reply(fd, id, "{\"protocol\":" <> str.from_int(st.proto)
+      <> ",\"runtime\":\"tinyactor\",\"version\":\"fake\",\"pid\":1,\"workers\":1,"
+      <> "\"commands\":[\"proc.list\",\"prof.status\",\"prof.start\",\"prof.dump\","
+      <> "\"prof.stop\",\"trace.set\",\"trace.groups\",\"trace.status\"]}")
+    st
+  } else if method == "proc.list" {
+    let _ = reply(fd, id, proc_page(st, jint(params, "offset", 0), jint(params, "limit", 20)))
+    st
+  } else if method == "prof.status" {
+    let armed = st.started && st.arm
+    let _ = reply(fd, id, "{\"cpu_armed\":" <> bool_s(armed) <> ",\"alloc_armed\":false"
+      <> ",\"alloc_sample_bytes\":" <> str.from_int(st.alloc_bytes) <> "}")
+    st
+  } else if method == "prof.start" {
+    let dir = jstr(params, "dir", "")
+    if dir == "" {
+      let _ = reply_err(fd, id, -32602, "params.dir must be a non-empty string")
+      st
+    } else {
+      match fs.list_dir(dir) {
+        result.Ok(_) -> {
+          let band = jint(params, "alloc_sample_bytes", 0)
+          let _ = reply(fd, id, "{\"dir\":\"" <> dir <> "\",\"alloc_sample_bytes\":"
+            <> str.from_int(band) <> "}")
+          Fs(st.proto, st.total, st.arm, st.log, true, band, st.dumps, st.sink)
+        }
+        result.Err(_) -> {
+          let _ = reply_err(fd, id, -32602, "params.dir is not a directory")
+          st
+        }
+      }
+    }
+  } else if method == "prof.dump" {
+    let dir = jstr(params, "dir", "")
+    let seq = st.dumps + 1
+    let _ = reply(fd, id, dump_json(dir, kind_of(params), seq))
+    Fs(st.proto, st.total, st.arm, st.log, st.started, st.alloc_bytes, seq, st.sink)
+  } else if method == "prof.stop" {
+    let dir = jstr(params, "dir", "")
+    let seq = st.dumps + 1
+    let _ = reply(fd, id, "{\"stopped\":true,\"last_dump\":" <> dump_json(dir, "cpu", seq) <> "}")
+    Fs(st.proto, st.total, st.arm, st.log, false, st.alloc_bytes, seq, st.sink)
+  } else if method == "trace.set" {
+    let dir = jstr(params, "dir", "")
+    if dir == "" {
+      let _ = reply_err(fd, id, -32602, "params.dir must be a non-empty string")
+      st
+    } else {
+      match fs.list_dir(dir) {
+        result.Ok(_) -> {
+          let _ = reply(fd, id, trace_json(dir, "[]"))
+          Fs(st.proto, st.total, st.arm, st.log, st.started, st.alloc_bytes, st.dumps, dir)
+        }
+        result.Err(_) -> {
+          let _ = reply_err(fd, id, -32602, "params.dir is not a directory")
+          st
+        }
+      }
+    }
+  } else if method == "trace.groups" {
+    if st.sink == "" {
+      let _ = reply_err(fd, id, -32000, "trace sink not started")
+    } else {
+      let _ = reply(fd, id, trace_json(st.sink, json.write(jf(params, "groups"))))
+    }
+    st
+  } else if method == "trace.status" {
+    let _ = reply(fd, id, trace_json(st.sink, "[]"))
+    st
+  } else {
+    let _ = reply_err(fd, id, -32601, "unknown method: " <> method)
+    st
+  }
+}
+
+fn handle(fd : Int, st : Fs, line : String) -> Fs {
+  log_req(st, line)
+  match json.try_parse(line) {
+    result.Ok(req) -> {
+      let id = match jf(req, "id") {
+        v when json.is_int(v) -> str.from_int(json.int_value(v))
+        _ -> "null"
+      }
+      dispatch_req(fd, st, id, jstr(req, "method", ""), jf(req, "params"))
+    }
+    result.Err(_) -> {
+      let _ = reply_err(fd, "null", -32700, "parse error")
+      st
+    }
+  }
+}
+
+// serve_loop：一行请求 → 一行回包。EOF 收场；protocol != 1 时说完就走
+// （这条路上客户端只问 describe，然后自己退出）。
+fn serve_loop(fd : Int, rd : bufio.Reader, st : Fs) -> Int {
+  match bufio.read_line(rd) {
+    result.Ok(step) -> match step {
+      bufio.Step(data, rd2) -> match data {
+        option.Some(line) -> {
+          let st2 = handle(fd, st, line)
+          if st2.proto != 1 {
+            0
+          } else {
+            serve_loop(fd, rd2, st2)
+          }
+        }
+        option.None -> 0
+      }
+    }
+    result.Err(_) -> 0
+  }
+}
+
+fn accept_loop(lfd : Int, st : Fs) -> Int {
+  match net.accept(lfd) {
+    c when int?(c) && c >= 0 -> {
+      let rc = serve_loop(c, bufio.reader_new_fd(c), st)
+      let _ = net.close(c)
+      let _ = net.close(lfd)
+      rc
+    }
+    _ -> accept_loop(lfd, st)
+  }
+}
+
+fn arg_str(args : List(String), i : Int, dflt : String) -> String {
+  match list.nth(args, i) {
+    s when string?(s) -> s
+    _ -> dflt
+  }
+}
+
+fn arg_int(args : List(String), i : Int, dflt : Int) -> Int {
+  match str.parse_int(arg_str(args, i, "")) {
+    result.Ok(n) -> n
+    result.Err(_) -> dflt
+  }
+}
+
+fn main() {
+  let args = os.args()
+  let mode = arg_str(args, 1, "")
+  let sock = arg_str(args, 2, "")
+  let st = if mode == "p1" {
+    Fs(1, arg_int(args, 3, 0), arg_int(args, 4, 0) != 0, arg_str(args, 5, ""),
+      false, 0, 0, "")
+  } else {
+    Fs(2, 0, false, "", false, 0, 0, "")
+  }
+  match net.listen_unix(sock) {
+    lfd when int?(lfd) && lfd >= 0 -> {
+      print("READY")
+      accept_loop(lfd, st)
+    }
+    _ -> {
+      print("FAKE-BIND-FAIL")
+      1
+    }
+  }
+}

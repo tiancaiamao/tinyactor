@@ -1,0 +1,7 @@
+// 负例：proc_stack(pid) 的 pid 必须是 Int；传 String 必须在编译期被类型检查拒绝。
+import "tinyactor:lib/inspect"
+
+fn main() {
+  let _ = inspect.proc_stack("x")
+  0
+}

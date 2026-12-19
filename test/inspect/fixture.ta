@@ -1,0 +1,1394 @@
+// test/inspect/fixture.ta — 内省服务（inspect 懒 dylib）服务端夹具。
+//
+// 用法: tavm -q fixture.tabc <mode> <sockpath>
+//   serve: 先拿超长 sun_path 调 serve_unix（入口即拒 -> -1），再对同一路径
+//          调两次 serve_unix（0 / -1：已有服务不替换），打印
+//          `READY <rlong> <r1> <r2>`；
+//   serve-fail: 先拿父目录不存在的路径调 serve_unix（bind 必失败 -> -1，
+//          同步回值、不占服务槽），再对能成的路径调一次（-> 0），打印
+//          `READY <rb> <r1>`；
+//   fd:    net.listen_unix(sockpath <> ".listen") 打印 `READY <lfd>`，
+//          accept 到一条连接后交给 inspect.serve(fd) 接管（该 fd 是
+//          net.accept 给的非阻塞 fd，serve 必须改回阻塞），打印
+//          `SERVING <r>`。
+// 除 names 外，之后都从 stdin 逐行收命令（driver 经 process.stdin_w 写）：
+//   stop -> inspect.stop() 打印 `STOPPED <r>` 后结束；
+//   exit -> 不调 stop 直接让 main 返回（验证收场钩子：服务线程 join、
+//           socket 文件被清、进程退出码 0）。
+//
+// P1-T2 的四个元数据场景：
+//   meta  <sock>  三种状态（wait_recv / wait_io / running）+ 名字 + watchers
+//                 超 32 条 + 一个会崩的 actor；打 `READY <cfd>`
+//   many  <sock>  130 个 parked actor，给分页用；打 `READY`
+//   names <sock>  TA 原语断言（名字覆盖/截断/无此 pid/死后消失、procs 分页），
+//                 跑完打一行 NAMES-OK / NAMES-BAD，不连 socket
+//   stuck <sock>  1 个持锁 actor + 64 个卡在 flock 里的 actor（冻住整个 worker
+//                 池），验证调度器被卡死时 inspect 仍答得出来；打 `READY`
+//
+// P1-T2b 的栈场景：
+//   stack <sock>       链式 parked / 选择性接收 / 深递归 / WAIT_IO / 死循环 /
+//                      ccall 卡住 六种现场；打 `READY <cfd>`
+//   stack-dead <sock>  main 崩死（1/0；只有崩死走 proc_die 批量标 DEAD 那段，正常
+//                      返回只置 entry_done）后 parked actor 栈仍可读（场景 9）
+//   churn <sock>       24 个不停 park / 超时唤醒的 actor（并发 churn 压测）
+//
+// P2-T5 的 profiler 场景：
+//   prof <sock>   命令环 `spin <ms>` / `alloc <n>` / `stop`（运行期 prof.start
+//                 武装起来之后的两种采样现场）；打 `READY`
+//
+// P3-T7c 的客户端验收现场（§5.9 例 5 / §6-25 / §6-27）：
+//   leak <sock>   两个 actor 持续收消息（喂消息的泵 4 条 / 2 ms）：一个每轮
+//                 append 进列表（活集涨）、一个每轮丢（活集不动）；打
+//                 `READY <growpid> <droppid>`
+//   allocbig <sock> 命令环 `big <n>`（每轮 1 MiB、共 n MiB）/ `small <n>`
+//                 （每轮 4 KiB 就丢、n 轮）/ `stop`；打 `READY`
+
+
+import "tinyactor:lib/file"
+import "tinyactor:lib/inspect"
+import "tinyactor:lib/list"
+import "tinyactor:lib/net"
+import "tinyactor:lib/os"
+import "tinyactor:lib/str"
+import "tinyactor:lib/time"
+
+fn arg_at(args, i) {
+  match list.nth(args, i) {
+    s when string?(s) -> s
+    _ -> ""
+  }
+}
+
+fn repeat(s, n) {
+  if n <= 0 {
+    ""
+  } else {
+    s <> repeat(s, n - 1)
+  }
+}
+
+fn bool_str(b) {
+  if b {
+    "1"
+  } else {
+    "0"
+  }
+}
+
+// 读一条 stdin 命令（到 '\n' 为止）；nil 是 actor 挂起信号，重试。
+fn read_line(acc) {
+  match os.stdin_read(64) {
+    s when string?(s) -> {
+      let next = acc <> s
+      if str.index_of(next, "\n") >= 0 { next } else { read_line(next) }
+    }
+    'eof -> acc
+    _ -> read_line(acc)
+  }
+}
+
+fn accept_retry(lfd, tries) {
+  if tries <= 0 {
+    -1
+  } else {
+    match net.accept(lfd) {
+      c when int?(c) && c >= 0 -> c
+      _ -> {
+        let _ = time.sleep(10)
+        accept_retry(lfd, tries - 1)
+      }
+    }
+  }
+}
+
+fn command_loop() {
+  let cmd = str.trim(read_line(""))
+  if cmd == "stop" {
+    let r = inspect.stop()
+    print("STOPPED " <> str.from_int(r))
+  } else if cmd == "exit" || cmd == "" {
+    0
+  } else {
+    command_loop()
+  }
+}
+
+// stack-dead 专用握手：驱动连上 socket 才发 go。main 收到 go 之前不去死，
+// 免得 READY 之后、客户端 connect 之前就走到收场（那时 proc.list / proc.stack
+// 全回空，看起来像栈没采集到，其实是服务端已经不在了）。stdin 关掉也放行，
+// 不留一个没人叫醒的 actor。
+fn wait_dead_go() {
+  let cmd = str.trim(read_line(""))
+  if cmd == "go" || cmd == "" {
+    0
+  } else {
+    wait_dead_go()
+  }
+}
+
+fn run_serve(sock) {
+  let rlong = inspect.serve_unix(sock <> repeat("/x", 64))
+  let r1 = inspect.serve_unix(sock)
+  let r2 = inspect.serve_unix(sock)
+  print("READY " <> str.from_int(rlong) <> " " <> str.from_int(r1) <> " " <> str.from_int(r2))
+}
+
+// 场景 24（P3-1）：serve_unix 的失败必须同步说真话。`.nodir/s` 长度合法但
+// bind 必失败（父目录不存在）：第一次回 -1，且不许占住 per-VM 的服务槽 ——
+// 紧接着对能成的路径再调一次必须 0（旧码是线程里 bind，第一次假成功 0、
+// 服务状态卡死，第二次永远 -1）。
+fn run_serve_fail(sock) {
+  let rb = inspect.serve_unix(sock <> ".nodir/s")
+  let r1 = inspect.serve_unix(sock)
+  print("READY " <> str.from_int(rb) <> " " <> str.from_int(r1))
+}
+
+fn run_fd(sock) {
+  let lpath = sock <> ".listen"
+  let lfd = match net.listen_unix(lpath) {
+    fd when int?(fd) && fd >= 0 -> fd
+    _ -> -1
+  }
+  print("READY " <> str.from_int(lfd))
+  if lfd >= 0 {
+    let c = accept_retry(lfd, 1000)
+    if c >= 0 {
+      let r = inspect.serve(c)
+      print("SERVING " <> str.from_int(r))
+    }
+  }
+}
+
+// ---------------- P1-T2 元数据场景 ----------------
+
+fn pid_at(ps, i) {
+  match list.nth(ps, i) {
+    n when int?(n) -> n
+    _ -> -1
+  }
+}
+
+// 单个 alist 值（inspect.proc_info 回的是 (key . value) 格子列表，同
+// str.pairs）：格子只能用 car/cdr 拆（TA 没有 Pair 类型）。
+fn alist_get(al, key) {
+  match al {
+    cons(cell, rest) ->
+      if str.eq(car(cell), key) { cdr(cell) } else { alist_get(rest, key) }
+    _ -> nil
+  }
+}
+
+// 取字符串字段：类型不符回哨兵（不触发 str.eq 的 checked_payload abort）。
+fn field_str(al, key) {
+  match alist_get(al, key) {
+    s when string?(s) -> s
+    _ -> "<nonstr>"
+  }
+}
+
+fn head_is_zero(ps) {
+  match ps {
+    cons(h, _) ->
+      match h {
+        n when int?(n) -> n == 0
+        _ -> false
+      }
+    _ -> false
+  }
+}
+
+fn sym_running(v) {
+  match v {
+    'running -> true
+    _ -> false
+  }
+}
+
+fn sym_wait_recv(v) {
+  match v {
+    'wait_recv -> true
+    _ -> false
+  }
+}
+
+// 列表头当字符串取：空表/类型不符回哨兵（不触发 checked_payload abort）。
+fn head_str(ps) {
+  match ps {
+    cons(h, _) ->
+      match h {
+        s when string?(s) -> s
+        _ -> "<nonstr>"
+      }
+    _ -> "<none>"
+  }
+}
+
+fn drain_forever() {
+  let _ = recv()
+  drain_forever()
+}
+
+fn park_forever() {
+  let _ = recv()
+  park_forever()
+}
+
+// 带 deadline 的读：fd 上没有数据就挂 WAIT_IO（wait_fd = fd）。
+fn wait_io_forever(fd) {
+  let _ = net.read_timeout(fd, 16, 600000)
+  wait_io_forever(fd)
+}
+
+fn crash_on_go() {
+  match recv() {
+    'go -> 1 / 0
+    _ -> 0
+  }
+}
+
+// 拿住锁之后把 h 一路带在栈上（在手里才不会被 GC 掉 → fd 不关 → 锁不放）。
+fn hold_forever(h) {
+  let _ = recv()
+  hold_forever(h)
+}
+
+// 等某个 pid 的槽真的被清掉（崩死的 actor 不在 proc_info 里了）。
+fn wait_proc_gone(pid) {
+  match inspect.proc_info(pid) {
+    nil -> 0
+    _ -> {
+      let _ = time.sleep(10)
+      wait_proc_gone(pid)
+    }
+  }
+}
+
+// 抢锁 + 握手：'locked 让 main 知道锁已经在手，之后的对手必然卡在 flock 里。
+fn hold_lock_then(path, me) {
+  let h = file.try_lock(path)
+  if null?(h) {
+    send(me, 'nolock)
+    0
+  } else {
+    send(me, 'locked)
+    hold_forever(h)
+  }
+}
+
+// 抢不到锁就卡在 ccall 里（state 一直是 running，claim 在 worker 手里）。
+fn lock_blocker(path) {
+  let _ = file.lock(path)
+  park_forever()
+}
+
+fn spawn_parked(n) {
+  if n <= 0 {
+    0
+  } else {
+    let _ = spawn(fn { drain_forever() })
+    spawn_parked(n - 1)
+  }
+}
+
+fn spawn_blockers(path, n) {
+  if n <= 0 {
+    0
+  } else {
+    let _ = spawn(fn { lock_blocker(path) })
+    spawn_blockers(path, n - 1)
+  }
+}
+
+// 同一个 actor 上重复 monitor（watcher 不去重）→ 用来撞 32 条的上限。
+fn add_watchers(pid, n) {
+  if n <= 0 {
+    0
+  } else {
+    let _ = monitor(pid)
+    add_watchers(pid, n - 1)
+  }
+}
+
+fn run_meta(sock) {
+  let lockpath = sock <> ".lock"
+  let wpath = sock <> ".w"
+  // 没人 accept 的监听 socket：connect 完不发数据，read_timeout 就挂 WAIT_IO。
+  let lfd = match net.listen_unix(wpath) {
+    fd when int?(fd) && fd >= 0 -> fd
+    _ -> -1
+  }
+  let cfd = match net.connect_unix(wpath) {
+    fd when int?(fd) && fd >= 0 -> fd
+    _ -> -1
+  }
+  let me = self()
+  // 槽位 = spawn 顺序：1 recvr / 2 waiter / 3 holder / 4 stuck / 5 crashy。
+  let recvr = spawn(fn { drain_forever() })
+  let _waiter = spawn(fn { wait_io_forever(cfd) })
+  let _holder = spawn(fn { hold_lock_then(lockpath, me) })
+  if lfd < 0 {
+    print("READY -1")
+  } else {
+    match recv() {
+      'locked -> {
+        let stuck = spawn(fn { lock_blocker(lockpath) })
+        let crashy = spawn(fn { crash_on_go() })
+        let ps = inspect.procs(0, 60)
+        let _ = inspect.name(0, "meta-main")
+        let _ = inspect.name(pid_at(ps, 1), "recvr")
+        let _ = inspect.name(pid_at(ps, 2), "waiter")
+        // 3 号（持锁的 holder）故意不起名：proc.info / proc.list 的 name 都该是 null。
+        let _ = inspect.name(pid_at(ps, 4), "stuck")
+        let _ = inspect.name(pid_at(ps, 5), "crashy")
+        // 40 个 watcher 挂在 recvr 上 → 响应里只出 32 条 + truncated。
+        let _ = add_watchers(recvr, 40)
+        // 卡在 ccall 里的 actor 收得到消息（mbox_count=3 / mbox_bytes>0）。
+        let _ = send(stuck, 1)
+        let _ = send(stuck, 2)
+        let _ = send(stuck, 3)
+        // 元数据面本身就要答得出来：serve_unix 先起。
+        let _ = inspect.serve_unix(sock)
+        // 让 crashy 崩：报告落 stderr（driver 的日志里能 grep 到名字）。然后等它
+        // 真的死透（槽清空）再打 READY，后面 proc.list 的行数与行位才确定。
+        let _ = send(crashy, 'go)
+        let _ = wait_proc_gone(pid_at(ps, 5))
+        print("READY " <> str.from_int(cfd))
+      }
+      _ -> print("READY -1")
+    }
+  }
+}
+
+fn run_many(sock) {
+  spawn_parked(130)
+  let _ = inspect.serve_unix(sock)
+  print("READY")
+}
+
+fn run_stuck(sock) {
+  let lockpath = sock <> ".lock"
+  let me = self()
+  let _holder = spawn(fn { hold_lock_then(lockpath, me) })
+  match recv() {
+    'locked -> {
+      // 先把 inspect 服务起好；随后 64 个 flock blocker 冻住整个 worker 池，
+      // 服务线程仍要答得出来（它不在调度器池里）。
+      let _ = inspect.serve_unix(sock)
+      print("READY")
+      // 64 = TA_MAX_WORKERS：无论宿主给几个 worker，池子都会被 flock 冻住。
+      spawn_blockers(lockpath, 64)
+      park_forever()
+    }
+    _ -> print("READY")
+  }
+}
+
+// ---- TA 原语断言（names 模式）----
+
+fn names_child() {
+  let _ = recv()
+  0
+}
+
+fn run_names() {
+  let tup = spawn_monitor(fn { names_child() })
+  let child_pid = tuple-ref(tup, 0)
+  let cpid = pid_at(inspect.procs(0, 20), 1)
+  let pid0 = alist_get(inspect.proc_info(0), "pid")
+  let self_running = sym_running(alist_get(inspect.proc_info(0), "state"))
+  let r1 = inspect.name(cpid, "alpha")
+  let n1 = field_str(inspect.proc_info(cpid), "name")
+  let r2 = inspect.name(cpid, "beta")
+  let n2 = field_str(inspect.proc_info(cpid), "name")
+  let r3 = inspect.name(cpid, repeat("z", 40))
+  let l3 = str.length(field_str(inspect.proc_info(cpid), "name"))
+  let r4 = inspect.name(999, "ghost")
+  let r5 = inspect.name(-1, "ghost")
+  let r6 = inspect.name(0, "ta-main")
+  let n6 = field_str(inspect.proc_info(0), "name")
+  let paged = head_is_zero(inspect.procs(0, 1)) && null?(inspect.procs(500000, 5))
+  let no_such = null?(inspect.proc_info(999))
+  // P1-T2b：单 actor 栈原语（alist：exact / depth / truncated / state /
+  // frames）。等 names_child 真的挂到 recv 上（WAIT_RECV）才走得到栈。
+  let _ = wait_parked(cpid, 400)
+  let st = inspect.proc_stack(cpid)
+  let st_exact = match alist_get(st, "exact") {
+    true -> true
+    _ -> false
+  }
+  let st_trunc = match alist_get(st, "truncated") {
+    false -> true
+    _ -> false
+  }
+  let st_state = sym_wait_recv(alist_get(st, "state"))
+  let st_depth = alist_get(st, "depth")
+  let st_top = head_str(alist_get(st, "frames"))
+  // 无此 pid（空槽）→ nil，不是错误。
+  let st_missing = null?(inspect.proc_stack(999))
+  let _ = send(child_pid, 'bye)
+  let _ = recv()
+  let gone = null?(inspect.proc_info(cpid))
+  let r7 = inspect.name(cpid, "post-mortem")
+  let ok = r1 == 0
+    && str.eq(n1, "alpha")
+    && r2 == 0
+    && str.eq(n2, "beta")
+    && r3 == 0
+    && l3 == 32
+    && r4 == -1
+    && r5 == -1
+    && r6 == 0
+    && str.eq(n6, "ta-main")
+    && int?(pid0)
+    && self_running
+    && paged
+    && no_such
+    && gone
+    && r7 == -1
+    && st_exact && st_trunc && st_state && st_depth == 1
+    && str.eq(st_top, "names_child") && st_missing
+  if ok {
+    print("NAMES-OK")
+  } else {
+    print("NAMES-BAD r1=" <> str.from_int(r1) <> " n1=" <> n1
+      <> " r2=" <> str.from_int(r2) <> " n2=" <> n2
+      <> " r3=" <> str.from_int(r3) <> " l3=" <> str.from_int(l3)
+      <> " r4=" <> str.from_int(r4) <> " r5=" <> str.from_int(r5)
+      <> " r6=" <> str.from_int(r6) <> " n6=" <> n6
+      <> " self_running=" <> bool_str(self_running) <> " paged=" <> bool_str(paged)
+      <> " no_such=" <> bool_str(no_such) <> " gone=" <> bool_str(gone)
+      <> " r7=" <> str.from_int(r7))
+  }
+  0
+}
+
+// ---------------- P1-T2b 栈场景 ----------------
+
+fn park_leaf() {
+  let _ = recv()
+  0
+}
+
+// 非尾调用：调用者的帧要留着（尾调用会被复用掉，帧序就少一层）。
+fn stack_mid() {
+  1 + park_leaf()
+}
+
+// 非尾递归撑栈深：每层留一个帧，n = 80 用来撞 64 帧上限。
+fn deep_park(n) {
+  if n <= 0 {
+    let _ = recv()
+    0
+  } else {
+    1 + deep_park(n - 1)
+  }
+}
+
+// 选择性接收：邮箱里的 'other 不匹配、留在邮箱里不取，actor 仍挂在 WAIT_RECV。
+fn select_loop() {
+  let _ = receive {
+    'wake -> 0
+  }
+  select_loop()
+}
+
+fn spin_forever() {
+  spin_forever()
+}
+
+fn wait_parked(pid, tries) {
+  if tries <= 0 {
+    0
+  } else {
+    match alist_get(inspect.proc_info(pid), "state") {
+      'wait_recv -> 0
+      _ -> {
+        let _ = time.sleep(5)
+        wait_parked(pid, tries - 1)
+      }
+    }
+  }
+}
+
+// 等「parked 且邮箱里正好 want 条」：选择性接收的 actor 要先真的跑到 recv 才挂上。
+fn wait_mbox(pid, want, tries) {
+  if tries <= 0 {
+    0
+  } else {
+    let info = inspect.proc_info(pid)
+    match alist_get(info, "state") {
+      'wait_recv when alist_get(info, "mbox_count") == want -> 0
+      _ -> {
+        let _ = time.sleep(5)
+        wait_mbox(pid, want, tries - 1)
+      }
+    }
+  }
+}
+
+// 等 actor 卡进 ccall（claimed:true，停在 flock 里）：RUNNING 现场要真实。
+fn wait_claimed(pid, tries) {
+  if tries <= 0 {
+    0
+  } else {
+    let info = inspect.proc_info(pid)
+    match alist_get(info, "claimed") {
+      true -> 0
+      _ -> {
+        let _ = time.sleep(5)
+        wait_claimed(pid, tries - 1)
+      }
+    }
+  }
+}
+
+// 槽位 = spawn 顺序：1 链式 / 2 选择性接收 / 3 深递归 / 4 WAIT_IO /
+// 5 死循环 / 6 持锁 holder / 7 ccall 卡住的 blocker。
+fn run_stack(sock) {
+  let lockpath = sock <> ".lock"
+  let wpath = sock <> ".w"
+  let lfd = match net.listen_unix(wpath) {
+    fd when int?(fd) && fd >= 0 -> fd
+    _ -> -1
+  }
+  let cfd = match net.connect_unix(wpath) {
+    fd when int?(fd) && fd >= 0 -> fd
+    _ -> -1
+  }
+  let me = self()
+  let sel = spawn(fn { 1 + select_loop() })
+  let _ = spawn(fn { 1 + stack_mid() })
+  let _ = spawn(fn { 1 + deep_park(80) })
+  let _ = spawn(fn { wait_io_forever(cfd) })
+  let _ = spawn(fn { spin_forever() })
+  let _holder = spawn(fn { hold_lock_then(lockpath, me) })
+  if lfd < 0 {
+    print("READY -1")
+  } else {
+    match recv() {
+      'locked -> {
+        let _ = spawn(fn { lock_blocker(lockpath) })
+        let ps = inspect.procs(0, 60)
+        let _ = inspect.name(pid_at(ps, 1), "select")
+        let _ = inspect.name(pid_at(ps, 2), "chain")
+        let _ = inspect.name(pid_at(ps, 3), "deep")
+        let _ = inspect.name(pid_at(ps, 4), "waiter")
+        let _ = inspect.name(pid_at(ps, 5), "spin")
+        let _ = inspect.name(pid_at(ps, 7), "stuck")
+        // 不匹配的消息：select 会扫过它、不取、重新挂起（mbox 非空 + WAIT_RECV）。
+        let _ = send(sel, 'other)
+        // READY 之前把六种现场都等到位：驱动拿到 READY 就不用跟调度竞速。
+        let _ = wait_mbox(pid_at(ps, 1), 1, 400)
+        let _ = wait_parked(pid_at(ps, 2), 400)
+        let _ = wait_parked(pid_at(ps, 3), 400)
+        let _ = wait_claimed(pid_at(ps, 7), 400)
+        let _ = inspect.serve_unix(sock)
+        print("READY " <> str.from_int(cfd))
+      }
+      _ -> print("READY -1")
+    }
+  }
+}
+
+// 场景 9：main 崩死 → proc_die 在 procs_lock 下把 WAIT_RECV 的 actor 批量标
+// DEAD（不拿 mbox_lock、不清槽、不释放 mem）⇒ 槽还在、栈还读得到。
+// 只靠 main 死还不够：worker 一旦空转就会按「entry 没了 → vm_request_stop」
+// 收场（scheduler.c:1375），那以后除 describe 都回 -32002。所以先备 64 个
+// flock blocker（同 stuck 模式）：main 死时 runq 里还压着它们，每个 worker
+// （含 main 那条）都会抓到一个卡进 ccall ⇒ 没人走到收场分支，vm->stop 保持 0，
+// 服务线程照答 proc.list / proc.stack / vm.dump。
+fn run_stack_dead(sock) {
+  let lockpath = sock <> ".lock"
+  let _ = inspect.serve_unix(sock)
+  let _ = spawn(fn { 1 + stack_mid() })
+  let _ = spawn(fn { 1 + deep_park(80) })
+  let ps = inspect.procs(0, 60)
+  let _ = inspect.name(pid_at(ps, 1), "dchain")
+  let _ = inspect.name(pid_at(ps, 2), "ddeep")
+  let _ = wait_parked(pid_at(ps, 1), 400)
+  let _ = wait_parked(pid_at(ps, 2), 400)
+  let me = self()
+  let _holder = spawn(fn { hold_lock_then(lockpath, me) })
+  match recv() {
+    'locked -> {
+      print("READY")
+      wait_dead_go()
+      // 同一片里 spawn 完 64 个 blocker 立刻崩：不等预算耗尽，blocker 已在
+      // runq 里，任何 worker 都不会看到空 runq（→ 不会走到收场分支）。
+      spawn_blockers(lockpath, 64)
+      1 / 0
+    }
+    _ -> {
+      print("READY")
+      wait_dead_go()
+    }
+  }
+}
+
+// 并发 churn：每个 actor 挂 1ms → 超时唤醒 → 再挂。proc.stack / vm.dump 与
+// 「挂起 ↔ 唤醒」的翻转抢同一个窗口。
+fn churn_loop() {
+  let _ = recv_after(1)
+  churn_loop()
+}
+
+fn spawn_churn(n) {
+  if n <= 0 {
+    0
+  } else {
+    let _ = spawn(fn { churn_loop() })
+    spawn_churn(n - 1)
+  }
+}
+
+// spawn 回 Pid、inspect.name 要 Int：名字按槽下标（= spawn 顺序）补打。
+fn name_churn(n) {
+  if n <= 0 {
+    0
+  } else {
+    let ps = inspect.procs(0, 60)
+    let _ = inspect.name(pid_at(ps, n), "churn" <> str.from_int(n))
+    name_churn(n - 1)
+  }
+}
+
+fn run_churn(sock) {
+  let _ = inspect.serve_unix(sock)
+  spawn_churn(24)
+  name_churn(24)
+  print("READY")
+}
+
+// ---------------- P1-T3 内存账 / 堆直方图场景 ----------------
+
+// 100k 个 pair：尾递归累加，每轮只多一个 pair 对象（正文只有 cons 那 24 B），
+// 中间不产生别的垃圾 —— 这样 heap_used 的增量就是 pair 的字节数。
+fn build_pairs(n, acc) {
+  if n <= 0 {
+    acc
+  } else {
+    build_pairs(n - 1, cons(n, acc))
+  }
+}
+
+// keeper 的三段状态，靠 recv 的命令推进（命令是符号：立即值，弹出不占堆）：
+// 空手 parked → 攥着 100k pair → 再攥着 40 KB string。acc / text 一直占着
+// 参数位：只有活在栈上的东西才算 live（掉出去就成了垃圾，堆就不止这几类了）。
+fn heap_keeper(prefix, acc, text) {
+  match recv() {
+    'pairs -> heap_keeper(prefix, build_pairs(100000, acc), text)
+    'string -> heap_keeper(prefix, acc, str.pad_end(prefix, 40960, 'x'))
+    _ -> heap_keeper(prefix, acc, text)
+  }
+}
+
+// 40960 字节的正文 = prefix + 'x' 补齐；heap_preview 的前 44 字节就是
+// 「prefix 按可打印 ASCII 过一遍」再补 'x'（驱动照这个串逐字比对 preview）。
+fn preview_bytes(s, i, n, acc) {
+  if i >= n {
+    acc
+  } else {
+    let c = str.char_at(s, i)
+    let one = if c >= 32 && c < 127 { str.substr(s, i, 1) } else { "." }
+    preview_bytes(s, i + 1, n, acc <> one)
+  }
+}
+
+fn expected_preview(prefix) {
+  preview_bytes(prefix, 0, str.length(prefix), "") <> repeat("x", 44 - str.length(prefix))
+}
+
+// parked 且 heap_used 越过 prev（= 这一段真的建完了）→ 报新的 heap_used。
+fn wait_used(pid, prev, tries) {
+  if tries <= 0 {
+    -1
+  } else {
+    let info = inspect.proc_info(pid)
+    match alist_get(info, "heap_used") {
+      u when int?(u) && u > prev && sym_wait_recv(alist_get(info, "state")) -> u
+      _ -> {
+        let _ = time.sleep(5)
+        wait_used(pid, prev, tries - 1)
+      }
+    }
+  }
+}
+
+// 三条命令推进 keeper 的三段状态；每段结束把新的 heap_used 打给驱动
+// （驱动拿它算「这一段涨了多少字节」的期望，不写死对象大小）。
+fn heap_cmd_loop(keeper, kpid, prefix, prev) {
+  let cmd = str.trim(read_line(""))
+  if cmd == "pairs" {
+    let _ = send(keeper, 'pairs)
+    let h1 = wait_used(kpid, prev, 400)
+    print("STEP1 " <> str.from_int(h1))
+    heap_cmd_loop(keeper, kpid, prefix, h1)
+  } else if cmd == "string" {
+    let _ = send(keeper, 'string)
+    let h2 = wait_used(kpid, prev, 400)
+    print("STEP2 " <> str.from_int(h2))
+    heap_cmd_loop(keeper, kpid, prefix, h2)
+  } else if cmd == "stop" {
+    let r = inspect.stop()
+    print("STOPPED " <> str.from_int(r))
+  } else {
+    0
+  }
+}
+
+// 场景 21/22 + heap.stats / vm.stats 的现场：
+//   槽 1 keeper   parked 攒堆（WAIT_RECV，pin 得住）
+//   槽 2 small    空手 parked（arena 小，top 里排在 keeper 后面）
+//   槽 3 spin     死循环（RUNNING：arena/heap_used 永远 null，邮箱里有信）
+//   槽 4 spin2    同上，但只有 1 封信（pid 比 spin 大、mbox_bytes 比 spin 小）
+// READY 行：`<kpid> <spid> <rpid> <h0> <preview> <s2pid> <s2mbox>`（后两项是给
+// null 段子键用的自报值）。
+// 前缀故意塞 "、\、换行、制表、控制字节、非 ASCII —— preview 必须仍是
+// 一行合法 JSON。
+fn run_heap(sock) {
+  let _ = inspect.serve_unix(sock)
+  let prefix = "a\"b\\c\nd\te\xff\xfe\x01"
+  let keeper = spawn(fn { 1 + heap_keeper(prefix, nil, "") })
+  let _small = spawn(fn { 1 + drain_forever() })
+  let spin = spawn(fn { 1 + spin_forever() })
+  // 槽 4：第二个 RUNNING actor，邮箱里只留 1 封信 —— pid 比 spin 大、mbox_bytes
+  // 比 spin 小。null 段的「按 mbox_bytes 降序」与「按 pid 降序」在这两行上分岔，
+  // 少了它，子键写成 pid 也照样排出同一个榜。
+  let spin2 = spawn(fn { 1 + spin_forever() })
+  let ps = inspect.procs(0, 60)
+  let kpid = pid_at(ps, 1)
+  let spid = pid_at(ps, 2)
+  let rpid = pid_at(ps, 3)
+  let s2pid = pid_at(ps, 4)
+  let _ = inspect.name(kpid, "keeper")
+  let _ = inspect.name(spid, "small")
+  let _ = inspect.name(rpid, "spin")
+  let _ = inspect.name(s2pid, "spin2")
+  // spin 从不 recv：三封信攒在邮箱里（mbox_bytes > 0、arena 永远 null）。
+  let _ = send(spin, 1)
+  let _ = send(spin, 2)
+  let _ = send(spin, 3)
+  let _ = send(spin2, 1)
+  let s2mbox = match alist_get(inspect.proc_info(s2pid), "mbox_bytes") {
+    b when int?(b) -> b
+    _ -> -1
+  }
+  let _ = wait_parked(kpid, 400)
+  let h0 = match alist_get(inspect.proc_info(kpid), "heap_used") {
+    u when int?(u) -> u
+    _ -> -1
+  }
+  print("READY " <> str.from_int(kpid) <> " " <> str.from_int(spid) <> " "
+    <> str.from_int(rpid) <> " " <> str.from_int(h0) <> " " <> expected_preview(prefix)
+    <> " " <> str.from_int(s2pid) <> " " <> str.from_int(s2mbox))
+  heap_cmd_loop(keeper, kpid, prefix, h0)
+}
+
+// 场景 24：210k 个小对象（> 200k 对象预算，5 MB 出头，离 8 MiB 字节预算还远）
+// —— 预算必须先撞对象数那一条。
+fn run_heapbig(sock) {
+  let _ = inspect.serve_unix(sock)
+  let _big = spawn(fn { 1 + heap_keeper("x", build_pairs(210000, nil), "") })
+  let ps = inspect.procs(0, 60)
+  let bpid = pid_at(ps, 1)
+  let _ = inspect.name(bpid, "bigkeeper")
+  let _ = wait_parked(bpid, 600)
+  print("READY " <> str.from_int(bpid))
+}
+
+// ---------------- P1-T3 TA 侧原语正例（stats / heap_stats / heap_objects）----
+// 不起服务、不连 socket：只看三个原语回出来的 alist 形状与边界（字段与
+// JSON 侧同名同值，形状见 lib/inspect.ta 的注释）。
+// 攥着一个 string + 一个 pair 挂在 recv 上：堆里至少有 string/pair/clos 三类，
+// by_type 与 top 才有东西可查（空手 parked 的 actor 可能一个对象都没有）。
+fn stats_child(text, acc) {
+  let _ = recv()
+  stats_child(text, acc)
+}
+
+fn int_at(al, key) -> Bool {
+  match alist_get(al, key) {
+    n when int?(n) -> true
+    _ -> false
+  }
+}
+
+fn positive_at(al, key) -> Bool {
+  match alist_get(al, key) {
+    n when int?(n) && n > 0 -> true
+    _ -> false
+  }
+}
+
+fn bool_at(al, key, want) -> Bool {
+  match alist_get(al, key) {
+    b when bool?(b) -> b == want
+    _ -> false
+  }
+}
+
+// by_type / top 的首项：两者都是 alist 格子，type 那格是符号（六个别名原样
+// 来自 heap_type_name），不是字符串；by_type 给 objs/bytes/avg，top 给
+// size/offset/preview。
+fn by_type_ok(rows) -> Bool {
+  match rows {
+    cons(row, _) ->
+      symbol?(alist_get(row, "type")) && int_at(row, "objs") && int_at(row, "bytes")
+        && positive_at(row, "avg")
+    _ -> false
+  }
+}
+
+fn top_row_ok(rows) -> Bool {
+  match rows {
+    cons(row, _) ->
+      symbol?(alist_get(row, "type")) && positive_at(row, "size") && int_at(row, "offset")
+    _ -> false
+  }
+}
+
+fn run_stats() {
+  let child = spawn(fn { 1 + stats_child(str.pad_end("s", 100, 'y'), cons(1, nil)) })
+  let cpid = pid_at(inspect.procs(0, 20), 1)
+  let _ = wait_parked(cpid, 400)
+  let vs = inspect.stats()
+  let hs = inspect.heap_stats()
+  let self_obj = inspect.heap_objects(0, 4)
+  let child_obj = inspect.heap_objects(cpid, 2)
+  let missing = inspect.heap_objects(999, 4)
+  let vs_ok = positive_at(vs, "active_procs") && int_at(vs, "procs_count")
+    && positive_at(vs, "procs_cap") && int_at(vs, "busy_workers")
+    && positive_at(vs, "nworkers") && int_at(vs, "rq_count") && int_at(vs, "wait_count")
+    && int_at(vs, "mbox_bytes_total")
+  // 同一个累加函数：两个原语的 mbox_bytes_total 必须相等。
+  let same_mbox = alist_get(vs, "mbox_bytes_total") == alist_get(hs, "mbox_bytes_total")
+  let hs_ok = positive_at(hs, "peak_rss_bytes") && int_at(hs, "arena_sum")
+    && int_at(hs, "heap_used_sum") && int_at(hs, "mbox_bytes_total")
+    && positive_at(hs, "actors_total")
+  // 自己（RUNNING）：pin 不住 ⇒ exact false + 空表；子 actor（WAIT_RECV）：
+  // exact true + 非空 by_type + top 里那条 pid 对得上。
+  let self_ok = bool_at(self_obj, "exact", false) && null?(alist_get(self_obj, "by_type"))
+    && null?(alist_get(self_obj, "top")) && int_at(self_obj, "total_objs")
+    && bool_at(self_obj, "truncated", false) && alist_get(self_obj, "pid") == 0
+  let child_ok = bool_at(child_obj, "exact", true) && by_type_ok(alist_get(child_obj, "by_type"))
+    && top_row_ok(alist_get(child_obj, "top")) && positive_at(child_obj, "total_objs")
+    && positive_at(child_obj, "total_bytes") && bool_at(child_obj, "truncated", false)
+    && alist_get(child_obj, "pid") == cpid
+  let ok = vs_ok && same_mbox && hs_ok && self_ok && child_ok && null?(missing)
+  if ok {
+    print("STATS-OK")
+  } else {
+    print("STATS-BAD vs=" <> bool_str(vs_ok) <> " mbox=" <> bool_str(same_mbox)
+      <> " hs=" <> bool_str(hs_ok) <> " self=" <> bool_str(self_ok)
+      <> " child=" <> bool_str(child_ok) <> " missing=" <> bool_str(null?(missing))
+      <> " by=" <> bool_str(by_type_ok(alist_get(child_obj, "by_type")))
+      <> " top=" <> bool_str(top_row_ok(alist_get(child_obj, "top"))))
+  }
+  let _ = send(child, 'bye)
+  0
+}
+
+// ---------------- P1-T3b：'oom 现场（场景 23）+ trace 场景（场景 14）--------
+
+// 一次「进不去的大拷贝」：字符串一路翻倍，到 64 MiB 那一步时旧串（32 MiB，它
+// 就是参数）还活着 ⇒ arena 装不下「旧 + 新」→ 这个 actor 自己 'oom 死掉。
+// 默认 cap 就是 64 MiB（process.run 不带 env，改不了 TA_ACTOR_HEAP）。
+// pairs 一路当参数传：死时还在栈上 → 直方图里除了 string 还有 pair。
+fn grow_oom(s, i, pairs) {
+  if i <= 0 {
+    let _ = pairs
+    0
+  } else {
+    grow_oom(str.concat(s, s), i - 1, pairs)
+  }
+}
+
+fn pairs_of(n, acc) {
+  if n <= 0 {
+    acc
+  } else {
+    pairs_of(n - 1, cons(n, acc))
+  }
+}
+
+// 等一条命令才开打：名字要在它死之前挂上（报告那行才带名字）。
+fn oom_actor(pairs) {
+  let _ = recv()
+  let _ = grow_oom("x", 26, pairs)
+  0
+}
+
+// 打一次 'oom，等槽真的被清掉（= 报告已经写完：proc_oom_finish 在 proc_die
+// 之前就写缓冲）。返回死者的 pid。调用时 fixture 里最多只能有 main 一个活
+// actor（下面按 procs 的第 2 格取死者）。
+fn oom_once(name) {
+  let victim = spawn(fn { 1 + oom_actor(pairs_of(200, nil)) })
+  let pid = pid_at(inspect.procs(0, 60), 1)
+  let _ = inspect.name(pid, name)
+  let _ = send(victim, 'go)
+  let _ = wait_proc_gone(pid)
+  pid
+}
+
+// 场景 23：两次 'oom（不同名字）之后才起服务 —— 「事后才 attach 的人」读
+// oom.last，只该看到最近一份。名字里塞了 `"` 与 `\`：那块文本过 JSON 转义
+// 之后响应仍得是一行合法 JSON。
+fn run_oom(sock) {
+  let p1 = oom_once("boom1")
+  let p2 = oom_once("boom\"2\\x")
+  let _ = inspect.serve_unix(sock)
+  print("READY " <> str.from_int(p1) <> " " <> str.from_int(p2))
+}
+
+// 收场窗口（-32002 门）：一个 blocker 咬住一个 worker，driver 发 SIGTERM →
+// poller 调 vm_request_stop（vm->stop != 0）→ 空转 worker 都退出，卡在 flock
+// 里的那个永不返回 ⇒ vm_threads_stop 永远等不齐 workers_done_mask ⇒ 主线程
+// 停在 vm_run 尾部，进程留在窗口里、inspect 服务线程照旧答。
+// 先打一次 'oom：窗口里除 describe 之外唯一的例外就是 oom.last。
+fn run_stopping(sock) {
+  let path = sock <> ".lock"
+  let me = self()
+  let _ = oom_once("stopvictim")
+  let _holder = spawn(fn { hold_lock_then(path, me) })
+  match recv() {
+    'locked -> {
+      let _ = inspect.serve_unix(sock)
+      let _blocker = spawn(fn { lock_blocker(path) })
+      let bpid = last_pid(inspect.procs(0, 60), -1)
+      // 等 blocker 真的卡进 ccall（claimed）：否则 SIGTERM 先到时 runq 里还
+      // 压着它，worker 直接收场退出，窗口一闪就没了。
+      let _ = wait_claimed(bpid, 400)
+      print("READY " <> str.from_int(bpid))
+      let _ = recv()
+      0
+    }
+    _ -> print("READY -1")
+  }
+}
+
+// procs 列表的最后一个 pid（pid 单调递增 ⇒ 刚 spawn 的那个）。
+fn last_pid(ps, acc) {
+  match ps {
+    cons(h, rest) -> last_pid(rest, match h {
+      n when int?(n) -> n
+      _ -> acc
+    })
+    _ -> acc
+  }
+}
+
+// 场景 14：运行时拨 trace。服务先起（driver 才能 trace.set），之后从 stdin
+// 收 `spawn` 才造事件 —— trace 打开之后才动起来的现场。
+// `spawn_parked` 造完就再无事件，用来验「最后一批的尾巴」；`stream <ms>`
+// 则持续到 deadline（比观察窗长）都在造事件，用来验长 burst 的门宽。
+// 低频（200 ms 一批）是故意的：2 s 观察窗内攒下的字节远小于 stdio 缓冲，
+// 不能让缓冲写满的自动 flush 替时间门交卷。
+fn trace_stream_until(deadline) {
+  if time.monotonic_ms() >= deadline {
+    0
+  } else {
+    spawn_parked(1)
+    let _ = time.sleep(200)
+    trace_stream_until(deadline)
+  }
+}
+
+fn trace_cmd_loop() {
+  let cmd = str.trim(read_line(""))
+  if cmd == "spawn" {
+    spawn_parked(6)
+    print("SPAWNED")
+    trace_cmd_loop()
+  } else if str.index_of(cmd, "stream ") == 0 {
+    let ms = str.to_int(str.substr(cmd, 7, str.length(cmd) - 7))
+    let _ = spawn(fn { trace_stream_until(time.monotonic_ms() + ms) })
+    print("STREAMING " <> str.from_int(ms))
+    trace_cmd_loop()
+  } else if cmd == "stop" {
+    let r = inspect.stop()
+    print("STOPPED " <> str.from_int(r))
+  } else {
+    0
+  }
+}
+
+fn run_trace(sock) {
+  let _ = inspect.serve_unix(sock)
+  print("READY")
+  trace_cmd_loop()
+}
+
+// ---------------- P2-T5 profiler 场景（S12 / S29 / S30） ----------------
+
+// 自旋到 deadline 再挂起。CPU 采样只在「正在跑」的 proc 的 slice 边界上取栈，
+// 所以要一个真的 RUNNING 现场；尾递归不给栈加深度，帧里始终有 spin_until。
+fn spin_until(deadline) {
+  if time.monotonic_ms() >= deadline {
+    let _ = recv()
+    0
+  } else {
+    spin_until(deadline)
+  }
+}
+
+// 攒 n 个 pair 再挂住（parked 但把堆攥在手里）。分配采样取自 proc_heap_alloc
+// 的 arena 跳档点，栈里的叶帧就是这里这个函数名，所以驱动能认出来。
+fn hold_pairs(n, acc) {
+  if n <= 0 {
+    let _ = recv()
+    acc
+  } else {
+    hold_pairs(n - 1, cons(n, acc))
+  }
+}
+
+// prof 模式的命令环：`spin <ms>` 起一个自旋 actor、`alloc <n>` 起一个攒堆
+// actor（都要等到真的起了才回一行，driver 才知道现场在了）、`stop` 收场。
+fn prof_cmd_loop() {
+  let cmd = str.trim(read_line(""))
+  if cmd == "stop" {
+    let r = inspect.stop()
+    print("STOPPED " <> str.from_int(r))
+  } else if str.index_of(cmd, "spin ") == 0 {
+    let ms = str.to_int(str.substr(cmd, 5, str.length(cmd) - 5))
+    let _ = spawn(fn { spin_until(time.monotonic_ms() + ms) })
+    print("SPUN " <> str.from_int(ms))
+    prof_cmd_loop()
+  } else if str.index_of(cmd, "alloc ") == 0 {
+    let n = str.to_int(str.substr(cmd, 6, str.length(cmd) - 6))
+    let _ = spawn(fn { hold_pairs(n, nil) })
+    print("ALLOCED " <> str.from_int(n))
+    prof_cmd_loop()
+  } else if cmd == "exit" || cmd == "" {
+    0
+  } else {
+    prof_cmd_loop()
+  }
+}
+
+fn run_prof(sock) {
+  let _ = inspect.serve_unix(sock)
+  print("READY")
+  prof_cmd_loop()
+}
+
+
+// TA 原语 inspect.oom_last() 的正例：没 'oom 过 → report/ts_ms 都是 nil；打过
+// 一次 → report 是含 "** CRASH" 的 String、ts_ms 是 Int、truncated 为 false。
+fn run_oomprims() {
+  let before = inspect.oom_last()
+  let empty_ok = null?(alist_get(before, "report")) && null?(alist_get(before, "ts_ms"))
+    && bool_at(before, "truncated", false)
+  let _ = oom_once("primvictim")
+  let after = inspect.oom_last()
+  let report = match alist_get(after, "report") {
+    s when string?(s) -> s
+    _ -> ""
+  }
+  let ts = match alist_get(after, "ts_ms") {
+    n when int?(n) -> n
+    _ -> 0
+  }
+  let full_ok = str.index_of(report, "** CRASH") >= 0 && str.index_of(report, "'oom") >= 0
+    && str.index_of(report, "arena walk:") >= 0 && str.index_of(report, "(primvictim)") >= 0
+    && ts > 0 && bool_at(after, "truncated", false)
+  if empty_ok && full_ok {
+    print("OOM-OK")
+  } else {
+    print("OOM-BAD empty=" <> bool_str(empty_ok) <> " full=" <> bool_str(full_ok)
+      <> " ts=" <> str.from_int(ts))
+  }
+  0
+}
+
+// ---------------- P3-T7b 补缺夹具模式（§6 场景 2/15/18/20 的现场） ----------------
+
+// 场景 2 的第二个 parked actor：recv_after(60s) 挂上去 → recv_deadline_ms 被武装
+// （ta.h:383-388）。60s 远大于驱动那趟的寿命，所以查询时它一直停在 WAIT_RECV。
+fn recv_after_forever() {
+  let _ = recv_after(60000)
+  recv_after_forever()
+}
+
+// 打 `READY`，名字与槽位由驱动按 name 找（不赌 spawn 顺序）。
+fn run_deadline(sock) {
+  let _r1 = spawn(fn { drain_forever() })
+  let _r2 = spawn(fn { recv_after_forever() })
+  let ps = inspect.procs(0, 20)
+  let _ = inspect.name(pid_at(ps, 1), "drecv")
+  let _ = inspect.name(pid_at(ps, 2), "ddl")
+  let _ = inspect.serve_unix(sock)
+  print("READY")
+}
+
+// 场景 15：`fds` 命令把本进程的 /dev/fd 条目数打回给驱动（fd 泄漏的唯一可观测量
+// —— 服务线程在子进程里，驱动数不到它的 fd）。`list_dir` 自己那个目录句柄两次
+// 采样都在，差值里自然消掉。
+fn fds_cmd_loop() {
+  let cmd = str.trim(read_line(""))
+  if cmd == "stop" {
+    let r = inspect.stop()
+    print("STOPPED " <> str.from_int(r))
+  } else if cmd == "fds" {
+    print("FDS " <> str.from_int(list.length(file.list_dir("/dev/fd"))))
+    fds_cmd_loop()
+  } else if cmd == "exit" || cmd == "" {
+    0
+  } else {
+    fds_cmd_loop()
+  }
+}
+
+fn run_fdcount(sock) {
+  let _ = inspect.serve_unix(sock)
+  print("READY")
+}
+
+// 场景 18 的 `_exit` 漏斗：`exit` 命令走 os.exit（worker 线程里 exit()，绕过
+// inspect.stop 与 vm_run 的收场），退出码 7 必须原样带到进程外。
+fn hardexit_cmd_loop() {
+  let cmd = str.trim(read_line(""))
+  if cmd == "stop" {
+    let r = inspect.stop()
+    print("STOPPED " <> str.from_int(r))
+  } else if cmd == "exit" {
+    os.exit(7)
+  } else if cmd == "" {
+    0
+  } else {
+    hardexit_cmd_loop()
+  }
+}
+
+fn run_hardexit(sock) {
+  let _ = inspect.serve_unix(sock)
+  print("READY")
+}
+
+// 场景 20：spawn-die 洪水。每轮 16 个「起来就返回」的 actor + 2 ms 让它们死透，
+// 这样 10 秒压测里 pid 消耗 ≤ 8 万（MAX_PROCS 1M 的天花板远够，不会撞 procs[]
+// 上限 abort），而任何时刻表里都有十几个刚起来 / 正在死的槽给 proc.stack 抓。
+fn die_done() { 0 }
+
+fn rapid_burst(n) {
+  if n <= 0 {
+    0
+  } else {
+    let _ = spawn(fn { die_done() })
+    rapid_burst(n - 1)
+  }
+}
+
+fn rapid_spawner(n) {
+  if n <= 0 {
+    0
+  } else {
+    rapid_burst(16)
+    let _ = time.sleep(2)
+    rapid_spawner(n - 1)
+  }
+}
+
+fn run_rapid(sock) {
+  let _ = inspect.serve_unix(sock)
+  let _ = spawn(fn { rapid_spawner(20000) })
+  print("READY")
+}
+
+// ---------------- P3-T7c：leak 差分现场（§6-25）+ alloc 采样现场（§6-27）----
+
+// 每轮 recv 后把消息 append 进列表：活集一路涨（§6-25 的「漏」那一半）。
+fn leak_grow(acc) {
+  match recv() {
+    m -> leak_grow(cons(m, acc))
+  }
+}
+
+// 每轮 recv 后丢掉消息：活集不动（§6-25 的另一半）。
+fn leak_drop() {
+  match recv() {
+    _ -> leak_drop()
+  }
+}
+
+// 喂消息的泵：一轮给两个 actor 各 4 条、隔 2 ms ⇒ 2000 条/秒。有界（n 轮），
+// 免得跨用例一直攒到 'oom。喂多少由驱动在差分窗口前一条命令决定。
+fn leak_pump(target, n) {
+  if n <= 0 {
+    0
+  } else {
+    let _ = send(target, n)
+    leak_pump(target, n - 1)
+  }
+}
+
+fn leak_feed(grower, dropper, n) {
+  if n <= 0 {
+    0
+  } else {
+    let _ = leak_pump(grower, 4)
+    let _ = leak_pump(dropper, 4)
+    let _ = time.sleep(2)
+    leak_feed(grower, dropper, n - 1)
+  }
+}
+
+// 命令环：`feed <n>` 起一个泵喂 n 轮（n × 2 ms），`stop` 收场。
+fn leak_loop(grower, dropper) {
+  let cmd = str.trim(read_line(""))
+  if cmd == "stop" {
+    let r = inspect.stop()
+    print("STOPPED " <> str.from_int(r))
+  } else if str.index_of(cmd, "feed ") == 0 {
+    let n = str.to_int(str.substr(cmd, 5, str.length(cmd) - 5))
+    let _ = spawn(fn { 1 + leak_feed(grower, dropper, n) })
+    print("FED " <> str.from_int(n))
+    leak_loop(grower, dropper)
+  } else if cmd == "exit" || cmd == "" {
+    0
+  } else {
+    leak_loop(grower, dropper)
+  }
+}
+
+fn run_leak(sock) {
+  let grower = spawn(fn { 1 + leak_grow(nil) })
+  let dropper = spawn(fn { 1 + leak_drop() })
+  let ps = inspect.procs(0, 60)
+  let gpid = pid_at(ps, 1)
+  let dpid = pid_at(ps, 2)
+  let _ = inspect.name(gpid, "grower")
+  let _ = inspect.name(dpid, "dropper")
+  let _ = wait_parked(gpid, 400)
+  let _ = wait_parked(dpid, 400)
+  let _ = inspect.serve_unix(sock)
+  print("READY " <> str.from_int(gpid) <> " " <> str.from_int(dpid))
+  leak_loop(gpid, dpid)
+}
+
+// 每轮分配 1 MiB、只留最新的那一个：活集 ≈ 1 MiB ⇒ gc_trigger ≈ 2 MiB ⇒ 每个
+// GC epoch 都跨过好几个 256 KiB 档 —— n 轮 = 累计 n MiB，默认档（shift=18）
+// 采得到（§6-27 的正例；§5.8.1 的前提就是「每 epoch 分配量 > 2^shift」）。
+// 每轮隔 10 ms 是给采样窗口留裕度：不隔的话 200 MiB 在本机 ~0.2s 就攒完了，
+// `flame alloc 0.5s` 武装好时现场已经挂住（实测 0 样本）。隔 10 ms ⇒
+// 200 MiB ≈ 2s，是 0.5s 窗口的 4 倍。
+fn alloc_big(n, prev) {
+  if n <= 0 {
+    let _ = prev
+    let _ = recv()
+    0
+  } else {
+    let _ = time.sleep(10)
+    alloc_big(n - 1, str.pad_end("x", 1048576, 'y'))
+  }
+}
+
+// 每轮只分 4 KiB 就丢：活集 ≲4 KiB ⇒ gc_trigger = max(2×活集, 4096) ≈ 8 KiB
+// ⇒ heap_ptr 永远到不了 256 KiB 那一档 ⇒ 默认档下恒 0 样本（§7-25、§6-27 的
+// 反例）。每轮隔 1 ms 同理：让分配现场活过 0.5s 的采样窗口。
+fn alloc_small(n, prev) {
+  if n <= 0 {
+    let _ = prev
+    let _ = recv()
+    0
+  } else {
+    let _ = time.sleep(1)
+    alloc_small(n - 1, str.pad_end("x", 4096, 'y'))
+  }
+}
+
+// 命令环：`big <n>` / `small <n>` 各起一个分配 actor，`stop` 收场。
+fn allocbig_loop() {
+  let cmd = str.trim(read_line(""))
+  if cmd == "stop" {
+    let r = inspect.stop()
+    print("STOPPED " <> str.from_int(r))
+  } else if str.index_of(cmd, "big ") == 0 {
+    let n = str.to_int(str.substr(cmd, 4, str.length(cmd) - 4))
+    let _ = spawn(fn { 1 + alloc_big(n, "") })
+    print("BIG " <> str.from_int(n))
+    allocbig_loop()
+  } else if str.index_of(cmd, "small ") == 0 {
+    let n = str.to_int(str.substr(cmd, 6, str.length(cmd) - 6))
+    let _ = spawn(fn { 1 + alloc_small(n, "") })
+    print("SMALL " <> str.from_int(n))
+    allocbig_loop()
+  } else if cmd == "exit" || cmd == "" {
+    0
+  } else {
+    allocbig_loop()
+  }
+}
+
+fn run_allocbig(sock) {
+  let _ = inspect.serve_unix(sock)
+  print("READY")
+  allocbig_loop()
+}
+
+fn main() {
+  let args = os.args()
+  let mode = arg_at(args, 1)
+  let sock = arg_at(args, 2)
+  // names 模式只跑 TA 侧断言，不连 socket、不等命令，打完一行就退出。
+  if mode == "names" {
+    run_names()
+  } else if mode == "stats" {
+    run_stats()
+  } else if mode == "oomprims" {
+    run_oomprims()
+  } else if mode == "stopping" {
+    run_stopping(sock)
+  } else if mode == "trace" {
+    run_trace(sock)
+  } else if mode == "prof" {
+    run_prof(sock)
+  } else if mode == "oom" {
+    run_oom(sock)
+    command_loop()
+  } else if mode == "stack-dead" {
+    // 不读命令：run_stack_dead 返回 = main 正常死（批量标 DEAD 的触发点）。
+    run_stack_dead(sock)
+  } else if mode == "deadline" {
+    run_deadline(sock)
+    command_loop()
+  } else if mode == "fds" {
+    run_fdcount(sock)
+    fds_cmd_loop()
+  } else if mode == "hardexit" {
+    run_hardexit(sock)
+    hardexit_cmd_loop()
+  } else if mode == "rapid" {
+    run_rapid(sock)
+    command_loop()
+  } else if mode == "leak" {
+    // 自带命令环（feed / stop）：喂消息的泵要听驱动的，不在启动时跑。
+    run_leak(sock)
+  } else if mode == "allocbig" {
+    // 自带命令环（big / small / stop）。
+    run_allocbig(sock)
+  } else {
+    if mode == "fd" {
+      run_fd(sock)
+    } else if mode == "serve-fail" {
+      run_serve_fail(sock)
+    } else if mode == "meta" {
+      run_meta(sock)
+    } else if mode == "many" {
+      run_many(sock)
+    } else if mode == "stuck" {
+      run_stuck(sock)
+    } else if mode == "stack" {
+      run_stack(sock)
+    } else if mode == "churn" {
+      run_churn(sock)
+    } else if mode == "heap" {
+      run_heap(sock)
+    } else if mode == "heapbig" {
+      run_heapbig(sock)
+    } else {
+      run_serve(sock)
+    }
+    command_loop()
+  }
+}

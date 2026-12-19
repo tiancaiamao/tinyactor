@@ -340,6 +340,40 @@ int runq_trydequeue(VM *vm) {
 /* ================================================================
  * Process lifecycle
  * ================================================================ */
+
+/* 构造并**发布**一个新 Proc。
+ *
+ * 发布点 = 挂表（procs[pid] = p + procs_count++，procs_lock 下），它是
+ * proc_new 的**最后**一步：挂表一经落笔，并发读者（vm_proc_meta /
+ * vm_proc_stack / vm_proc_heap / vm_proc_scan）就能从表里拿到这个指针，
+ * 所以在那之前全部字段必须已写完 —— atomic_init 的 mbox_bytes /
+ * wait_deadline_ms / recv_deadline_ms、pthread_mutex_init 的 mbox_lock、
+ * wait_fd / watchers 初值都在前面。在那之前 p 只有本函数持有，写它不需要锁。
+ * 读者都在这把 procs_lock 下取指针 ⇒ 挂表的 unlock→lock 就是一条 hb 边，
+ * 读者看到的永远是一个完整的 Proc。
+ *
+ * 挪到末尾后三处仍安全：
+ *   • proc.send 到刚 spawn 的 pid：挂表没搬出 proc_new，所以父拿到返回的
+ *     pid 时子必然已在表里，vm_proc_lookup 查得到。
+ *   • 调度器拾取（runq_enqueue 按 pid 查表）：同理，入队时槽里一定有 p。
+ *   • 读者：只读已发布字段的路径（state/mbox_bytes/两个 deadline/owner/
+ *     mbox_count/watchers/名字）看到的都是终值；走堆走栈的路径（mem_size /
+ *     heap_ptr / gc_* / sp / mem）另有 state 门 —— 只在 WAIT_RECV / DEAD 下读，
+ *     而 state 只有当该进程真的被调度、跑到阻塞或死亡之后才会变成那两个值，
+ *     所以调用方在 proc_new 之后补的堆与帧（proc_ensure_heap /
+ *     proc_frame_init）也不落在读者窗口里。
+ *
+ * 旧顺序（先挂表 + procs_count++，解锁后再初始化上面那批字段）就是
+ * 「先发布后初始化」：并发读者拿到半成品 —— TSAN 报 vm_proc_meta 读
+ * mbox_bytes ↔ 此处 atomic_init 的 data race，语义上两个 deadline 还会瞬时
+ * 读成 calloc 的 0 而不是 -1（本该无限期，读者看成立刻超时）。
+ *
+ * 顺序语义（不许动）：pid 仍由 next_pid 单调取号、永不复用 ⇒ procs_cap 门是
+ * 唯一的失败路径，它在挂表**之前** abort，所以 proc_new 一旦返回指针就已经
+ * 发布，没有「已发布但失败」的中间态。调用方（proc_spawn_begin）的失败回滚
+ * 走 proc_die：同一把 procs_lock 下清槽 + procs_count--，再 active_procs--，
+ * 与这里的 procs_count++ / active_procs++ 逐一对称。
+ * procs_count++ 与 active_procs++ 的相对位置保持原样（都在挂表之后）。 */
 Proc *proc_new(VM *vm) {
     Proc *p = calloc(1, sizeof(Proc)); /* 解释器恢复态（Proc 内联字段）也靠这条归零 */
     p->pid = atomic_fetch_add(&vm->next_pid, 1);
@@ -361,13 +395,7 @@ Proc *proc_new(VM *vm) {
 
     atomic_store(&p->state, PROC_RUNNING);
 
-    /* procs[] is pre-allocated to procs_cap — never realloc'd; the pid
-     * bound above is what keeps the index inside it */
-    pthread_mutex_lock(&vm->procs_lock);
-    vm->procs[p->pid] = p;
-    vm->procs_count++;
-    pthread_mutex_unlock(&vm->procs_lock);
-    atomic_fetch_add(&vm->active_procs, 1);
+    /* ---- 以下全是私有初始化（p 还没发布，读者看不到它）---- */
 
     /* execution context — heap lazily allocated on first use */
     proc_set_mem(p, NULL, 0);
@@ -399,6 +427,15 @@ Proc *proc_new(VM *vm) {
     p->watcher_cap = 0;
     p->watchers = NULL;
     p->watcher_refs = NULL;
+
+    /* ---- 发布点（见函数头）：这一步之后 p 对所有并发读者可见 ----
+     * procs[] is pre-allocated to procs_cap — never realloc'd; the pid
+     * bound above is what keeps the index inside it */
+    pthread_mutex_lock(&vm->procs_lock);
+    vm->procs[p->pid] = p;
+    vm->procs_count++;
+    pthread_mutex_unlock(&vm->procs_lock);
+    atomic_fetch_add(&vm->active_procs, 1);
 
     return p;
 }
@@ -536,10 +573,19 @@ static inline int crash_buf_clamp(int n, size_t cap) {
     return (n < 0 || (size_t)n >= cap) ? (int)cap - 1 : n;
 }
 
-static void crash_report_write(VM *vm, int pid, Val reason, const int *frames, int depth) {
+/* name 为 NULL/空串 = 未命名 actor，报告与旧格式逐字节一致；有名字时插在
+ * pid 后面（`** CRASH pid 7 (worker): 'divzero`），"CRASH pid" 与 "'<reason>"
+ * 两个既有子串不变 —— 依赖它们的测试与日志解析不受影响。名字由调用方拷进
+ * 栈缓冲后再传进来（§7-10：裸指针出不了 procs_lock 临界区）。
+ * capture != 0 时同一份字节也追进 vm->oom_report（'oom 隔离收场用，
+ * §5.8）；stderr 那份不变 —— 只是多看一眼同一块 buf，不重新格式化。 */
+static void crash_report_write(VM *vm, int pid, const char *name, Val reason, const int *frames,
+                               int depth, int capture) {
     char buf[4096];
     size_t cap = sizeof buf;
-    int n = crash_buf_clamp(snprintf(buf, cap, "** CRASH pid %d: '", pid), cap);
+    int n = (name && *name)
+                ? crash_buf_clamp(snprintf(buf, cap, "** CRASH pid %d (%s): '", pid, name), cap)
+                : crash_buf_clamp(snprintf(buf, cap, "** CRASH pid %d: '", pid), cap);
     if (val_is_symbol(reason)) {
         const char *rname = vm_symbol_name(vm, val_get_symbol(reason));
         n = crash_buf_clamp(n + snprintf(buf + n, cap - (size_t)n, "%s", rname ? rname : "?"), cap);
@@ -570,6 +616,8 @@ static void crash_report_write(VM *vm, int pid, Val reason, const int *frames, i
         }
         off += (size_t)w;
     }
+    if (capture)
+        vm_oom_report_append(vm, buf, n);
 }
 
 void proc_die(VM *vm, Proc *p, Val reason) {
@@ -600,7 +648,12 @@ void proc_die(VM *vm, Proc *p, Val reason) {
         if (p->mem != NULL) {
             int frames[64];
             int depth = vm_walk_stack(vm, p, frames, 64);
-            crash_report_write(vm, p->pid, reason, frames, depth);
+            /* 名字表是 procs_lock 保护的，而报告在无锁段里打 ⇒ 先拷进栈缓冲，
+             * 报告只吃这个缓冲（§7-10：直接把 vm_proc_name_get 的裸指针传
+             * 出去就是 UAF + data race）。 */
+            char name[VM_PROC_NAME_MAX + 1];
+            vm_proc_name_copy(vm, p->pid, name);
+            crash_report_write(vm, p->pid, name, reason, frames, depth, 0);
         }
         /* main_crashed flag itself is set at proc_die entry above */
     }
@@ -609,6 +662,9 @@ void proc_die(VM *vm, Proc *p, Val reason) {
     pthread_mutex_lock(&vm->procs_lock);
     vm->procs[p->pid] = NULL;
     vm->procs_count--;
+    /* 名字条目的删除落在这段持锁区里（§7-10）：与清槽同一个临界区，所以
+     * 「槽还在」与「名字还在」不会分叉；长跑 lifetime 下条目被 free，不涨。 */
+    vm_proc_name_clear(vm, p->pid);
     pthread_mutex_unlock(&vm->procs_lock);
 
     /* Stop VM when no live processes remain.
@@ -737,10 +793,15 @@ void proc_oom_finish(VM *vm, Proc *p) {
     Val reason = val_symbol((uint32_t)sym);
     int frames[64];
     int depth = vm_walk_stack(vm, p, frames, 64);
-    crash_report_write(vm, p->pid, reason, frames, depth);
+    char name[VM_PROC_NAME_MAX + 1];
+    vm_proc_name_copy(vm, p->pid, name);
+    /* 'oom 报告缓冲（§5.8）：只留最近一份 ⇒ 先清掉上一次的，再让下面
+     * 两份报告（崩溃行 + 堆直方图）逐行追进来。时刻就是此刻的墙上钟。 */
+    vm_oom_report_reset(vm);
+    crash_report_write(vm, p->pid, name, reason, frames, depth, 1);
     /* 现场报告：旧 arena 还活着才有得看（下面几行就 free 了）。'oom 的
      * 「为什么」几乎总在「这个 actor 手里攥着什么」里 —— 见 gc.c。 */
-    gc_heap_report(p);
+    gc_heap_report_oom(vm, p);
 
     /* 旧 arena 的遗产：归属资源逐个释放（proc_die 原本在 DOWN 广播后做
      * 这一步，顺序前提是 DOWN 构建会移动堆对象 —— 这里旧堆直接整个
@@ -1184,7 +1245,7 @@ void vm_threads_stop(VM *vm) {
  *
  *   entry 终止后先排空 DRAIN_QUANTA 片（已投递、已入队的消息要跑完再收场）；
  *   entry 异常死亡，或 runq 排空且 entry 已终止；
- *   空转（runq 空 & 无忙 worker & wait 表空）连续 DEADLOCK_SAMPLES 拍 → fatal。
+ *   空转（runq 空 & 无忙 worker & wait 表空）连续 DEADLOCK_IDLE_MS 毫秒 → fatal。
  *
  * 停下来的 proc（recv 等不到消息）不算死锁：main 还活着就 BEAM 语义地等，
  * 不报；main 死后由 proc_die 的 main-死亡清算接管（见那里的注释）。
@@ -1220,6 +1281,26 @@ int vm_current_worker_slot(void) { return tls_worker_slot; }
 
 static void worker_loop(VM *vm, int entry_pid, int ring_idx);
 
+/* inspect 的 prof.start 消费点（§5.6）：worker_loop 顶部 atomic_exchange 认领后
+ * 调到这里 —— 服务线程（lib/inspect.c）不能自己武装（prof_arm/prof_init 只准在
+ * worker 正常上下文调，ta.h 的 profiler API 注释）。
+ *
+ * 动作就是「按 kinds 武装」，不调 prof_finish、不动 out_base/dump_seq（stop 后
+ * 再 start 沿用第一份）。base 按设计 §5.5 拼成 "<dir>/prof-live"（请求里不放
+ * base：dir 是调用方给的那个目录）。谁认领谁 free：req 与 req->dir 都在这里还。
+ * 一行 stderr 都不打（D9：inspect 会话不得留 "profiler:" 痕迹）。 */
+static void inspect_prof_consume(VM *vm, InspectProfReq *req) {
+    size_t n = strlen(req->dir) + sizeof "/prof-live";
+    char *base = malloc(n);
+    if (base != NULL) {
+        snprintf(base, n, "%s/prof-live", req->dir);
+        prof_arm_kinds(vm, base, req->kinds, req->alloc_shift);
+        free(base);
+    }
+    free(req->dir);
+    free(req);
+}
+
 static void *worker_thread_entry(void *arg) {
     WorkerCtx *wc = arg;
     tls_worker_slot = wc->slot;
@@ -1236,10 +1317,20 @@ static void *worker_thread_entry(void *arg) {
  * 「全局还能再跑几片」：每 worker 一份各自数到上限就提前 N 倍收场。 */
 #define DRAIN_QUANTA 64
 
-/* 死锁判据连续成立几次才报：投递方「摘表 → 入队」两步之间有微秒级瞬态，
- * 会落进空转采样；连续 DEADLOCK_SAMPLES 次超时（2 × 100ms）都空才算，
- * 对齐旧版「连续 100 拍 × 1ms」的防误报窗口。 */
-#define DEADLOCK_SAMPLES 2
+/* 空窗要**连续**成立多少毫秒才判死锁。判据按「时长」而不是「连续采到几拍」，
+ * 因为采样者一侧压根没有 100ms 的拍子：worker 只要被 runq_enqueue 的
+ * cond_signal 叫醒、或进 rq_lock 时发现 rq_count != 0，就整个跳过
+ * cond_timedwait 直接采下一拍 —— 两拍间隔是微秒级，不是 100ms。
+ * 而「唤醒交接」本身在判据眼里就是一个真空窗：投递方把
+ * 【state 发布成 PROC_RUNNING + 摘 wait 表】做完、还没走到【入 runq】的那
+ * 一段，busy_workers/rq_count/wait_count 三个数全为 0（这段还要抢 rq_lock，
+ * 而 idle worker 每拍都要拿它，被排队/抢占就是十微秒到毫秒级）。数拍会把
+ * 这种瞬态当成死锁报掉并 exit 1（加载的测试机上 1–7% 假 deadlock）。
+ * 改成「连续空窗 ≥ DEADLOCK_IDLE_MS」：真死锁（没人可跑、没人挂起、entry
+ * 还活着）永远满足；任何一次采到「有活可跑 / 有挂起者」都把起点清掉，
+ * 所以毫秒级的交接瞬态再也凑不满时长。数值沿用旧版 2 拍 × 100ms 的
+ * 防误报窗口。 */
+#define DEADLOCK_IDLE_MS 200
 
 /* 取 procs[] 里的 Proc（procs_lock 下的短锁读）。procs[] 是固定容量、
  * 不 realloc 的 pid 索引表（见 proc_new），但「摘除」（proc_die 置 NULL）
@@ -1288,7 +1379,7 @@ static void prof_attach_consume(VM *vm) {
 }
 
 static void worker_loop(VM *vm, int entry_pid, int ring_idx) {
-    int suspect = 0; /* 连续「空转」采样次数（判据见 DEADLOCK_SAMPLES） */
+    int64_t empty_since = -1; /* 连续「空转」采样起点（毫秒；-1 = 本拍有活，见 DEADLOCK_IDLE_MS） */
     trace_bind(vm, ring_idx);
     for (;;) {
         /* 收场已决策（别的 worker，或 proc_die 的无活进程清算）：退出。
@@ -1307,6 +1398,14 @@ static void worker_loop(VM *vm, int entry_pid, int ring_idx) {
          * 一个消费（并发 arm/disarm 对调用的先后顺序无意义，谁认领谁赢）。 */
         if (atomic_exchange(&vm->prof_dump_req, 0))
             prof_attach_consume(vm);
+        /* inspect 的 prof.start 投递（§5.6）：服务线程只往槽里塞 req 就回包
+         * （fire-and-forget，真状态用 prof.status 查），武装在这里做。
+         * exchange 认领 —— 与上面 prof_dump_req 同一个范式，不然两个 worker
+         * 会重复执行，而且会 double-free 同一个 req。 */
+        InspectProfReq *prof_req =
+            (InspectProfReq *)(void *)atomic_exchange(&vm->inspect_prof_req, (uintptr_t)0);
+        if (prof_req != NULL)
+            inspect_prof_consume(vm, prof_req);
         /* 忙窗口开：先标忙再出队。出队到跑完之间 rq_count 已经是 0，只有
          * busy_workers 能说明「还有 proc 在我手里」—— 封住采样者看到
          * busy==0 && rq_count==0 的假空窗（真死锁 vs 我正跑着）。 */
@@ -1339,7 +1438,7 @@ static void worker_loop(VM *vm, int entry_pid, int ring_idx) {
                     runq_enqueue(vm, pid);
             }
             atomic_fetch_sub(&vm->busy_workers, 1); /* 忙窗口关 */
-            suspect = 0; /* 有活可跑：连续空转采样重新计数 */
+            empty_since = -1;                       /* 有活可跑：连续空窗计时清零 */
             /* entry 终止不立刻收场（tavm 同款）：send 已投递、receiver 已
              * 入 runq 的消息要排空再收场，否则消息往返类测试连 PASS 都来
              * 不及打。排空有界 —— 见 DRAIN_QUANTA：够数就收场，仍在 recv
@@ -1382,13 +1481,13 @@ static void worker_loop(VM *vm, int entry_pid, int ring_idx) {
         /* 收场/终止决策可能在上一拍等待期间被发布：entry 正常返回不经过
          * proc_die（op_ret 直接置 entry_done），wait 表本来就空，而 stop 要
          * 等某个 worker 空转到收场分支才置位。若在这里不复读这两个决策，
-         * 「poller 唤醒路径上 unregister→enqueue 之间的瞬态空窗」给 suspect
-         * 攒下第 1 拍，entry 死后的空表凑满第 2 拍 —— 对一个刚刚正常跑完
+         * 「poller 唤醒路径上 unregister→enqueue 之间的瞬态空窗」给空窗计时
+         * 攒下第 1 拍，entry 死后的空表把时长凑满 —— 对一个刚刚正常跑完
          * 打出 PASS 的程序报 deadlock，还顺带在 exit 前跳过 poller join
          * （#638：TSAN 把这条 finished-unjoined 线程报成 thread leak）。
          * 复读后 continue：loop 顶重读 stop，空转分支里 entry_done 走唯一
          * 收场决策点。真死锁（entry 活着、无人可跑也无人挂起、无收场决策）
-         * 两拍判据依旧成立，不受影响。 */
+         * 空窗时长判据依旧成立，不受影响。 */
         if (atomic_load(&vm->stop) || atomic_load(&vm->entry_done))
             continue;
         /* 死锁判据：没有任何可跑的（runq 空 + 没有 worker 手上有活）也没有
@@ -1396,10 +1495,15 @@ static void worker_loop(VM *vm, int entry_pid, int ring_idx) {
          * 活着就等投递；main 死后走 proc_die 的清算，不在这里报）。 */
         if (atomic_load(&vm->busy_workers) == 0 && atomic_load(&vm->rq_count) == 0 &&
             vm_wait_count(vm) == 0) {
-            if (++suspect >= DEADLOCK_SAMPLES)
+            /* 只在「本拍空」时推进起点：任何一拍看到有活/有挂起者就把
+             * 起点清掉（见 DEADLOCK_IDLE_MS）。 */
+            int64_t now = mono_now_ms();
+            if (empty_since < 0)
+                empty_since = now;
+            else if (now - empty_since >= DEADLOCK_IDLE_MS)
                 fatal("deadlock: no runnable or waiting procs");
         } else {
-            suspect = 0;
+            empty_since = -1;
         }
     }
 }

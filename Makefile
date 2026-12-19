@@ -132,6 +132,7 @@ OS_LIB := lib/os$(MOD_SUFFIX).$(HTTP_EXT)
 NET_LIB := lib/net$(MOD_SUFFIX).$(HTTP_EXT)
 IO_LIB := lib/io$(MOD_SUFFIX).$(HTTP_EXT)
 TIMER_LIB := lib/timer$(MOD_SUFFIX).$(HTTP_EXT)
+INSPECT_LIB := lib/inspect$(MOD_SUFFIX).$(HTTP_EXT)
 COV_LIB := lib/cov$(MOD_SUFFIX).$(HTTP_EXT)
 INT_LIB := lib/int$(MOD_SUFFIX).$(HTTP_EXT)
 FLOAT_LIB := lib/float$(MOD_SUFFIX).$(HTTP_EXT)
@@ -250,8 +251,10 @@ OBJ     = $(SRC:src/%.c=$(OBJ_DIR)/%.o)
 
 .PHONY: all clean test test-basic test-gc test-actor test-module test-compiler \
         test-bootstrap test-example test-cli test-gc-asan test-gc-tsan \
-        test-asan test-tsan test-tsan-ci test-cov coverage test-1m-actor test-gc-long \
+        test-asan test-tsan test-tsan-ci test-cov coverage test-1m-actor test-1m-inspect \
+        test-gc-long \
         test-unit-gate test-kl-link test-kl-sem \
+        test-inspect test-inspect-client \
         bootstrap benchmark benchmark-regression \
                 benchmark-clean fmt fmt-version-check kernfuzz-fast \
         test-fmt-guard test-tour wasm install \
@@ -264,7 +267,7 @@ OBJ     = $(SRC:src/%.c=$(OBJ_DIR)/%.o)
 MOD_LIBS := $(DEMO_LIB) $(MATH_LIB) $(TIME_LIB) $(BUFFER_LIB) $(PROCESS_LIB) \
             $(SEXP_LIB) $(ENCODING_LIB) $(RANDOM_LIB) $(STR_LIB) $(TLS_LIB) \
             $(SHA256_LIB) $(FILE_LIB) $(OS_LIB) $(NET_LIB) $(IO_LIB) \
-            $(TIMER_LIB) $(COV_LIB) $(INT_LIB) $(FLOAT_LIB)
+            $(TIMER_LIB) $(INSPECT_LIB) $(COV_LIB) $(INT_LIB) $(FLOAT_LIB)
 all: tavm $(MOD_LIBS)
 
 # vendor/ 是生成物，tinyactor.deps 才是入 git 的那份（唯一真相）：
@@ -384,6 +387,9 @@ NET_MODS = lib/net.$(HTTP_EXT) lib/net_asan.$(HTTP_EXT) lib/net_tsan.$(HTTP_EXT)
 # 只进 TEST_DEPS；测试程序运行期的首次 io.* 调用走懒加载。
 IO_MODS = lib/io.$(HTTP_EXT) lib/io_asan.$(HTTP_EXT) lib/io_tsan.$(HTTP_EXT) lib/io_cov.$(HTTP_EXT)
 TIMER_MODS = lib/timer.$(HTTP_EXT) lib/timer_asan.$(HTTP_EXT) lib/timer_tsan.$(HTTP_EXT) lib/timer_cov.$(HTTP_EXT)
+# inspect 不进 DRIVER_DEPS（编译半程无 inspect.* 引用），只进 TEST_DEPS 与
+# `make all`——懒 dylib，运行期首次 inspect.* 引用才装载。
+INSPECT_MODS = lib/inspect.$(HTTP_EXT) lib/inspect_asan.$(HTTP_EXT) lib/inspect_tsan.$(HTTP_EXT) lib/inspect_cov.$(HTTP_EXT)
 COV_MODS = lib/cov.$(HTTP_EXT) lib/cov_asan.$(HTTP_EXT) lib/cov_tsan.$(HTTP_EXT) lib/cov_cov.$(HTTP_EXT)
 # int / float — 数值塔的跨界转换（int.to_float / float.to_int）。编译器自己
 # 不用它们，所以只进 TEST_DEPS；`make all` 也建，免得手跑脚本时缺库。
@@ -520,8 +526,8 @@ $(FILE_MODS): lib/file.c $(HDRS)
 $(OS_MODS): lib/os.c $(HDRS)
 	$(CC) $(MOD_CFLAGS) -fPIC -shared $(UNDEF_OK) -o $@ $< $(MOD_LDLIBS)
 
-# net module — lazy dylib like file; the 7 primitives moved out of
-# src/net.c (the last module-level .c in src/). Keeps the net.* names
+# net module — lazy dylib like file; the net.* cfuncs moved out of src/net.c
+# (the last module-level .c in src/). Keeps the net.* names
 # (vm_register_module("net") in vm_load_self): tcp.ta's external_fn
 # signatures and the bootstrap typecheck promises both land there.
 # `import net` 是 host-module no-op（api.c is_builtin_module 硬编码），
@@ -535,12 +541,35 @@ $(NET_MODS): lib/net.c $(HDRS)
 $(IO_MODS): lib/io.c lib/io_fd.h $(HDRS)
 	$(CC) $(MOD_CFLAGS) -fPIC -shared $(UNDEF_OK) -o $@ $< $(MOD_LDLIBS)
 
-# timer module — lazy dylib like net; the 3 primitives + the poller hooks
+# timer module — lazy dylib like net; the timer.* cfuncs + the poller hooks
 # moved out of src/timer.c. vm_load_self registers timer.* AND installs
 # VM.timer_deadline_hook/timer_fire_hook (the only core->module reverse
 # edge: the io poller's deadline scan, NULL = timer unused).
 $(TIMER_MODS): lib/timer.c $(HDRS)
 	$(CC) $(MOD_CFLAGS) -fPIC -shared $(UNDEF_OK) -o $@ $< $(MOD_LDLIBS)
+
+# inspect module — lazy dylib like net/timer; vm_load_self registers the
+# inspect.* cfuncs AND installs VM.inspect_stop_hook on serve (the reverse edge
+# main.c / vm_free call at shutdown to join the service thread).
+# 版本串手工注入：MOD_CFLAGS 不带 TA_TOOLCHAIN_VERSION（只有 VM 的 CFLAGS
+# 有），describe 的 version 字段要和 `tavm --version` 同源；$(STAMP) 依赖让
+# 版本变化时四个变体一起重编。
+$(INSPECT_MODS): lib/inspect.c $(HDRS) $(STAMP)
+	$(CC) $(MOD_CFLAGS) -DTA_TOOLCHAIN_VERSION=\"$(TOOLCHAIN_VERSION)\" -fPIC -shared $(UNDEF_OK) -o $@ $< $(MOD_LDLIBS)
+
+# inspect 的 C 层直证（walk_dirty_test / oom_report_test / alloc_prof_test /
+# prof_dump_test）：「arena 里只有半个对象」「>8 KiB 的 'oom 报告」「跳档的字节
+# 权重」「快照之后的锁窗口」在 TA 侧造不出来，只能在 C 层摆。它们直接
+# 链 VM 的对象（main.o 除外），所以跟着当前树的对象目录与变体走：一条规则覆盖
+# 四个变体（后缀即 $(MOD_SUFFIX)），脚本不再自己猜 obj_asan/obj_tsan 与
+# -fsanitize 链接参数。产物放 build/（唯一早就在 .gitignore 里的输出目录）。
+INSPECT_CTESTS := build/walk_dirty_test$(MOD_SUFFIX) build/oom_report_test$(MOD_SUFFIX) \
+                  build/alloc_prof_test$(MOD_SUFFIX) build/prof_dump_test$(MOD_SUFFIX) \
+                  build/scenarios_test$(MOD_SUFFIX) build/proc_meta_test$(MOD_SUFFIX) build/deadlock_report_test$(MOD_SUFFIX)
+export TA_INSPECT_CTEST_DIR := $(CURDIR)/build
+build/%_test$(MOD_SUFFIX): test/inspect/%_test.c $(OBJ) $(HDRS)
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ $< $(filter-out $(OBJ_DIR)/main.o,$(OBJ)) -lpthread $(LDLIBS)
 
 # int / float — 数值塔的跨界转换，各一个函数。原先合住 src/num.c 静态注册，
 # 是「C 模块都在 lib/」唯一的例外；拆开之后布局只剩一条规则：一个模块名
@@ -602,6 +631,18 @@ lib/bootstrap.tabc: $(BOOTSTRAP_SRCS) $(filter-out tavm,$(DRIVER_DEPS)) | tavm
 # 供 G-C 测试与人工观察。谁过期都指向同一个 recipe，避免两条重建路径漂移。
 lib/bootstrap/driver.kl: $(BOOTSTRAP_SRCS) $(filter-out tavm,$(DRIVER_DEPS)) | tavm
 	@$(MAKE) --no-print-directory bootstrap
+
+# inspect 客户端镜像：`tinyactor attach` 的执行体（tools/inspect_client.ta）。
+# attach 是交互式路径，镜像交给 run_image 直跑（每次编译付 1-2s 不值当），
+# 新鲜度检查与并发写在 tinyactor 的 ensure_inspect_client_image 里（同
+# ensure_tavm_driver 范式）。产物被 .gitignore 的 *.tabc 覆盖（**不入库**），
+# 本规则只让 `make` 提前建好 —— 测试的计时不必含一次编译。
+# 依赖 := 编译半程要的驱动种子 + 编期 dlopen 的 C 模块（同 lib/bootstrap.tabc）。
+# `| vendor tavm` 都是 order-only：两者都是 .PHONY（每次 make 都"变新"），放
+# 普通 prerequisite 会把「每次 make 都重编」传染成每次白付 2s 编译；它们只是
+# 得先存在（vendor/ 是 import 解析的根），不需要变新。
+tools/inspect_client.tabc: tools/inspect_client.ta $(filter-out tavm,$(DRIVER_DEPS)) | vendor tavm
+	./tinyactor build tools/inspect_client.ta tools/inspect_client.tabc
 
 clean:
 	rm -rf $(OBJ) obj_asan obj_tsan obj_cov coverage tavm tavm_asan \
@@ -679,7 +720,7 @@ benchmark-clean:
 # 的第一个 sexp.* 调用就 fatal（`cannot load C module 'sexp' from
 # lib/sexp.so: <dlerror>`，见 main.c find_cfunc_autoload）——以前是静默压 nil，劣化成无限分配（arena exhausted abort）
 # 或符号表缺项（undefined: null?）。
-TEST_DEPS = tinyactor vendor $(TR_DECODE) $(DRIVER_DEPS) lib/bootstrap.tabc $(DEMO_MODS) $(MATH_MODS) $(TIME_MODS) $(BUFFER_MODS) $(PROCESS_MODS) $(ENCODING_MODS) $(RANDOM_MODS) $(TLS_MODS) $(SHA256_MODS) $(NET_MODS) $(IO_MODS) $(TIMER_MODS) $(COV_MODS) $(INT_MODS) $(FLOAT_MODS)
+TEST_DEPS = tinyactor vendor $(TR_DECODE) $(DRIVER_DEPS) lib/bootstrap.tabc $(DEMO_MODS) $(MATH_MODS) $(TIME_MODS) $(BUFFER_MODS) $(PROCESS_MODS) $(ENCODING_MODS) $(RANDOM_MODS) $(TLS_MODS) $(SHA256_MODS) $(NET_MODS) $(IO_MODS) $(TIMER_MODS) $(INSPECT_MODS) $(COV_MODS) $(INT_MODS) $(FLOAT_MODS)
 
 test-basic: $(TEST_DEPS)
 	@bash test/run_basic_tests.sh
@@ -741,8 +782,25 @@ test-kill-tree:
 test-signal: $(TEST_DEPS)
 	@bash test/run_signal_tests.sh
 
+# inspect 协议骨架门（P1-T1）：fixture 进程 serve_unix / serve(fd)，driver
+# 用 net + json 走真实 UDS 校验 describe、错误码、半包、stop/退出收场。
+test-inspect: $(TEST_DEPS) $(INSPECT_CTESTS)
+	@bash test/run_inspect_tests.sh
+
+# inspect 客户端门（P3-T6）：`tinyactor attach` 的三种形态（REPL / --json /
+# 一次性命令）+ flame 的「谁开的谁关」+ 假服务端（protocol != 1）+ 坏参数。
+# tools/inspect_client.tabc 先建好：交互式路径不该把编译算进用例的时间。
+test-inspect-client: $(TEST_DEPS) tools/inspect_client.tabc
+	@bash test/run_inspect_client_tests.sh
+
 test-1m-actor: $(TEST_DEPS)
 	@bash test/run_1m_actor.sh
+
+# 1M actor 规模下 inspect 的响应/开销门（docs/inspect-design.md §6 场景
+# 8/19/26/28/31）：要 ~1 GB RSS + 两趟 30s 稳态窗口，所以和 test-1m-actor
+# 一样是 opt-in、不进 `make test`。判据与夹具见 test/run_1m_inspect.sh。
+test-1m-inspect: $(TEST_DEPS)
+	@bash test/run_1m_inspect.sh
 
 test-gc-long: $(TEST_DEPS)
 	@bash test/run_gc_long_tests.sh
@@ -778,7 +836,7 @@ wasm: $(TEST_DEPS)
 #                  默认核数封顶 8）。coverage-ta 这类在 recipe 里跑 test 的地方
 #                  就是这条路，别处也可以不用 -j。
 # TEST_JOBS=1 退回完全串行——定位单个用例或怀疑并发交互时用。
-test: test-basic test-gc test-actor test-module test-compiler test-example test-cli test-unit-gate test-opcode-mirror test-kl-link test-kl-sem test-kill-tree test-signal test-fmt-guard test-tour
+test: test-basic test-gc test-actor test-module test-compiler test-example test-cli test-unit-gate test-opcode-mirror test-kl-link test-kl-sem test-kill-tree test-signal test-inspect test-inspect-client test-fmt-guard test-tour
 
 # ============================================================
 # Coverage targets

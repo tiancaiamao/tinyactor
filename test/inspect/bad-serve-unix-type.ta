@@ -1,0 +1,8 @@
+// 负例：serve_unix 的 path 参数必须是 String；传 Int 必须在编译期被类型检查拒绝
+// （spec L1-4）。test/run_inspect_tests.sh 用 tinyactor build 断言失败且报 E0001。
+import "tinyactor:lib/inspect"
+
+fn main() {
+  inspect.serve_unix(123)
+  0
+}
