@@ -183,7 +183,7 @@ void (*inspect_stop_hook)(VM *vm); /* serve 成功时登记 inspect_stop（幂�
 void vm_proc_name_set(VM *vm, int pid, const char *s, int len); /* ≤32 B，重复命名=覆盖 */
 const char *vm_proc_name_get(VM *vm, int pid);                  /* 无 → NULL。
                                       * ⚠️ 返回的指针指向表内内存，**只在持 procs_lock 的临界区内
-                                      * 有效**（表会 realloc、条目会被别的线程 free）—— 要带出去
+                                      * 有效**（表会重建（rehash）、条目会被别的线程 free）—— 要带出去
                                       * 就用 strncpy 拷进栈缓冲 char name[33] */
 
 /* 槽位分页枚举：offset/limit 都是「槽下标」语义，不是行序号（§5.5） */
@@ -330,8 +330,10 @@ int  prof_dump_kinds(VM *vm, const char *dir, int kinds, int top_n, char *top, i
 `procs_lock` 临界区内被取过**（所以别把「两者从不嵌套」当事实）。
 ⇒ **仍不可新增反向边 `wait_lock` → `procs_lock`/`mbox_lock`** —— 否则成环
 （`wait_lock` → `procs_lock` → `mbox_lock` → `wait_lock`）：一个持着 `mbox_lock` 的投递方就能
-把整台调度器的唤醒路径卡死。所以 `proc.info` 分两段取：先**单独**持 `wait_lock` 读 `wait_fd`
-（§5.5），释放后再持 `procs_lock` 拿其余字段/走栈（两段之间状态会变，口径照 §7-11 best-effort）。
+把整台调度器的唤醒路径卡死。所以 `proc.info` / `heap.stats` 在**一次** `procs_lock` 临界区里读到底：
+`wait_lock` 是图上的正向边，只在 actor 处于 `WAIT_IO` 时才在其内取一下读 `wait_fd`（§5.5；
+实现见 `src/api.c` 的 `vm_proc_meta`）。不要再拆回两段式 —— 两段之间状态照样会变（口径照
+§7-11 best-effort），却让 `heap.stats` 对每个 actor 多付一遍锁/原子开销。
 本设计新增的两把锁在图上各占一格：`ps->lock` 见 §7-19（新边 `procs_lock` → `ps->lock`，且只用
 `trylock` 所以不被等待）、`oom_mutex`（§5.2）是**叶锁**：只在拷/比那 8 KiB 报告期间持有，
 持它时不取任何其它锁，取它时也不与 `procs_lock`/`mbox_lock`/`wait_lock` 嵌套。
