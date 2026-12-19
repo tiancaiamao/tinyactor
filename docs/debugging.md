@@ -239,20 +239,24 @@ $ echo "mem 91" | tinyactor attach /tmp/ta.sock    # 从 stdin 喂命令（非 t
 ```
 
 退出码：`0` 成功 / `1` 服务端拒了这条命令 / `2` 连不上、握手失败或参数写错。`--json` 的一次性
-形态回一个信封（`where` → `{result:{info,stack}}`、`flame` → `{result:{files,top}}`、`mem PID --diff` → `{result:{before,after}}`），单方法命令即该方法的原始响应 —— 能直接 `jq`。
+形态回一个信封（`where` → `{result:{info,stack}}`、`flame` → `{result:{files,top}}`、`mem PID --diff` → `{result:{before,after}}`），单方法命令即该方法的原始响应 —— 能直接 `jq`；信封的 `id` 是**这条命令的第一条请求**（握手占 1 ⇒ 从 2 起），不是最后一条。
+`--json ps` 是客户端合成的分片流式信封 `{"id":2,"jsonrpc":"2.0","result":{"procs":[…],"truncated":bool}}`
+（`truncated` 由客户端根据 `--limit` 或是否还有下一页合成，不取 `proc.list` 自己的同名字段）：
+`rc=0` ⇒ stdout 恰一份合法 JSON；`rc≠0` 且已打过至少一页 ⇒ stdout 是半截文档、stderr 给原因。
+元命令 `?` / `quit` 在 `--json` 下不发请求、不打信封，stdout 为空。
 
 ### 4.3 子命令
 
 | 输入 | 打什么 |
 |---|---|
-| `ps [--state S] [--name SUBSTR] [--limit N]` | 一行一个 actor：`PID STATE NAME MBLK / MB ARENA HEAP`（`MBLK / MB` = 还没取的消息条数 / 字节；`S` ∈ `running`/`wait_recv`/`wait_io`/`dead`；`--name` 是字面子串不是正则；自动翻页） |
+| `ps [--state S] [--name SUBSTR] [--limit N]` | 一行一个 actor：`PID STATE NAME MBLK / MB ARENA HEAP`（`MBLK / MB` = 还没取的消息条数 / 字节；`S` ∈ `running`/`wait_recv`/`wait_io`/`dead`；`--name` 是字面子串不是正则；流式输出、边翻边打） |
 | `where PID` | 状态 + arena/heap/`gc_trigger`/`gc_pending` + 邮箱 + `watchers` + 栈（最常用的那条） |
 | `dump [--limit N]` | 每个 pin 得住的 actor 一份栈 |
 | `mem [PID] [--top N] [--diff 5s]` | 不带 PID：`peak_rss_bytes` + arena / heap / 邮箱汇总 + top actor；带 PID：类型直方图 + 最大对象 + 预览，`--diff` 隔 N 秒采两次打差分（无差打「无变化」） |
 | `oom` / `vm` | 最近一份 `'oom` 报告原文（没人 `'oom` 过 → `report null — …`）/ 进程级计数：actor 数、worker 忙闲、队列、邮箱字节 |
-| `flame cpu\|alloc [SECONDS] [--out DIR] [--sample BYTES]` | top 10 栈 + 落盘文件路径（缺省采 5s、`--out ./ta-flame/`） |
-| `events on sched,gc` / `off` / `events` | trace sink / 组位图 / dropped（缺省 sink `./ta-trace/`，`--out DIR` 改；首次 `on` 把 sink 建起来） |
-| `?` / `quit` / `<method> [--param VALUE …]` | 命令表 / 退出 / 原始方法直通（如 `proc.info --pid 1`） |
+| `flame cpu\|alloc [SECONDS] [--out DIR] [--sample BYTES]` | top 10 栈 + 落盘文件路径（缺省采 5s、`--out <cwd>/ta-flame/`；相对路径按客户端 cwd 解析，打印绝对路径） |
+| `events on sched,gc` / `off` / `events` | trace sink / 组位图 / dropped（缺省 sink `<cwd>/ta-trace/`，`--out DIR` 改；目录由客户端 `mkdir_p` 建，服务端只 `stat`，不存在回 `-32602`） |
+| `?` / `quit` / `<method> [--param VALUE …]` | 命令表 / 退出 / 原始方法直通（如 `proc.info --pid 1`）；REPL 一行按空白切分，不支持引号 |
 
 ### 4.4 两个记号：`?` 与 `!`
 
@@ -287,10 +291,12 @@ open /tmp/ta-prof/prof-4.json at speedscope.app，或 `flamegraph.pl /tmp/ta-pro
 
 - **谁开的谁关**：先问 `prof.status`；进程已经在采（`--profile` 或 USR2 武装的）就只
   `prof.dump`（多打一行「这个进程已经在采：只 dump，不停 —— 谁开的谁关」），没在采才
-  `prof.start` → 等够秒数 → `prof.dump` → 自己 `prof.stop`。
+  `prof.start` → 等够秒数 → `prof.stop`，并取它回包里的 `last_dump`（不再多打一轮
+  `prof.dump`；超时没武装上会补发幂等的 `prof.stop`，提示「已尝试停止（prof.stop 幂等）」）。
 - 要的那种没武装（对 `--profile` 的进程跑 `flame alloc`）不静默给空表，直接回「alloc 采样未武装（不能中途加开，需在非 `--profile` 的进程里由 `prof.start` 武装）」，退出码 2。
 - `flame alloc` 出 `alloc-<n>.{json,folded}`，权重是**累计分配量**（不是活集）；默认采样档 256 KiB，小堆 actor 跨不过一个档 ⇒ 空图就降档：`flame alloc 5s --sample 4096`。
-- 文件落在目标机本地的 `--out DIR`（缺省 `./ta-flame/`）；`top stacks` 只是文字摘要，真看图照 §3.1：`.json` 拖进 speedscope.app，`.folded` 喂 `flamegraph.pl`。
+- 文件落在 `--out DIR`（缺省 `<cwd>/ta-flame/`，相对路径按客户端 cwd 解析成绝对路径再发服务端，
+  打印的也是绝对路径）；`top stacks` 只是文字摘要，真看图照 §3.1：`.json` 拖进 speedscope.app，`.folded` 喂 `flamegraph.pl`。
 
 ## 5. 事件流：trace sink → Perfetto
 
@@ -412,7 +418,7 @@ Go 的 `runtime/pprof` 六件套 + `GODEBUG` 逐项对：
 |---|---|---|
 | CPU profile（SIGPROF） | ✅ `--profile` → folded / speedscope | 机制不同（预算边界采样），图是同一个 |
 | goroutine 全量栈（`SIGQUIT` dump） | ✅ `attach` 的 `dump` / `where PID` | `RUNNING` / `WAIT_IO` 的栈 pin 不住（`exact:false`，§4.4），只能从 `flame cpu` 的采样里看到它们；`vm.backtrace()` 仍然只能抓**自己** |
-| `heap` profile（活对象分布 + 调用点归因） | ⚠️ `mem PID` 给类型直方图 + 最大对象；`mem` / `vm` 给进程级账 | 没有「哪个调用点留下的」；`mem PID` 扫到 200k 对象 / 8 MiB 就停（`truncated`）；`heap.stats` 的 `arena_sum`/`heap_used_sum` 只覆盖 `actors_measured` 个（含 1M actor 时的耗时只有实测口径，设计场景 26 的 <100 ms 是目标不是承诺） |
+| `heap` profile（活对象分布 + 调用点归因） | ⚠️ `mem PID` 给类型直方图 + 最大对象；`mem` / `vm` 给进程级账 | 没有「哪个调用点留下的」；`mem PID` 扫到 200k 对象 / 8 MiB 就停（`truncated`）；`heap.stats` 的 `arena_sum`/`heap_used_sum` 只覆盖 `actors_measured` 个（1M actor 实测 5 次中位数 38.7 ms，门 <100 ms，不再是「只有目标」） |
 | `allocs` profile | ✅ `flame alloc`（档位级归因） | 归因到采样档不是语句；小堆 actor 要手动降档 `--sample 4096` |
 | `block` / `mutex` profile | ⚠️ `ps` 的 `MBLK / MB` + `where` 的 `watchers` / `recv_deadline_ms` | 横截面有了，「等了多久、谁堵住了谁」的累计仍然空白 |
 | execution trace | ✅ `trace.set_sink` + `trace_decode`；挂运行中的进程用 `attach` 的 `events` | 事件种类少，形状对得上 |

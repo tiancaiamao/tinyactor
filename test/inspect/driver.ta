@@ -2054,6 +2054,24 @@ fn wait_record_bytes(path : String, i : Int) -> Int {
 // （末尾半条记录解码器容忍并报清楚，退出码仍是 0）。
 // 修前这条必红：write_record 只 fwrite 进 stdio 缓冲，只有显式 trace.flush 或
 // 收场 fclose 才落盘 ⇒ 活进程期间文件恒 0 字节，decode 只会报 too short。
+// 第二批可见性：首批落盘后再让 fixture 发一批事件，必须在 200 × 10 ms = 2 s
+// 内看到 ring 文件继续长大、并且解码器能解出更多记录。这样把 TRACE_FLUSH_NS
+// 调到 10 s（远超上限）时这条用例必红，而默认 ≤100 ms 时稳定绿。
+fn wait_more_bytes(path : String, base : Int, i : Int) -> Int {
+  let n = stat_size(path)
+  if n > base || i <= 0 {
+    n
+  } else {
+    let _ = time.sleep(10)
+    wait_more_bytes(path, base, i - 1)
+  }
+}
+
+fn record_lines(text : String) -> Int {
+  let lines = str.split(text, "\n")
+  non_empty_lines(lines, 0, list.length(lines), 0)
+}
+
 fn case_trace_live(base) {
   let dir = trace_dir(base, "td")
   match start("trace", base <> "-tl") {
@@ -2070,24 +2088,40 @@ fn case_trace_live(base) {
       let fbytes = wait_record_bytes(ring, 500)
       let alive = file.exists(sock)
       let st = result_of(ask(c, 922, "trace.status", "{}"))
-      let dec = decode_run(ring)
+            let dec = decode_run(ring)
       let text = dec_text(dec)
+      let lines0 = record_lines(text)
       let ok_live = fbytes > 64 && dec_code(dec) == 0
         && (str.index_of(text, "\"kind\":\"spawn\"") >= 0
           || str.index_of(text, "\"kind\":\"park\"") >= 0)
+            // 首批可见还不够：TRACE_FLUSH_NS 若被放大，后续批次就会一直卡在 stdio
+      // 缓冲里。先等 200 ms 让时间门开（写者只在「有新记录且门已开」时刷），
+      // 再发一批，2 s 内磁盘文件必须继续长、解码记录数必须增加。
+      let _ = time.sleep(200)
+      let _ = send_cmd(p, "spawn")
+
+      let spawned2 = str.trim(read_line(out))
+      let fbytes2 = wait_more_bytes(ring, stat_size(ring), 200)
+      let dec2 = decode_run(ring)
+      let text2 = dec_text(dec2)
+      let lines1 = record_lines(text2)
+      let ok_flush = str.eq(spawned2, "SPAWNED") && fbytes2 > fbytes
+        && dec_code(dec2) == 0 && lines1 > lines0
       // 收场照旧：stop 之后进程要正常退出（活进程期间 flush 的改动不能弄坏
       // 收场路径）。
       let _ = send_cmd(p, "stop")
       let stopped = str.trim(read_line(out))
       let code = process.wait(p)
       let _ = net.close(c)
-      let ok = ok_set && ok_groups && ok_live && alive == 1
+      let ok = ok_set && ok_groups && ok_live && ok_flush && alive == 1
         && str.eq(spawned, "SPAWNED") && str.eq(stopped, "STOPPED 0") && code == 0
       finish_case("trace-live", ok,
         "set=" <> json.write(set1) <> " g1=" <> json.write(g1)
           <> " fbytes=" <> str.from_int(fbytes) <> " alive=" <> str.from_int(alive)
           <> " st=" <> json.write(st) <> " dec=" <> str.from_int(dec_code(dec))
           <> " spawned=" <> spawned <> " stopped=" <> stopped
+          <> " fbytes2=" <> str.from_int(fbytes2) <> " lines=" <> str.from_int(lines0)
+          <> " -> " <> str.from_int(lines1) <> " spawned2=" <> spawned2
           <> " code=" <> str.from_int(code) <> " text=" <> str.substr(text, 0, 200))
     }
   }

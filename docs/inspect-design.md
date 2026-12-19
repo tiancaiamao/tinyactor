@@ -377,6 +377,10 @@ int  prof_dump_kinds(VM *vm, const char *dir, int kinds, int top_n, char *top, i
   两条 P2 落的 `-32602` 判据：**params 里有装不下的键名**（键名定长缓冲解不开 ⇒ 整条拒，派发层
   `params_keys_fit` 先过一遍，§7-36）；**`prof.dump` 要了没武装的 kind**（`"cpu sampling not
   armed"` / `"alloc sampling not armed"`，§7-38）。
+- **目录归客户端建、服务端只 `stat`**：`prof.start`/`prof.dump`/`prof.stop`/`trace.set` 的 `dir`
+  必须已经存在且是目录（否则 `-32602`，`lib/inspect.c` 的 `prof_dir_param` / `trace_set` 里的
+  `stat` + `S_ISDIR`）；`tinyactor attach` 对 `--out` 解析出的绝对路径先 `fs.mkdir_p`
+  （`tools/inspect_client.ta` 的 `events_setup` / `flame_go`）。服务端不建目录。
 
 **字段可读性（实现者必读：哪些字段在非 pin 状态下必须回 `null`）**
 
@@ -557,9 +561,12 @@ fire-and-forget：服务线程先回 `{armed:true}`，真状态用 `prof.status`
 
 加在 `tinyactor` 脚本的 `case "$CMD"`（`tinyactor:1079`）里，实现体是
 `tools/inspect_client.ta`（`lib/net.ta` 的 `net.connect_unix` + `lib/json.ta`）。
-**编成入库 `.tabc`，走 `run_image` 通道**（`tinyactor:1054-1059`，参照 `ensure_tavm_driver`
-的新鲜度检查 / mktemp+mv 并发写，`tinyactor:828-860`）并加一条 `make` 目标 ——
-`run` 通道每次都跑编译器，而 attach 是交互式路径（场景 7 承诺的 <100 ms 不含 1-2 秒编译）。
+**镜像不入库**：实现体是 `tools/inspect_client.ta`，首次 `attach` 编成
+`tools/inspect_client.tabc`（被 `.gitignore` 的 `*.tabc` 覆盖）后走 `run_image` 通道
+（`tinyactor` 的 `ensure_inspect_client_image` / `run_image`，参照 `ensure_tavm_driver`
+的新鲜度检查 / mktemp+原子 mv）。镜像缺失或源码更新才重编（冷路径首次 ~2 s，之后常驻
+编译开销为 0）；新鲜度只看源码自身，import 的 `lib/*.ta` 改了要手动重建镜像
+（`tinyactor:900-935`）。`run` 通道每次都跑编译器，交互式路径不该付这个钱。
 
 ```
 tinyactor attach <socket-path>                      # REPL，先 describe 校验 protocol==1
@@ -580,24 +587,32 @@ tinyactor attach <socket-path> heap.objects --pid 7 --diff 5s   # 隔 5s 再采�
 
 | 输入 | 发什么 | 打什么 |
 |---|---|---|
-| `ps [--state S] [--name RE]` | `proc.list`（翻页直到 `next_offset:null` 或 `--limit` 满） | 一行一个 actor：`pid/state/name/mbox/arena/heap` |
+| `ps [--state S] [--name SUBSTR] [--limit N]` | `proc.list`（流式：边翻边打，`?` 表同此文案） | 一行一个 actor：`pid/state/name/mbox/arena/heap`；`--name` 是字面子串，不是正则 |
 | `where PID` | `proc.info` + `proc.stack` | 一次看完「状态 + 账 + 栈」（最常用的那条） |
 | `dump [--limit N]` | `vm.dump` | 所有 pin 得住的 actor 的栈；`exact:false` 的标 `?` |
 | `mem [--top N]` | `heap.stats` | 峰值 RSS + arena 汇总 + top actor |
 | `mem PID [--diff 5s]` | `heap.objects`（`--diff` 时采两次） | 类型直方图；差分行标 `+`/`-`（`+412 × string`） |
 | `oom` | `oom.last` | 最近一份 `'oom` 报告原文（多行照排） |
 | `vm` | `vm.stats` | 计数一行行 |
-| `flame cpu [5s] [--out DIR]` / `flame alloc [5s] [--out DIR] [--sample BYTES]` | `prof.status` → （未开则 `prof.start`，`--sample` 直传 `alloc_sample_bytes`）→ 等 5s → `prof.dump` → （自己开的才 `prof.stop`） | top 10 栈（文字版火焰图）+ 文件路径 |
+| `flame cpu [5s] [--out DIR]` / `flame alloc [5s] [--out DIR] [--sample BYTES]` | `prof.status` → （未开则 `prof.start`，`--sample` 直传 `alloc_sample_bytes`）→ 等 5s → `prof.stop`（自己开的才关，`last_dump` 顺带取走结果；没带回结果才补一次 `prof.dump`） | top 10 栈（文字版火焰图）+ 文件路径 |
 | `events on sched,gc` / `events off` / `events` | `trace.set`(首次) + `trace.groups` / `trace.status` | sink 目录 + 组位图 + dropped |
 | `?` / `quit` | 本地 | 命令表 / 退出 |
 
+**列宽与本地解析**：流式 `ps` 的表头只在第一页打一次，列宽跨页累积、只增不减 ⇒ 先打出的页
+可能和更宽的后页不齐（不承诺跨页对齐，`ps_walk`）；人读模式不攒全量（30 万 actor 客户端
+RSS ~4 MB，`test/run_inspect_client_tests.sh` 的 `ps-stream-200k` / `json-ps-stream-50k`）。
+`--out` 的默认值与用户给的相对路径都按**客户端 cwd** 解析成绝对路径再发服务端
+（`abs_path_dir` / `dir_flag`），客户端先 `mkdir_p`；REPL 一行按空白切分，不支持引号
+（`tokens`）。
+
 `flame` 只编排、不发明语义：**谁开的谁关**（`--profile`/USR2 已在采的进程，`flame` 只 dump 不 stop）；
-判据只看 `prof.status` 的 `has_state`/`cpu_armed`/`alloc_armed`：`cpu_armed || alloc_armed` 就算已开、
-只 `prof.dump`；若请求的那一种恰好没武装（对 `--profile` 进程跑 `flame alloc`），**明确回一句**
+判据只看 `prof.status` 的两个门 `cpu_armed`/`alloc_armed`（已开时还要读
+`alloc_sample_bytes`）：`cpu_armed || alloc_armed` 就算已开、只 `prof.dump`；若请求的那一种恰好没武装（对 `--profile` 进程跑 `flame alloc`），**明确回一句**
 「alloc 采样未武装（不能中途加开，需在非 `--profile` 的进程里由 `prof.start` 武装）」而不是静默空表；
 文件名与服务端一致（`prof-<n>.{json,folded}` / `alloc-<n>.{json,folded}`），打完 top 再给一句
 「open `alloc-1.json` at speedscope.app，或 `flamegraph.pl alloc-1.folded > alloc.svg`」。
-`--out DIR` 缺省 `./ta-flame/`，直接当 `prof.start`/`prof.dump` 的 `dir` 传给服务端（文件落在目标机本地）。
+`--out DIR` 的默认值与用户给的相对路径都按**客户端 cwd** 解析成绝对路径再发服务端
+（`dir_flag` / `abs_path_dir`），客户端先 `mkdir_p`，服务端只 `stat`：目录不存在一律 `-32602`。
 
 ### 5.8 heap / oom / leak（内存维度）
 
@@ -607,7 +622,7 @@ tinyactor attach <socket-path> heap.objects --pid 7 --diff 5s   # 隔 5s 再采�
 
 | 命令 | 做法 | 口径（实现者必读） |
 |---|---|---|
-| `heap.stats` | 按 §5.5 的槽分页扫 `procs[]`，汇总 `arena_sum`(∑`mem_size`)、`heap_used_sum`(∑`heap_ptr`)、`mbox_bytes_total`（与 `vm.stats` 同名同义；`mbox_bytes` 是原子的 ⇒ 这部分覆盖**所有** actor）。**四个汇总一律 `int64_t`** （1M × 2 KiB 就溢 `int`；`mbox_bytes` 原本就是 `atomic_int_fast64_t`）、RSS 用 `getrusage(RUSAGE_SELF)`；回 top-N（降序键：`arena`；`arena` 为 `null` 的排后面，那个子序列再按 `mbox_bytes` 降序） | 分块持锁（≤64 槽/次）。**arena/heap_used 只能算 pin 住的那部分**（§5.5 字段可读性表）⇒ 必须回 `actors_measured`/`actors_total`，不许把不完整的总和当总数。**只有峰值 RSS**（`ru_maxrss`；macOS 是字节、Linux 是 KB，要归一）——没有「当前 RSS」就当 `null`，别瞎算 |
+| `heap.stats` | 按 §5.5 的槽分页扫 `procs[]`，汇总 `arena_sum`(∑`mem_size`)、`heap_used_sum`(∑`heap_ptr`)、`mbox_bytes_total`（与 `vm.stats` 同名同义；`mbox_bytes` 是原子的 ⇒ 这部分覆盖**所有** actor）。**四个汇总一律 `int64_t`** （1M × 2 KiB 就溢 `int`；`mbox_bytes` 原本就是 `atomic_int_fast64_t`）、RSS 用 `getrusage(RUSAGE_SELF)`；回 top-N（降序键：`arena`；`arena` 为 `null` 的排后面，那个子序列再按 `mbox_bytes` 降序） | 分块读 `procs[]`（≤64 槽/次，`vm_proc_scan`），但每个槽的 pid/state/wait_fd/mbox 元数据由 `vm_proc_meta` 在一次 `procs_lock` 临界区里读到底（`wait_lock` 只在 `WAIT_IO` 取、`mbox_lock` 每 actor 一次），不再每槽四对锁；**arena/heap_used 只能算 pin 住的那部分**（§5.5 字段可读性表）⇒ 必须回 `actors_measured`/`actors_total`，不许把不完整的总和当总数。**只有峰值 RSS**（`ru_maxrss`；macOS 是字节、Linux 是 KB，要归一）——没有「当前 RSS」就当 `null`，别瞎算 |
 | `heap.objects` | 调 `heap_walk_hist`（从 `gc_heap_report` 里原样抽出的纯读 walker），回直方图 + top-N 对象（`type,size,offset,preview` ≤44 B，照 `HEAP_REPORT_PREVIEW`；预览长度**还要 clamp 到对象正文长度**（与 `gc_heap_report` 同口径：`heap_preview`（`gc.c:301-308`）只按调用方给的 `len` 取值、不核实它是不是正文长度）| **只在 §5.3 pin 住时调**（walker 前提=「arena 静止且完整」）。**有步数预算**：扫到 200k 对象或 8 MiB 就停，标 `truncated:true` —— 不许为了看一眼堆把别人的 `mbox_lock` 攒几百毫秒（§5.4 的锁粒度纪律） |
 | `oom.last` | 在 `proc_oom_finish`（`scheduler.c:727`）里把 `crash_report_write`（`:736`）+ `gc_heap_report`（`:739`）的**同一份文本**也存进 `vm->oom_report`（8 KiB） | 一把专用 mutex（只有 'oom 路径与 inspect 读它，热路径零成本）；只留**最近一份**；写满 8 KiB 时**按行截**并标 `truncated`（不许截在报告半行里）；`ts_ms` 用**墙上钟**（`CLOCK_REALTIME`，事后 attach 的人看得懂）；`vm_free` 释放缓冲。`gc_copy_report` **不进**这个缓冲 —— 它只在 `ta_inline.h:926/930` 被调，两处紧接着 `ta_arena_fatal` → abort，没有「事后读」可言 |
 
@@ -762,7 +777,7 @@ PID  STATE    NAME  MBLK / MB  ARENA  HEAP
 11   running  -     0 / 0      -      -
 ta> flame cpu 5s --out /tmp/ta-prof
 sampling CPU for 5s …
-files: /tmp/ta-prof/prof-1.folded (1.8 KiB)  /tmp/ta-prof/prof-1.json
+files: /tmp/ta-prof/prof-1.json (2.4 KiB)  /tmp/ta-prof/prof-1.folded (1.8 KiB)
 top stacks by time:
   97.4%  4.87s  main;lambda#2;collatz
    2.6%  0.13s  main;worker_recv;mbox.recv
@@ -780,14 +795,16 @@ open /tmp/ta-prof/prof-1.json at speedscope.app
 
 ```
 ta> mem
-peak_rss_bytes  1.83 GiB
-arena_sum       1.42 GiB
-heap_used_sum   640 MiB
+peak_rss_bytes   1.83 GiB
+arena_sum        1.42 GiB
+heap_used_sum    640 MiB
 mbox_bytes_total 112 KiB
-actors_measured / actors_total  998 / 1000
-TOP  PID  NAME         ARENA      HEAP_USED  MB
-     91  cache#7      62.0 MiB   58.3 MiB   0
-     9   worker_recv  1.2 MiB    412 KiB    1.4 KiB
+actors_measured  998 / 1000
+! actors_measured != actors_total — arena_sum / heap_used_sum 只覆盖 pin 得住的那部分
+TOP actors:
+PID  NAME         ARENA      HEAP_USED  MB
+91   cache#7      62.0 MiB   58.3 MiB   0 B
+9    worker_recv  1.2 MiB    412 KiB    1.4 KiB
 ```
 
 `peak_rss_bytes` 是 `ru_maxrss`（峰值，不回落 —— 不代表此刻占用）；`arena_sum` 是**已测到的那部分**
@@ -850,13 +867,14 @@ open /tmp/ta-prof/alloc-1.json at speedscope.app
 ```
 ta> oom
 ts 2026-01-12T09:41:07.212Z   truncated false
-pid 91 (cache#7) died: 'oom
-allocation does not fit: heap + stack exceed the arena
-arena 64.0 MiB   heap 63.8 MiB
-TYPE   OBJS    BYTES
-string 51,201  63.2 MiB
-pair   30      0.5 KiB
-… （报告原文，按行截断时 truncated true）
+** CRASH pid 91 (cache#7): 'oom
+   at parse_json (fn 122)
+   at main (fn 1)
+tavm:   arena walk: 63.2 MiB in 51231 objects (heap since the last GC):
+tavm:     string     63.2 MiB   51201 objs  avg 1294 B
+tavm:     pair          0.5 KiB      30 objs  avg 16 B
+tavm:     largest: string  4194304 B "{…"
+… （报告原文；按行截断时 truncated true）
 ```
 
 进程没退出（`'oom` 只死那一个 actor，§`docs/oom-isolation-design.md`），所以**事后 attach 仍然读得到**
@@ -867,12 +885,25 @@ pair   30      0.5 KiB
 
 ```
 ta> events on sched,gc
-sink /tmp/ta-trace/trace-0.log   groups sched|gc
+sink   /tmp/ta-trace
+groups sched|gc
+dropped 0   bytes 0 B
 ta> events
-dropped 0   bytes 1.2 MiB   groups sched|gc
+sink   /tmp/ta-trace
+groups sched|gc
+dropped 0   bytes 1.2 MiB
 ta> events off
 groups -
 ```
+
+`sink` 行报的是目录；环文件是 `<sink>/trace-%06llu.bin`（从 `trace-000000.bin` 起，
+`src/trace.c` 的 `rotate_file`），不是 `.log`。**活进程就能读**：文件头创建时立刻落盘，
+首批记录也立刻落盘；之后写者线程每 `TRACE_FLUSH_NS=100 ms` `fflush` 一次，只对有进展的轮
+计门、只 `fflush` 不 `fsync`（显式 `trace.flush` 仍做 `fflush`+`fsync`，测试和关停用）。
+所以滞后上界 ≈100 ms + 一轮 drain，掉电最多丢最后 ~100 ms；撞上末尾半条记录时
+`tools/trace_decode` 打 `truncated record at <pos>` 到 stderr、退出码仍是 0。
+`test/inspect/driver.ta` 的 `trace-live` 既验首批立刻可读，也在首批之后再发一批，2 s 内必须
+看到文件继续变长且解码记录数增加 —— 把 `TRACE_FLUSH_NS` 放大到 10 s 会打红这条用例。
 
 **例 8：脚本里一次性问完（不进 REPL）**
 
@@ -886,9 +917,15 @@ $ echo "mem 91" | tinyactor attach /tmp/ta.sock      # 从标准输入喂命令
 ```
 
 `--json` 的合成命令回一个包好的结构：`where` → `{result:{info,stack}}`、
-`flame` → `{result:{files,top}}`、`mem --diff` → `{result:{before,after}}`；
-单方法命令（`ps`/`mem`/`oom`/`vm`/`events`）就是那个方法的原始响应。
+`flame` → `{result:{files,top}}`、`mem --diff` → `{result:{before,after}}`；`ps` 例外：
+它把 `proc.list` 的原始对象逐页拼进客户端信封
+`{"id":2,"jsonrpc":"2.0","result":{"procs":[…],"truncated":bool}}`
+（`id` = 命令的第一条请求，握手占 1 ⇒ 恒 2），边翻边打、不攒全量（30 万 actor RSS ~4 MB）。
+其余单方法命令（`mem`/`oom`/`vm`/`events` 等）就是那个方法的原始响应，键按字典序输出。
 **退出码**：成功 0，服务端回了 JSON-RPC error 1，连不上 socket / 握手失败 2（脚本里能直接 `if`）。
+`--json ps` 的契约是 rc=0 ⇒ stdout 恰好一份合法 JSON；翻页中途失败时 rc≠0，
+若已打过 ≥1 页则 stdout 是半截文档、原因在 stderr；`?`/`quit` 在 `--json` 下不打信封、
+stdout 为空。
 
 ## 6. 验收场景（文件放 `test/inspect/`）
 
@@ -912,14 +949,14 @@ $ echo "mem 91" | tinyactor attach /tmp/ta.sock      # 从标准输入喂命令
 | 16 | 已有一个连接时第二个连上来 | 回 `-32000` 并 close，**不阻塞**第一个 |
 | 17 | 超长行（>1 MiB）/ 无 `\n` 的垃圾 / 半条请求后 EOF | 分别是 `-32603`+断连 / 不崩 / 干净收尾；`EINTR` 不当 EOF |
 | 18 | 进程退出时还挂着 attach | 正常退出路径：服务线程被 join，退出码不变；`_exit` 漏斗：客户端看到 EOF 并报「已退出」；`make test` 无 hanging |
-| 19 | 1M actor（`test/run_1m_actor.sh`） | 不命名时名字表约 0 字节；**每 `Proc` 字段数不变**，RSS 门照过 |
+| 19 | 1M actor（`test/run_1m_inspect.sh`） | 不命名时名字表 `proc_names==NULL`/`count==0`/`cap==0`（0 字节；pid 键开放寻址哈希，不是线性数组）；**每 `Proc` 字段数不变**，RSS 门照过 |
 | 20 | `proc.stack` 对着大量 spawn-die 的进程狂刷 10 秒 | 无崩溃、无 ASan/TSan 报告（§5.4 的 pin 要证的就是这个） |
 | 21 | 一个 actor 攒着 100k 个 pair + 一个 40 KB string，`heap.objects` | 直方图里 pair/string 的 objs 与 bytes 对得上；`top` 里有那个 string 且 `preview` 是它的前缀；`truncated:false` |
 | 22 | 对 RUNNING（死循环）的 actor 调 `heap.objects` / `proc.info` | `exact:false`、`by_type:[]`，`arena`/`heap_used`/`gc_trigger` 是 `null`；不崩、不卡 |
-| 23 | `'oom` **之后**才 attach，调 `oom.last` | 拿到当时那份报告（含直方图 + `mbox_bytes`）；连续两次 `'oom` 只留最近一份；没 `'oom` 过 → `{report:null}`；即使 `vm_run` 已收场（`scheduler.c:1460` 会把 `vm->stop` 清零、门失效）也读得到 —— `vm->stop != 0` 的收场窗口内只有 `describe`/`oom.last` 能答（白名单，§5.6） |
+| 23 | `'oom` **之后**才 attach，调 `oom.last` | 拿到当时那份报告（crash 行 + 栈 + `arena walk:` 直方图；报告里**没有** `mbox_bytes`）；连续两次 `'oom` 只留最近一份；没 `'oom` 过 → `{report:null}`；即使 `vm_run` 已收场（`scheduler.c:1460` 会把 `vm->stop` 清零、门失效）也读得到 —— `vm->stop != 0` 的收场窗口内只有 `describe`/`oom.last` 能答（白名单，§5.6） |
 | 24 | 默认 64 MiB arena 里攒 >200k 个小对象（约 6–10 MB 堆）的 actor 跑 `heap.objects` | 撞对象预算就返回，`truncated:true`，<100 ms，服务线程与调度器都还活着（把 `TA_ACTOR_HEAP` 调**小**是反的：arena 小得装不下 200k 对象，两个预算都不命中） |
 | 25 | leak 差分：actor 每轮 `recv` 后丢掉消息 vs 把消息 append 进自己的列表 | 前者两次 `heap.objects` 的 `total_objs` 平稳；后者 pair/string 计数明显上涨（差分看得见） |
-| 26 | `heap.stats`（1M actor 场景） | 耗时以实测为准（目标 <100 ms；对整个表的分块持锁 ≤64 槽/次；`heap.stats` 不需要 `mbox_lock`，`mbox_bytes` 是原子的）；`arena_sum`/`heap_used_sum` 只含 `actors_measured` 个（带 `actors_total`），`mbox_bytes_total` 覆盖全部；`peak_rss_bytes` 与 `ps` 的 RSS 同量级 |
+| 26 | `heap.stats`（1M actor 场景） | 5 次中位数 <100 ms（优化后实测 ~38 ms；`vm_proc_meta` 单次 `procs_lock` 临界区 + 1×`mbox_lock`，只在 `WAIT_IO` 取 `wait_lock`）；`arena_sum`/`heap_used_sum` 只含 `actors_measured` 个（带 `actors_total`），`mbox_bytes_total` 覆盖全部；`peak_rss_bytes` 与 `ps` 的 RSS 同量级 |
 | 27 | `flame alloc`：一个 actor 在循环里分配 200 MiB（`shift=18`） | 前提：**每个 GC epoch 的分配量 > 2^shift**（攒够再丢，或把 `alloc_sample_bytes` 降到 4096）—— 每轮只分 4 KiB 就丢的小 actor 恒 0 样本（§7-25）。满足前提时：`alloc-1.folded` 里出现那条分配栈；`total_bytes` ≈ 真实分配量 ± 一档（256 KiB）；`top.alloc[0].stack` 就是那条（档位级的）栈 |
 | 28 | 采样开销门（1M actor 基准） | `shift=18` 开着跑 `run_1m_actor.sh`，相对关闭回归 **≤2%**（超了就调大默认档位；关闭时 `alloc_prof_bump` 调用数为 0） |
 | 29 | `prof.start {kinds:["alloc"], dir}` → `prof.status` → `prof.stop` | `cpu_armed:false, alloc_armed:true`；只出 `alloc-*.{json,folded}` 不出 `prof-*`；`alloc_sample_bytes` 回夹完的真实值（`{65536}` → 65536，`{1000}` → 4096，`{1<<40}` → 16 MiB）；`prof.stop` 后 `alloc_armed:false`，`has_state:true`（没调 `prof_finish`，与场景 12 同理） |
@@ -928,24 +965,23 @@ $ echo "mem 91" | tinyactor attach /tmp/ta.sock      # 从标准输入喂命令
 
 **实测（M3 / macOS，2026-06，负载机器）**
 
-夹具：`test/run_1m_inspect.sh`（**opt-in**，`make test-1m-inspect`，不进 `make test`/CI；夹具落在
-`feat/inspect-t7` 支线，本树目前只有 `test/run_1m_actor.sh`）；
-机器 Apple M3 / 16 GB / macOS 23.6.0（arm64），负载均值 3.0–3.8（**不安静** —— 噪声门打折看）；
-每格 3 个样本的中位数、跑 2 趟；复现：`make test-1m-inspect`（`test/run_1m_inspect.sh`，opt-in）。
+夹具：`test/run_1m_inspect.sh`（**opt-in**，`make test-1m-inspect`，不进 `make test`/CI）；
+机器 Apple M3 / 16 GB / macOS 23.6.0（arm64），负载均值 3.0–7.6（**不安静** —— 噪声门打折看）；
+每条时序 5 个样本的中位数（`TA_1M_REPEAT=5`；单次/3 次的首样本恒冷，不能当中位数）。
+复现：`make test-1m-inspect`。
 
 | # | 这一条实测到的 | 值（run1 / run2） | 门 | 结果 |
 |---|---|---|---|---|
-| 8 | `proc.list limit=10`（1M actor） | **0.052 / 0.068 ms**，`next_offset=10`，`truncated=false` | <100 ms | PASS（~1500×） |
-| 19 | 名字表 / `Proc` 形状 / RSS | 抽样 1000 行 `name` 全 `null`（0 条名字）；字段数 **44**、`sizeof(Proc)`=336（base ↔ HEAD 相同）；RSS 1022416 / 1023568 KB；稳态 CPU 0.10% / 0.07% | RSS ≤1536 MiB；CPU <3.0% | PASS |
-| 26 | `heap.stats {top:10}`（1M actor） | **51.6 / 69.2 ms**（单个样本 52–103 ms） | <100 ms | PASS，**余量只 ~1.5–1.9×**（D1） |
+| 8 | `proc.list limit=10`（1M actor） | **0.060 / 0.267 ms**，`next_offset=10`，`truncated=false` | <100 ms | PASS |
+| 19 | 名字表 / `Proc` 形状 / RSS | 抽样 1000 行 `name` 全 `null`（0 条名字，`proc_names==NULL`/`cap==0`）；字段数 **44**、`sizeof(Proc)`=336（base ↔ HEAD 相同）；RSS ≈1.02 GB（1022416 / 1023568 KB）；稳态 CPU 0.10% / 0.07% | RSS ≤1536 MiB；CPU <3.0% | PASS |
+| 26 | `heap.stats {top:10}`（1M actor） | **38.7 ms**（5 次中位数，base 69 ms，−44%；另一负载档 38.2 vs 82.3 ms）；冷首样本 ~287 ms 不当中位数 | <100 ms | PASS（余量 >2×） |
 | 28 | 采样开销（`shift=18` vs 关） | RSS **+0.13% / −0.29%**；CPU 0.10→0.13%、0.07→0.03%（在 10 ms 分辨率噪声底）；spawn ±40% 噪声（符号都翻） | 回归 ≤2% | **SKIP**（本机不安静，待安静机器重跑） |
 | 31 | 1M actor 活着时 `prof.dump` | **0.282 / 0.309 ms**；2 个文件落盘（`alloc-3.json/folded`）；`top.alloc[0]=churn`；dump 后 `prof.status` 0.043–0.130 ms、`proc.list` 0.125–0.229 ms；两趟退出码 0 | ≤1 s | PASS（~3000×） |
 
-- **26 余量只 ~1.5–1.9×**（run1 第一个样本 103.2 ms 已经越线，中位数才过）：根因是 O(N)×4 对锁 ——
-  `vm_proc_meta`（`src/api.c`）被 `inspect_heap_scan`（`lib/inspect.c`）每个 actor 调一次；
-  64 槽/批（`VM_PROC_SCAN_BATCH`）只省了「找槽」，没省每槽那 4 对锁；200k 对照只 11.3 ms ⇒
-  线性放大到 1M 就贴着 100 ms 门。**修法候选**（未做，D1 备查）：批量元数据读（一批一次
-  `procs_lock`，一次拷多槽）、或把时间门的口径换成「5 次取中位数」。
+- **26 已修**：`vm_proc_meta`（`src/api.c`）改成一次 `procs_lock` 临界区读到底，
+  `wait_lock` 只在 `WAIT_IO` 取，`mbox_lock` 每 actor 一次；配合名字表哈希（未命名 0 字节），
+  1M 中位数从 base 69 ms 降到 38.7 ms（`.pge/eval-p3-t8.md`）。冷首样本是首次摸 1 GB arena
+  的缺页 + cache 冷，所以门按 5 次中位数。
 - **28 还没有结论**：本机负载噪声（spawn ±40%）比要测的 2% 大两个数量级，脚本只能 SKIP ——
   要一台安静机器重跑 `make test-1m-inspect`。
 - 口径提醒（D3）：`test/run_1m_actor.sh` 在 macOS 上跑不了（读 `/proc`，exit 2）；
@@ -966,7 +1002,7 @@ $ echo "mem 91" | tinyactor attach /tmp/ta.sock      # 从标准输入喂命令
    「暂无数据」路径不必要的复杂化；`serve_unix` 的监听 fd 用 `poll` 盯（macOS 上 `shutdown`
    叫不醒 `accept`，靠 50 ms `poll` 超时看 `stopping`）。
 5. **`serve_unix` 的 accept 必须在服务线程里做**：在调用它的 worker 里 accept 会把一个
-   worker 堵在 `do_ccall` 里，还让 `busy_workers > 0`，死锁判据（`scheduler.c:1390-1393`）就永远不报，
+   worker 堵在 `do_ccall` 里，还让 `busy_workers > 0`，死锁判据（`scheduler.c` 的 `DEADLOCK_IDLE_MS` 空窗分支）就永远不报，
    `NWORKERS=1` 时整机假活（`socket`/`bind`/`listen` 非阻塞，就在 cfunc 里同步建好交给服务线程）。另：要 `unlink` 陈旧 socket；`sun_path` 满长提前报
    `ENAMETOOLONG`（macOS 104，`lib/net.c:139-145`）。
 6. **服务线程不是池线程**（`tls_worker_slot == -1`，`scheduler.c:1213`）：退出漏斗不等它（§5.6）。
@@ -982,13 +1018,17 @@ $ echo "mem 91" | tinyactor attach /tmp/ta.sock      # 从标准输入喂命令
    + 认领/释放各一次原子写，那是新机制）。
 10. **`inspect.name` 的内存归属**：`strdup` 的串在 `proc_die` 删条目时 free、`vm_free` 清表兜底；
     重复命名=覆盖并 free 旧串；长度上限 32 B（超长截断）；无此 pid → `-1` 静默忽略。
-    名字表是**只存已命名项**的动态数组/开放寻址哈希（**不许 `calloc(procs_cap, …)`**，那是 8 MB）。
+    名字表是**只存已命名项的 pid 键开放寻址哈希**（`proc_name_hash(pid)=pid*2654435761`，线性探测、
+    前移删除；`src/api.c` 的 `vm_proc_name_set` / `vm_proc_name_clear`）—— 不许 `calloc(procs_cap, …)`
+    （那是 8 MB）。未命名时 `proc_names==NULL`/`count==0`/`cap==0`（0 字节）；首次命名懒建 `cap=16`，
+    `(count+1)*10 > cap*7` 翻倍；最后一个名字清掉即 `free` 表并归零。ABI 不动：复用 `ta.h` 的
+    `proc_names/count/cap`，`TA_ABI_VERSION=12`（`ta.h:44`）。
     名字表**由 `procs_lock` 保护**：`proc.list`/`vm.dump`/`heap.stats` 已在同一个临界区里读名字
     （不额外上锁、不与「`procs_lock` → `mbox_lock`」的锁序打架），`proc_die` 删条目正好落在
     `:605-608` 那段持锁区。**崩溃报告那行也走这条路**：`crash_report_write` 的调点
-    （`scheduler.c:599`）在 `:605` 拿 `procs_lock` **之前**、无锁 —— 所以 `proc_die` 要在 `:596`
-    之前开一个 `procs_lock` 短临界区把名字拷进栈缓冲 `char name[33]`，`:599` 只吃这个缓冲（§5.6 的
-    场景 10 靠它）；直接传 `vm_proc_name_get` 的裸指针就是 UAF + data race。
+        （`scheduler.c:656` 调点）在 `:661` 拿 `procs_lock` **之前**、无锁 —— 所以 `proc_die` 要在 `:656`
+    之前先开一个 `procs_lock` 短临界区把名字拷进栈缓冲 `char name[33]`，`:656` 只吃这个缓冲
+    （§5.6 的场景 10 靠它）；直接传 `vm_proc_name_get` 的裸指针就是 UAF + data race。
 11. **不是快照**：`vm.dump` 跨多个 proc 读，中间有生灭；`next_offset` 分页也不是一致视图。
     文档与 `describe` 的 `summary` 都写「best-effort」。
 12. **风险清单**：(a) 调度/分配/GC 的指令循环**不加分支**（§5.3 方案 B 被拒的理由），但被改的既有函数不止一个：
@@ -1139,13 +1179,34 @@ $ echo "mem 91" | tinyactor attach /tmp/ta.sock      # 从标准输入喂命令
     「一屏看完一个方法」变成「三处跳」。**门槛：>3.5k 行再谈**。也**不抽共享 C 测试头**（每个
     `test/inspect/*.c` 自带 mini 断言）：抽头就要维护那套断言 API，而每个夹具只有几十行。
 41. **已知缺口的实测回填**（`test/run_1m_inspect.sh`）：
-    - **D1 `heap.stats` 在 1M 余量只 ~1.5–1.9×**（`vm_proc_meta` 4 对锁/actor，单样本 103 ms 已越
-      100 ms 门）—— 修法候选：批量元数据读，或把门改成中位数（§6 实测）。
+    - **D1 `heap.stats` 在 1M 的 52–69 ms 余量不足**已修（`vm_proc_meta` 单临界区 +
+      名字表哈希，38.7 ms；`REPEAT=5` 取中位数，§6）。
     - **D3 `test/run_1m_actor.sh` 在 macOS 上跑不了**（读 `/proc`，exit 2）：`test/run_1m_inspect.sh`
-      （`feat/inspect-t7` 支线）
       用 `ps` 复刻了它的稳态 RSS / CPU 两项口径（`make test-1m-inspect`，opt-in）。
-    - **D5 采样可见性**：活集 ≲128 KiB 的 actor 在 `shift=18` 下**恒 0 样本**（§7-25 的边界，实测复现）
+        - **D5 采样可见性**：活集 ≲128 KiB 的 actor 在 `shift=18` 下**恒 0 样本**（§7-25 的边界，实测复现）
       —— 这正是 §6-27 那句前提的来源；要采它们只能把 `alloc_sample_bytes` 降到 4096。
+
+**Phase 3 落地取舍（已知设计，不是待修 bug）：**
+
+42. **目录由客户端建**（`events_setup` / `flame_go` 的 `fs.mkdir_p`，`tools/inspect_client.ta`）：
+    服务端只 `stat` + `S_ISDIR`，不存在的 dir 一律 `-32602`。代价：从别的机器 attach 时要在
+    *目标机*预先建目录，否则先建本地目录也没用；好处是服务端不替调用方写文件系统。
+43. **名字表改 pid 开放寻址哈希**（§7-10）：未命名 0 字节，1M 命名/清表的代价从 706× 比值降到
+    0.85×（`.pge/eval-p3-t8.md`）。代价：哈希常数与槽位进了白盒测试；ABI 不 bump（复用字段）。
+44. **死锁判据从「2 拍 × 100 ms」语义改为「连续空窗 ≥200 ms」**（`DEADLOCK_IDLE_MS`，
+    `src/scheduler.c`）：采到 runnable 或 waiting 就把空窗起点清掉（`busy_workers`/`rq_count`/`wait_count` 三个量，见 `scheduler.c` 的死锁分支）。代价：真死锁最多晚
+    200 ms 报；换来的是唤醒交接那几毫秒的瞬态不再误杀测试驱动进程。
+45. **trace 活进程可读靠 `fflush`，不 fsync**（`TRACE_FLUSH_NS=100 ms`，`src/trace.c` 的
+    `drain_all`/`flush_buffers`；首批记录因 `last_flush_ns=0` 哨兵立刻落盘）：只写者线程碰
+    `FILE*`，空转轮零 syscall。代价：掉电丢最后 ~100 ms；好处是生产者路径零额外 I/O，
+    显式 `trace.flush` 保留 fsync 供测试/关停用。
+46. **`--json ps` 分片流式拼信封**（`ps_json_open/page/tail`，`tools/inspect_client.ta`）：
+    每页对象即时序列化输出，30 万 actor 客户端 RSS ~4 MB。代价：中途失败时 stdout 是半截
+    JSON，只有 rc=0 才承诺完整文档，`?`/`quit` 在 `--json` 下无输出；换来的是不再把集合攒进
+    64 MiB actor arena（旧实现 ~2.5 万 actor 就 `'oom`）。
+47. **`lib/json` 的已知性能缺口**：`try_parse` 是 O(n²)（实测 23 KB → 22 ms、117 KB → 859 ms，
+    `.pge/review-phase3a.md`；`write` 也按 dict 顺序逐段拼，`lib/json.ta:783-877`）。当前上限是
+    1000 行/页、单行 1 MiB，门内不构成瓶颈；真要做大批量脚本查询再换解析器，不为此改协议。
 
 ## 8. 决策清单对照
 
@@ -1158,9 +1219,9 @@ $ echo "mem 91" | tinyactor attach /tmp/ta.sock      # 从标准输入喂命令
 | D5 | P0 = T0 + T1，T2 推迟 | ✅（T1 拆细） | `trace.set` 与 `trace.groups` 拆开，`on:false` 推迟 |
 | D6 | 专用 pthread | ✅ | §4 D6、§5.1 |
 | D7 | 永不 STW、best-effort | ✅（pin 论据重写） | §5.3/§5.4：只有 `WAIT_RECV`（mbox_lock pin）与表内 `DEAD`（procs_lock pin）走栈；`WAIT_IO`/`RUNNING` 只报元数据 |
-| D8 | 名字由应用设 | ✅（存法改） | 只存已命名项的动态表（§5.2、§7-10） |
+| D8 | 名字由应用设 | ✅（存法改） | 只存已命名项的 pid 哈希（§5.2、§7-10） |
 | D9 | trace 运行时武装、inspect 不留痕 | ✅（`prof.stop` 不调 `prof_finish`；`prof_finish` 见 `inspect_armed` 就只清表） | §5.5/§5.6：运行期与退出都不打 stdout/stderr、不落 `prof-live.*` |
-| D10 | 客户端 `tinyactor attach` | ✅（改成入库 `.tabc` + `run_image`） | §5.7 |
+| D10 | 客户端 `tinyactor attach` | ✅（镜像不入库 + `run_image`） | §5.7 |
 | §8-1 | 活着的 actor 在现场 | ✅ | 场景 2–10 |
 | §8-2 | 进程级内存账 | ✅ | 改成做了：`heap.stats`（§5.8）—— 峰值 RSS + 已测到的 arena 汇总 + mbox 总和 |
 | §8-3 | mailbox / 等待关系的横向视角 | 🟡 partial | 给 `mbox_count`/`mbox_bytes`/`watchers`/`recv_deadline_ms`；「谁等谁」的图不上 |
