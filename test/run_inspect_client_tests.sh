@@ -17,10 +17,16 @@
 #   - `flame`：自己开的（prof.start → 等武装 → 等够秒 → prof.dump → 自己
 #     prof.stop）、`--profile` 已经在采的进程（只 dump 不 stop，cpu_armed 仍
 #     为 true）、`flame alloc` 对 `--profile` 进程回那句人话 + 非 0；
+#   - 假服务端（test/inspect/fake_server.ta，不用 python/socat）：describe 回
+#     protocol 2 → 客户端必须拒绝并退出非 0；protocol 1 的合成对端（不跑调度
+#     器）给「大输入 / 不守时 / 换 cwd」这些只能靠对端配合的门用：200k 行
+#     `ps` 的流式（峰值 RSS 门）、prof.start 收了却一直没武装时的收尾
+#     （prof.stop）、`--out` 相对路径按客户端 cwd 解析；
+#   - `--json` 信封：`ps` 的结果是真实的 {procs,truncated}（不是 null），
+#     `id` 是这条命令的第一条请求；
+#   - `?` 的命令表与坏参数 usage 行同源（提示里的用法能在表里原样找到）；
 #   - 场景 7：1 worker + 池子被 flock 冻住时 `vm` / `ps` / `where` 的墙钟耗时
-#     （记数字，不设硬门：CI 机器忙时 100 ms 不是稳定承诺）；
-#   - 假服务端（同目录现编的 TA 小程序，不用 python/socat）：describe 回
-#     protocol 2 → 客户端必须拒绝并退出非 0。
+#     （记数字，不设硬门：CI 机器忙时 100 ms 不是稳定承诺）。
 #
 # 脚本不写死 dylib 名：tavm 按编译期的 MOD_SUFFIX 懒装载对应变体。
 set -u
@@ -37,7 +43,6 @@ SPAWNED=""
 cleanup() {
   local p
   for p in $SPAWNED; do disown "$p" 2>/dev/null; kill -9 "$p" 2>/dev/null; done
-  rm -f "$PROJECT_DIR/build/inspect_client_fake_server.ta"
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -57,61 +62,11 @@ if ! "$PROJECT_DIR/tinyactor" build "$SCRIPT_DIR/inspect/fixture.ta" "$FIXTURE" 
   exit 1
 fi
 
-# 假服务端（protocol != 1）：TA 小程序，和别的夹具一样现编 —— 不为一个负例
-# 引入 python/socat 这种外部依赖。源码得落在仓库树的 build/（gitignored）里：
-# import 解析的根是从**入口源文件**向上找 vendor/，$WORK 在 /var/folders 下
-# 够不着它。
-FAKE_SRC="$PROJECT_DIR/build/inspect_client_fake_server.ta"
-mkdir -p "$PROJECT_DIR/build"
-cat >"$FAKE_SRC" <<'EOF'
-import "tinyactor:lib/list"
-import "tinyactor:lib/net"
-import "tinyactor:lib/os"
-import "tinyactor:lib/str"
-import "tinyactor:lib/time"
-
-// 假服务端：accept 一个连接，读一行（客户端发的 describe），回 protocol 2，
-// 停一下再关。只服务一个连接，自己退出。
-fn read_head(fd, acc) {
-  match net.read(fd, 1024) {
-    s when string?(s) ->
-      if str.index_of(acc <> s, "\n") >= 0 { acc <> s } else { read_head(fd, acc <> s) }
-    'eof -> acc
-    -1 -> acc
-    _ -> read_head(fd, acc)
-  }
-}
-
-fn serve(lfd) {
-  print("READY")
-  match net.accept(lfd) {
-    c when int?(c) && c >= 0 -> {
-      let _ = read_head(c, "")
-      let _ = net.write(c, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocol\":2,\"runtime\":\"tinyactor\",\"version\":\"fake\",\"pid\":1,\"workers\":1,\"commands\":[]}}\n")
-      let _ = time.sleep(300)
-      let _ = net.close(c)
-      0
-    }
-    _ -> serve(lfd)
-  }
-}
-
-fn main() {
-  let args = os.args()
-  let sock = match list.nth(args, 1) {
-    s when string?(s) -> s
-    _ -> ""
-  }
-  match net.listen_unix(sock) {
-    lfd when int?(lfd) && lfd >= 0 -> serve(lfd)
-    _ -> {
-      print("FAKE-BIND-FAIL")
-      1
-    }
-  }
-}
-EOF
-if ! "$PROJECT_DIR/tinyactor" build "$FAKE_SRC" "$WORK/fake_server.tabc" \
+# 假服务端：源码入库在 test/inspect/fake_server.ta（protocol 2 的负例 + protocol 1
+# 的合成对端），和别的夹具一样当场编成 $WORK 下的 .tabc —— 不为一个负例引入
+# python/socat 这种外部依赖，也不在 build/ 里生成源码。
+if ! "$PROJECT_DIR/tinyactor" build "$SCRIPT_DIR/inspect/fake_server.ta" \
+    "$WORK/fake_server.tabc" \
     >"$WORK/fake-build.log" 2>&1; then
   echo -e "${RED}❌ FAIL${NC} (fake server build failed)"
   sed 's/^/    | /' "$WORK/fake-build.log" | tail -12
@@ -198,6 +153,22 @@ verdict() {
   fi
 }
 
+# start_fake_p1 <名字> <总行数> <arm>：起一个 protocol 1 的**合成**假服务端
+# （test/inspect/fake_server.ta 的 p1 模式）。socket 记在 FAKESOCK_<名字>，
+# 请求日志记在 FAKEREQ_<名字>（每个请求一行原样：断言「客户端到底发了什么」），
+# 对端自己的 cwd 记在 FAKECWD_<名字>（和客户端 cwd 刻意不同：相对路径的错
+# 就活在两个 cwd 的差上）。它只接一个连接就退场，所以一个用例起一个。
+start_fake_p1() {
+  local name="$1"; shift
+  local sock="$WORK/$name.sock" cwd="$WORK/srvcwd-$name"
+  mkdir -p "$cwd"
+  eval "FAKESOCK_$name='$sock'"
+  eval "FAKEREQ_$name='$WORK/$name.req'"
+  eval "FAKECWD_$name='$cwd'"
+  start_fixture "$name" "$sock" sh -c 'cd "$1" && shift && exec "$@"' sh "$cwd" \
+    "$TAVM" -q "$WORK/fake_server.tabc" p1 "$sock" "$@" "$WORK/$name.req"
+}
+
 # ---------------------------------------------------------------- 起夹具
 
 SOCK_M="$WORK/m.sock"    # meta：parked / wait_io / running / 死掉的，命令齐全
@@ -213,7 +184,7 @@ start_fixture oom "$SOCK_O" "$TAVM" -q "$FIXTURE" oom "$SOCK_O" || fixtures_ok=0
 start_fixture prof "$SOCK_P" "$TAVM" -q "$FIXTURE" prof "$SOCK_P" || fixtures_ok=0
 start_fixture profiled "$SOCK_PP" "$TAVM" "--profile=$WORK/pp.prof" -q "$FIXTURE" prof "$SOCK_PP" || fixtures_ok=0
 start_fixture stuck "$SOCK_S" env NWORKERS=1 "$TAVM" -q "$FIXTURE" stuck "$SOCK_S" || fixtures_ok=0
-start_fixture fake "$SOCK_F" "$TAVM" -q "$WORK/fake_server.tabc" "$SOCK_F" || fixtures_ok=0
+start_fixture fake "$SOCK_F" "$TAVM" -q "$WORK/fake_server.tabc" protocol2 "$SOCK_F" || fixtures_ok=0
 
 if [ "$fixtures_ok" -ne 1 ]; then
   echo -e "${RED}❌ FAIL${NC} (a fixture did not start)"
@@ -241,6 +212,29 @@ fi
 # 一次性 --json：给方法名，回一行包好的 JSON-RPC。
 attach_run "$SOCK_M" --json vm.stats
 verdict json-oneshot 0 '"jsonrpc":"2.0"' -
+
+# `--json ps`：信封里是**这条命令的真实结果**（合成出来的 {procs,truncated}），
+# 不是 `null`；`id` 是这条命令的**第一条**请求（握手占了 1，命令从 2 起），
+# 不是最后一条 —— proc.list 翻了几页就有几条。
+attach_run "$SOCK_M" --json ps --limit 2
+if [ "$RC" = 0 ] && printf '%s' "$OUT" | grep -qF '"id":2' \
+   && printf '%s' "$OUT" | grep -qF '"procs":[' \
+   && printf '%s' "$OUT" | grep -qF '"truncated":true' \
+   && ! printf '%s' "$OUT" | grep -qF '"result":null' \
+   && ! printf '%s' "$OUT" | grep -qF '"id":3'; then
+  ok json-ps-result
+else
+  bad json-ps-result "rc=$RC out=[$(printf '%s' "$OUT" | cut -c1-160)]"
+fi
+
+# 两条请求的命令（proc.info + proc.stack）：信封 id 仍是第一条（2），不是 3。
+attach_run "$SOCK_M" --json where 1
+if [ "$RC" = 0 ] && printf '%s' "$OUT" | grep -qF '"id":2' \
+   && ! printf '%s' "$OUT" | grep -qF '"id":3'; then
+  ok json-envelope-first-id
+else
+  bad json-envelope-first-id "rc=$RC out=[$(printf '%s' "$OUT" | cut -c1-120)]"
+fi
 
 # 一次性 --json + 服务端拒绝：仍是一行合法 JSON，但退出码 1。
 attach_run "$SOCK_M" --json where 999
@@ -363,6 +357,25 @@ else
   bad repl-basic "rc=$RC out=[$(printf '%s' "$OUT" | head -4 | tr '\n' '|')] err=[$(printf '%s' "$ERR" | head -2 | tr '\n' '|')]"
 fi
 
+# `?` 的命令表与坏参数提示里的 usage 行由**同一份**子命令表生成：提示给出的
+# 用法必须能在 `?` 的表里原样找到（两处手抄迟早漂移）。
+attach_pipe '?\nps --bogus\nflame nope\nmem 1 --diff xyz\nevents on bogus\nquit\n' "$SOCK_M"
+conv_ok=1
+conv_detail=""
+for c in ps flame mem events; do
+  syn="$(grep -F "usage: tinyactor attach <sock> $c " "$WORK/last.err" | head -1 \
+    | sed 's|.*usage: tinyactor attach <sock> ||')"
+  if [ -z "$syn" ] || ! grep -qF "  $syn" "$WORK/last.out"; then
+    conv_ok=0
+    conv_detail="$conv_detail $c=[$syn]"
+  fi
+done
+if [ "$RC" = 0 ] && [ "$conv_ok" = 1 ]; then
+  ok usage-table-converge
+else
+  bad usage-table-converge "rc=$RC missing:$conv_detail"
+fi
+
 # 客户端收到 EOF 之后不再发命令：stdin 读完就干净退出 0（§5.9 例 8 的
 # `echo "mem 91" | tinyactor attach` 就是这条路，不许报错）。
 attach_pipe 'vm\n' "$SOCK_M"
@@ -454,6 +467,98 @@ F4="$WORK/f4"
 attach_run "$SOCK_PP" flame alloc 0.3s --out "$F4"
 verdict flame-alloc-not-armed 2 - "alloc 采样未武装"
 
+# ---------------------------------------------------- 合成对端：规模 / 路径 / 超时
+
+# 200k 行的对端 + 客户端 RSS 门：`ps` 必须**流式**（一页一页 filter → 表格 →
+# 打），不许把行攒起来。攒的那条路在 200k 行就把客户端自己的 arena（64 MiB）
+# 撑爆了（0 行输出 + rc=1）；流式只占一页，峰值 RSS 也就几 MB。
+if start_fake_p1 big 200000 0; then
+  maxrss=0
+  "$PROJECT_DIR/tinyactor" attach "$FAKESOCK_big" ps \
+    >"$WORK/ps200k.out" 2>"$WORK/ps200k.err" &
+  cpid=$!
+  while kill -0 "$cpid" 2>/dev/null; do
+    r="$(ps -o rss= -p "$cpid" 2>/dev/null | tr -d ' ')"
+    if [ -n "$r" ] && [ "$r" -gt "$maxrss" ]; then maxrss="$r"; fi
+    sleep 0.2
+  done
+  wait "$cpid"; RC=$?
+  nlines="$(wc -l <"$WORK/ps200k.out" | tr -d ' ')"
+  if [ "$RC" = 0 ] && [ "$nlines" = 200001 ] && [ "${maxrss:-0}" -lt 122880 ] \
+     && ! grep -qF "truncated" "$WORK/ps200k.out"; then
+    ok "ps-stream-200k (rows=200000 peak_rss=${maxrss}KB < 122880KB)"
+  else
+    bad ps-stream-200k "rc=$RC lines=$nlines peak_rss=${maxrss}KB out=[$(head -1 "$WORK/ps200k.out")] err=[$(head -1 "$WORK/ps200k.err")]"
+  fi
+else
+  bad ps-stream-200k "fake p1 big did not start"
+fi
+
+# `--out` 的相对路径按**客户端** cwd 解析（写进 params.dir 的已是绝对路径）：
+# 两边 cwd 不同时，文件该落在敲命令的地方，服务端 cwd 下不许被建出空目录。
+# 默认值（ta-trace / ta-flame）同理。
+CWD_DIR="$WORK/cwd"
+mkdir -p "$CWD_DIR"
+# 物理路径：客户端 fs.cwd() 给的是 pwd -P 那一份（macOS 上 /var → /private/var）。
+CWD_DIR="$(cd "$CWD_DIR" && pwd -P)"
+
+# out_dir_case <用例名> <假服务端名字> <期望目录名> <期望 params.dir> <命令...>
+out_dir_case() {
+  local cname="$1" fname="$2" want="$3" wantdir="$4"; shift 4
+  local sock req
+  eval "sock=\$FAKESOCK_$fname"
+  eval "req=\$FAKEREQ_$fname"
+  ( cd "$CWD_DIR" && "$PROJECT_DIR/tinyactor" attach "$sock" "$@" ) \
+    >"$WORK/last.out" 2>"$WORK/last.err"
+  RC=$?
+  local scwd
+  eval "scwd=\$FAKECWD_$fname"
+  if [ "$RC" = 0 ] && [ -d "$CWD_DIR/$want" ] && grep -qF "\"dir\":\"$wantdir\"" "$req" \
+     && [ ! -e "$scwd/$want" ]; then
+    ok "$cname"
+  else
+    bad "$cname" "rc=$RC dir=$want insrv=$([ -e "$scwd/$want" ] && echo yes || echo no) got=[$(grep -oE '"dir":"[^"]*"' "$req" 2>/dev/null | head -1)] err=[$(head -1 "$WORK/last.err")]"
+  fi
+}
+
+if start_fake_p1 ev 0 0; then
+  out_dir_case out-dir-events-cwd ev tr "$CWD_DIR/tr" events on sched --out tr
+else
+  bad out-dir-events-cwd "fake p1 ev did not start"
+fi
+
+if start_fake_p1 evdef 0 0; then
+  out_dir_case out-dir-events-default evdef ta-trace "$CWD_DIR/ta-trace" events on sched
+else
+  bad out-dir-events-default "fake p1 evdef did not start"
+fi
+
+if start_fake_p1 fl 0 1; then
+  out_dir_case out-dir-flame-cwd fl fl "$CWD_DIR/fl" flame cpu 0.3s --out fl
+else
+  bad out-dir-flame-cwd "fake p1 fl did not start"
+fi
+
+if start_fake_p1 fldef 0 1; then
+  out_dir_case out-dir-flame-default fldef ta-flame "$CWD_DIR/ta-flame" flame cpu 0.3s
+else
+  bad out-dir-flame-default "fake p1 fldef did not start"
+fi
+
+# prof.start 收了却一直没武装的对端：等到超时也不能把那一轮采集留成孤儿 ——
+# 收尾补一刀 prof.stop（幂等），并说清这是「已尝试停止」。
+if start_fake_p1 tmo 0 0; then
+  attach_run "$FAKESOCK_tmo" flame cpu 1s --out "$WORK/tmo-out"
+  if [ "$RC" = 2 ] && printf '%s' "$ERR" | grep -qF "已尝试停止" \
+     && grep -qF '"method":"prof.stop"' "$FAKEREQ_tmo"; then
+    ok flame-timeout-stops
+  else
+    bad flame-timeout-stops "rc=$RC err=[$(printf '%s' "$ERR" | head -2 | tr '\n' '|')] stops=[$(grep -cF '"method":"prof.stop"' "$FAKEREQ_tmo" 2>/dev/null)]"
+  fi
+else
+  bad flame-timeout-stops "fake p1 tmo did not start"
+fi
+
 # ---------------------------------------------------------------- 场景 7
 
 # timed <命令...>：perl hi-res 钟量墙钟毫秒 + 退出码（一次输出 "<ms> <rc>"）。
@@ -513,7 +618,7 @@ reports="$(sanitizer_reports "$LOG")"
 if [ -z "$(grep -F "FAIL - " "$LOG")" ] && [ -z "$reports" ]; then
   grep -F "PASS - " "$LOG"
   npass="$(grep -cF "PASS - " "$LOG")"
-  echo -e "${GREEN}✅ PASS${NC} (inspect-client: $npass cases: 3 call shapes + flame 谁开的谁关 + fake protocol + scenario 7)"
+  echo -e "${GREEN}✅ PASS${NC} (inspect-client: $npass cases: 3 call shapes + flame 谁开的谁关 + 流式 ps / 超时收尾 / --out 路径 + fake protocol + scenario 7)"
   PASSED=$((PASSED + 1))
 else
   echo -e "${RED}❌ FAIL${NC} (inspect-client: $(grep -cF 'FAIL - ' "$LOG") failed)"

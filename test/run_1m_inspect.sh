@@ -14,10 +14,12 @@
 #                   稳态 CPU、RSS 数字；**只报数字、不设硬门**——并行机器噪声大）
 # 每条时序跑 $TA_1M_REPEAT 次取中位数。
 #
-# 客户端不是 `tinyactor attach`（Phase 3 还没做）：夹具开 inspect 的 unix socket，
-# 客户端是一段 python3 的 AF_UNIX 行协议（$WORK/rpc.py，没有别的依赖）。计时在
-# 客户端量：从 connect() 前到把响应行读完（=「客户端看到答话」），判据的口径。
-# -32000（忙拒）是协议里的正常回包，重试并计数。
+# 客户端**刻意**是 python3 的 AF_UNIX 行协议（$WORK/rpc.py，没有别的依赖）：
+# 这里量的是服务端时序，不该掺进客户端自己的编译/镜像/CLI 开销。夹具开
+# inspect 的 unix socket，计时在客户端量：从 connect() 前到把响应行读完
+# （=「客户端看到答话」），判据的口径。-32000（忙拒）是协议里的正常回包，
+# 重试并计数。真 TA 客户端（`tinyactor attach`）只在趟 B 当一条烟雾
+# （ps --limit 10），不承担时间门。
 #
 # 环境变量：
 #   TA_1M_N               worker 数，默认 1000000（缩小规模：200000，sanitizer 用）
@@ -26,6 +28,9 @@
 #   TA_1M_SPAWN_TIMEOUT   等 spawn 完的上限秒，默认 1800
 #   TA_1M_KEEP=1          保留临时目录（现场排查）
 #   TA_INSPECT_TAVM       换一个 tavm（树外 TSAN 副本用；默认 $PROJECT_DIR/tavm）
+#   TA_1M_EXPECT_SAN=1    预期跑的是 sanitizer 副本：场景 26 的时间门降为 SKIP
+#                         （锁插桩把 4×N 次锁操作放大约 10 倍），让「报告数 = 0」
+#                         吃掉退出码 —— 有报告就 rc≠0，没报告就 rc=0
 #
 # 判据（逐字照 §6）：8/26 响应 <100 ms；31 dump ≤1 s；19/28 沿用 run_1m_actor.sh
 # 的门（RSS <1536 MiB、稳态 CPU <3.0%）。场景 19 的「Proc 字段数不变」现场数
@@ -37,9 +42,10 @@
 #
 # 这些时间门是 **plain 构建（-O2）** 的门。sanitizer 副本要的是另一半：有 1M actor
 # + 采样开着也不报一条竞争 —— 树外 `git archive HEAD` 一份、`make TSAN=1 all`，再
-# `TA_INSPECT_TAVM=<副本>/tavm TA_1M_N=200000 bash test/run_1m_inspect.sh`：
-# 报告数必须是 0（B/sanitizer 门就在查这个）；但场景 26 在 TSAN 下会超（锁插桩
-# 把 4×N 次锁操作放大约 10 倍），那是插桩的代价，不是回归。
+# `TA_INSPECT_TAVM=<副本>/tavm TA_1M_N=200000 TA_1M_EXPECT_SAN=1 bash
+# test/run_1m_inspect.sh`：报告数必须是 0（B/sanitizer 门就在查这个），且
+# `TA_1M_EXPECT_SAN=1` 把场景 26 的时间门降为 SKIP（锁插桩把 4×N 次锁操作
+# 放大约 10 倍，那是插桩的代价，不是回归）—— 这样退出码就只代表「报告数 = 0」。
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -60,6 +66,8 @@ CPU_LIMIT=3.0
 PROC_FIELDS_MAX=44  # base 8d5aff6 的 struct Proc 字段数
 SCAN_BATCH_MAX=64   # §6-26：分块持锁 ≤64 槽/次
 SAMPLE_BYTES=262144 # §6-28：shift=18
+EXPECT_SAN="${TA_1M_EXPECT_SAN:-0}" # 1 = 跑的是 sanitizer 副本（场景 26 时间门降为 SKIP）
+CLIENT_IMG="$PROJECT_DIR/tools/inspect_client.tabc"
 
 SKIPPED=0
 RPC_OUT=""
@@ -595,7 +603,15 @@ run_off() {
         # 一批就是它在一次 procs_lock 里）。
         batch="$(awk '/^#define VM_PROC_SCAN_BATCH / { print $3; exit }' "$PROJECT_DIR/ta.h")"
         detail="中位数 ${MEDIAN_MS} ms（${REPEAT} 次: ${PER_RUN}）, actors_total=$total, actors_measured=$measured, arena_sum=$arena, heap_used_sum=$used, mbox_bytes_total=$mbox, peak_rss_bytes=${peak}（ps RSS ${rss_ps} KB）, top=$(rpc_field "$LAST_RPC" result.top.length), VM_PROC_SCAN_BATCH=${batch:-?}"
-        if lt "$MEDIAN_MS" "$RESP_LIMIT_MS" && [ -n "$batch" ] && [ "$batch" -le "$SCAN_BATCH_MAX" ] &&
+        if [ "$EXPECT_SAN" = 1 ]; then
+            # sanitizer 副本：时间门降为 SKIP（锁插桩的代价），结构判据照旧。
+            if [ -n "$batch" ] && [ "$batch" -le "$SCAN_BATCH_MAX" ] &&
+                [ "$total" -ge "$N" ] && [ "$measured" -gt 0 ]; then
+                scene_skip 26 "${detail}（TA_1M_EXPECT_SAN=1：时间门在 sanitizer 下不算数，判据是报告数 = 0）"
+            else
+                scene_fail 26 "$detail"
+            fi
+        elif lt "$MEDIAN_MS" "$RESP_LIMIT_MS" && [ -n "$batch" ] && [ "$batch" -le "$SCAN_BATCH_MAX" ] &&
             [ "$total" -ge "$N" ] && [ "$measured" -gt 0 ]; then
             scene_pass 26 "$detail"
         else
@@ -706,6 +722,38 @@ run_on() {
     ON_CPU="$STEADY_CPU"
     ON_RSS_KB="$STEADY_RSS_KB"
 
+    # --- TA 客户端烟雾：真 `tinyactor attach` 打这条 1M 的 socket（<100 ms 口径）---
+    # 只跑 limit=10：全量流式 ps 在 1M 上是 ~150 s（lib/json 的 try_parse 是
+    # O(n²)，已知问题，另记），不当门也不在 1M 上跑。镜像先备好：attach 首次
+    # 会现场编（~2 s），编译不能算进 <100 ms 的门；编译走仓库树的 tinyactor
+    # （客户端不带 sanitizer，与 TA_INSPECT_TAVM 指的树外副本无关）。
+    if [ ! -s "$CLIENT_IMG" ] || [ "$PROJECT_DIR/tools/inspect_client.ta" -nt "$CLIENT_IMG" ]; then
+        (cd "$PROJECT_DIR" && ./tinyactor build tools/inspect_client.ta tools/inspect_client.tabc) \
+            >"$WORK/client-build.log" 2>&1 ||
+            scene_fail "B/client-build" "客户端镜像编译失败（$WORK/client-build.log）"
+    fi
+    local smoke_rc smoke_ms smoke_lines smoke_detail
+    smoke_ms="$(python3 - "$SOCK" "$PROJECT_DIR/tinyactor" "$WORK/ps_smoke.out" <<'PY'
+import subprocess, sys, time
+sock, cli, out = sys.argv[1], sys.argv[2], sys.argv[3]
+t0 = time.perf_counter()
+with open(out, "w") as f:
+    rc = subprocess.call([cli, "attach", sock, "ps", "--limit", "10"],
+                         stdout=f, stderr=subprocess.STDOUT)
+print("%d %.0f" % (rc, (time.perf_counter() - t0) * 1000.0))
+PY
+)"
+    smoke_rc="${smoke_ms%% *}"
+    smoke_ms="${smoke_ms##* }"
+    smoke_lines="$(wc -l <"$WORK/ps_smoke.out" | tr -d ' ')"
+    smoke_detail="tinyactor attach ps --limit 10: ${smoke_ms} ms（门 <${RESP_LIMIT_MS} ms）, rc=${smoke_rc}, 输出 ${smoke_lines} 行"
+    if [ "$smoke_rc" = 0 ] && lt "$smoke_ms" "$RESP_LIMIT_MS" && [ "$smoke_lines" -ge 11 ] &&
+        grep -qF "! truncated: true" "$WORK/ps_smoke.out"; then
+        scene_pass "B/attach" "$smoke_detail"
+        else
+        scene_fail "B/attach" "$smoke_detail（rc=0 / <${RESP_LIMIT_MS} ms / ≥11 行 / 含 \`! truncated: true\` 四条全要过；输出在 $WORK/ps_smoke.out）"
+    fi
+
     # --- 场景 31：1M actor 活着时 prof.dump ≤1 s；dump 完 ps/prof.status 立即答 ---
     send_cmd churn
     if ! wait_log '^CHURNING$' 30; then
@@ -810,5 +858,5 @@ run_on || true
 
 echo "   机器: $(uname -sm), load $(load_avg)"
 print_summary
-echo -e "${YELLOW}SKIP${NC}: $SKIPPED 条（场景 28 只报数字，不设硬门）"
+echo -e "${YELLOW}SKIP${NC}: $SKIPPED 条（场景 28 只报数字，不设硬门；TA_1M_EXPECT_SAN=1 时场景 26 的时间门也降为 SKIP）"
 [ "$FAILED" -eq 0 ]

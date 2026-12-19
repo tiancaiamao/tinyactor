@@ -100,6 +100,11 @@ type Tb {
   Tb(ty : String, objs : Int, bytes : Int)
 }
 
+// Sub：子命令表的一行（`?` 的命令表与每条命令的 synopsis 同一份来源）。
+type Sub {
+  Sub(name : String, args : String, desc : String)
+}
+
 // ---------------------------------------------------------------- 输出
 
 // emit：一行一条打到 stdout。
@@ -568,9 +573,15 @@ fn sess_id(sess : Session) -> Int {
 
 // ---------------------------------------------------------------- 表
 
+// widths_of：表头各列的宽度（列宽的下界 —— 内容只会把它撑更宽）。
+fn widths_of(header : List(String)) -> List(Int) {
+  list.map(fn(h) { str.length(h) }, header)
+}
+
 // table：按列宽对齐（每列宽 = 该列最长的串，至少表头宽；最后一列不补空格）。
+// 整表一次成型；要边翻边打（ps）用 ps_emit，它跨页累积同一套 bump。
 fn table(header : List(String), rows : List(List(String))) -> List(String) {
-  let ws = list.foldl(fn(acc, r) { bump(r, acc) }, list.map(fn(h) { str.length(h) }, header), rows)
+  let ws = list.foldl(fn(acc, r) { bump(r, acc) }, widths_of(header), rows)
   cons(table_row(header, ws), list.map(fn(r) { table_row(r, ws) }, rows))
 }
 
@@ -677,6 +688,27 @@ fn has_flag(fl : List(Flag), name : String) -> Bool {
     option.Some(_) -> true
     option.None -> false
   }
+}
+
+// abs_path_dir：把一个目录参数解析成**客户端 cwd** 下的绝对路径。相对路径原样
+// 发给服务端就落在服务端 cwd —— 两边 cwd 不同时文件不在你以为的地方（客户端
+// 还会在自己的 cwd 下建一个空目录，而那正是这个参数想说的同一个地方）。
+fn abs_path_dir(d : String) -> String {
+  if str.length(d) > 0 && str.substr(d, 0, 1) == "/" {
+    d
+  } else {
+    match fs.cwd() {
+      result.Ok(c) -> path.join(c, d)
+      result.Err(_) -> d
+    }
+  }
+}
+
+// dir_flag：`--out DIR` —— 没给用 dflt，给了用给的那个；两者都按客户端 cwd
+// 解析（events / flame 共用的口径）。
+fn dir_flag(fl : List(Flag), name : String, dflt : String) -> String {
+  let d = fstr(fl, name)
+  abs_path_dir(if d == "" { dflt } else { d })
 }
 
 // to_int：严格十进制整数（str.parse_int），别的都是 None。
@@ -799,7 +831,7 @@ fn render_ps(res : json.Json) -> List(String) {
   table(ps_header(), rows)
 }
 
-fn cmd_ps(sess : Session, fl : List(Flag), pos : List(String)) -> Out {
+fn cmd_ps(sess : Session, fl : List(Flag), pos : List(String), json_mode : Bool) -> Out {
   if !null?(pos) {
     bad_out(sess, "ps", "ps takes no positional arguments")
   } else {
@@ -807,51 +839,79 @@ fn cmd_ps(sess : Session, fl : List(Flag), pos : List(String)) -> Out {
     if want_state != "" && !list.member(want_state, ps_states()) {
       bad_out(sess, "ps", "--state must be one of running / wait_recv / wait_io / dead")
     } else {
+      let want_name = fstr(fl, "name")
       match fint(fl, "limit", 1) {
         IBad(msg) -> bad_out(sess, "ps", msg)
-        IOk(lim) -> ps_loop(sess, 0, lim, want_state, fstr(fl, "name"), nil)
+        IOk(lim) -> ps_walk(sess, 0, lim, fn(p) { ps_keep(p, want_state, want_name) },
+          json_mode, nil, nil)
       }
     }
   }
 }
 
-// ps_loop：一页一页拿到 next_offset:null（或攒够 --limit 行）。acc 是逆序累加。
+// ps_walk：一页一页翻 proc.list（它只有 offset/limit）。**人读模式边翻边打**
+// —— 行不落内存 ⇒ O(1)：1M actor 也只占一页（filter → 表格 → 打）。
+// `--json` 要回**一个**结果对象（§5.9 例 8 的信封），那一份结果就是整个集合，
+// 攒的就是它自己（要流式请直接翻 proc.list）。
 // 先判 --limit 再看 next_offset：服务端一页就能给完时 next_offset 是 null，
-// 那时「攒够了」与「翻完了」是两件事，别把截断说成全部。
-fn ps_loop(sess : Session, off : Int, lim : option.Option(Int), want_state : String,
-           want_name : String, acc : List(List(String))) -> Out {
-  let d = put(dict.str_new(), "offset", json.JInt(off))
-  let params = json.JObj(put(d, "limit", json.JInt(ps_page_size())))
+// 那时「够了」与「翻完了」是两件事，别把截断说成全部。
+//   left  还能收多少行（None = 不限）       keep  客户端过滤
+//   ws    跨页累积的列宽（nil = 还没打表头）    acc  `--json` 攒的原始对象（逆序）
+fn ps_walk(sess : Session, off : Int, left : option.Option(Int), keep : fn(a) -> Bool,
+           json_mode : Bool, ws : List(Int), acc : List(json.Json)) -> Out {
+  let params = json.JObj(put(put(dict.str_new(), "offset", json.JInt(off)),
+    "limit", json.JInt(ps_page_size())))
   match rpc(sess, "proc.list", params) {
     Rpc(s1, ARes(res)) -> {
-      let rows = list.filter(fn(p) { ps_keep(p, want_state, want_name) }, arr_of(res, "procs"))
-      let acc2 = list.rev_append(list.map(fn(p) { ps_row(p) }, rows), acc)
+      let kept = list.filter(keep, arr_of(res, "procs"))
+      let page = match left {
+        option.Some(n) -> list.take(n, kept)
+        option.None -> kept
+      }
       let next = jint(res, "next_offset", -1)
-      let got = list.length(acc2)
-      let more = next >= 0
-      match lim {
-        option.Some(n) when got > n -> ps_done(s1, list.take(n, list.reverse(acc2)), true)
-        option.Some(n) when got == n && more ->
-          ps_done(s1, list.reverse(acc2), true)
-        _ -> if more {
-          ps_loop(s1, next, lim, want_state, want_name, acc2)
-        } else {
-          ps_done(s1, list.reverse(acc2), false)
-        }
+      let acc2 = if json_mode { list.rev_append(page, acc) } else { acc }
+      let ws2 = if json_mode { ws } else { ps_emit(page, ws) }
+      let enough = match left {
+        option.Some(n) -> list.length(kept) >= n
+        option.None -> false
+      }
+      if enough {
+        ps_done(s1, json_mode, acc2, next >= 0 || list.length(page) < list.length(kept))
+      } else if next >= 0 {
+        ps_walk(s1, next, option.map(fn(k) { k - list.length(kept) }, left), keep, json_mode,
+          ws2, acc2)
+      } else {
+        ps_done(s1, json_mode, acc2, false)
       }
     }
+    // 连接没了：已经打出去的页留在 stdout（流式的代价），尾注照旧打 stderr。
     Rpc(s1, a) -> Out(s1, a, nil)
   }
 }
 
-fn ps_done(sess : Session, rows : List(List(String)), capped : Bool) -> Out {
-  let lines = table(ps_header(), rows)
-  let extra = if capped {
-    cons("! truncated: true — 还有更多 actor（--limit 截断了，要全量就去掉 --limit）", nil)
+// ps_emit：人读模式打一页（表头只在第一页打，列宽跨页累积 —— 只会变宽）。
+fn ps_emit(page : List(json.Json), ws : List(Int)) -> List(Int) {
+  let cells = list.map(fn(p) { ps_row(p) }, page)
+  let base = if null?(ws) { widths_of(ps_header()) } else { ws }
+  let ws2 = list.foldl(fn(acc, r) { bump(r, acc) }, base, cells)
+  let body = list.map(fn(r) { table_row(r, ws2) }, cells)
+  let _ = emit(if null?(ws) { cons(table_row(ps_header(), ws2), body) } else { body })
+  ws2
+}
+
+// ps_done：收尾。人读模式的表已经一页页打完了，这里只补那句截断提示；
+// `--json` 把攒下的对象包成结果对象（合成命令的真实结果，不是 `null`）。
+fn ps_done(sess : Session, json_mode : Bool, acc : List(json.Json), capped : Bool) -> Out {
+  if json_mode {
+    let d = put(put(dict.str_new(), "procs", json.JArr(list.reverse(acc))),
+      "truncated", json.JBool(capped))
+    Out(sess, ARes(json.JObj(d)), nil)
   } else {
-    nil
+    if capped {
+      emit(cons("! truncated: true — 还有更多 actor（--limit 截断了，要全量就去掉 --limit）", nil))
+    }
+    Out(sess, ARes(json.JNull), nil)
   }
-  Out(sess, ARes(json.JNull), list.append(lines, extra))
 }
 
 // ---------------------------------------------------------------- 栈帧
@@ -1335,6 +1395,9 @@ fn events_groups(sess : Session, gs : List(String), on : Bool, dir : String) -> 
   }
 }
 
+// events_setup：建 sink（一进程一次）。目录得客户端先建 —— trace.set 的 RPC
+// 层 stat params.dir（lib/inspect.c → -32602）；路径已经是客户端 cwd
+// 下的绝对路径，所以这里建的就是服务端写文件的那一个。
 fn events_setup(sess : Session, gs : List(String), dir : String) -> Out {
   if fs.mkdir_p(dir) != 1 {
     bad_out(sess, "events", "cannot create sink dir: " <> dir)
@@ -1347,12 +1410,7 @@ fn events_setup(sess : Session, gs : List(String), dir : String) -> Out {
 }
 
 fn events_dir(fl : List(Flag)) -> String {
-  let d = fstr(fl, "out")
-  if d == "" {
-    "./ta-trace/"
-  } else {
-    d
-  }
+  dir_flag(fl, "out", "ta-trace")
 }
 
 // ---------------------------------------------------------------- flame（prof）
@@ -1372,12 +1430,7 @@ fn poll_step_ms() -> Int {
 }
 
 fn flame_out_dir(fl : List(Flag)) -> String {
-  let d = fstr(fl, "out")
-  if d == "" {
-    "./ta-flame/"
-  } else {
-    d
-  }
+  dir_flag(fl, "out", "ta-flame")
 }
 
 fn cmd_flame(sess : Session, fl : List(Flag), pos : List(String)) -> Out {
@@ -1406,6 +1459,10 @@ fn flame_ms(pos : List(String)) -> option.Option(Int) {
   }
 }
 
+// flame_go：输出目录得先存在 —— prof.start 的 RPC 层同样 stat params.dir
+// （lib/inspect.c:prof_dir_param → -32602 `params.dir is not a directory`）。
+// 路径已经是客户端 cwd 下的绝对路径，所以这里建的就是服务端写文件的
+// 那一个（不是自己 cwd 下的一个影子空目录）。
 fn flame_go(sess : Session, kind : String, ms : Int, dir : String, sample : option.Option(Int)) -> Out {
   if fs.mkdir_p(dir) == 1 {
     flame_status(sess, kind, ms, dir, sample)
@@ -1475,7 +1532,12 @@ fn flame_wait(sess : Session, kind : String, ms : Int, dir : String, band : Int,
       if armed {
         flame_capture(s1, kind, ms, dir, band)
       } else if waited >= poll_cap_ms() {
-        Out(s1, ALocal("profiler did not arm within " <> fmt_dur(poll_cap_ms())), nil)
+        // prof.start 是 fire-and-forget：等到超时就不再等，但那一轮可能稍后真
+        // 武装上 —— 收尾补一刀 prof.stop（幂等），别把采集留成孤儿。
+        match flame_stop(s1, dir) {
+          Rpc(s2, _) -> Out(s2, ALocal("profiler did not arm within " <> fmt_dur(poll_cap_ms())
+            <> "；已尝试停止（prof.stop 幂等）"), nil)
+        }
       } else {
         let _ = time.sleep(poll_step_ms())
         flame_wait(s1, kind, ms, dir, band, waited + poll_step_ms())
@@ -1485,11 +1547,17 @@ fn flame_wait(sess : Session, kind : String, ms : Int, dir : String, band : Int,
   }
 }
 
+// flame_stop：prof.stop 幂等（没在采也是一句 OK）—— 自己开的那一轮拿它的
+// last_dump 当结果（不再多打一轮 dump）；「没武装」超时那条路也拿它当保险。
+fn flame_stop(sess : Session, dir : String) -> Rpc {
+  rpc(sess, "prof.stop", json.JObj(dict.insert(dict.str_new(), "dir", json.JStr(dir))))
+}
+
 // flame_capture：等够秒数收图。自己开的就 prof.stop —— 它的 last_dump 就是那
 // 一轮 dump（{files,top} 与 prof.dump 同形），不再多打一轮。
 fn flame_capture(sess : Session, kind : String, ms : Int, dir : String, band : Int) -> Out {
   let _ = time.sleep(ms)
-  match rpc(sess, "prof.stop", json.JObj(dict.insert(dict.str_new(), "dir", json.JStr(dir)))) {
+  match flame_stop(sess, dir) {
     Rpc(s1, ARes(stop)) -> {
       let ld = jf(stop, "last_dump")
       if json.is_object(ld) {
@@ -1649,54 +1717,85 @@ fn cmd_raw(sess : Session, method : String, args : List(String)) -> Out {
 
 // ---------------------------------------------------------------- 用法
 
-// synopsis：一条子命令的一行用法（`?` 命令表与坏参数提示共用这一份）。
-fn synopsis(cmd : String) -> String {
-  if cmd == "ps" {
-    "ps [--state S] [--name SUBSTR] [--limit N]"
-  } else if cmd == "where" {
-    "where PID"
-  } else if cmd == "dump" {
-    "dump [--limit N]"
-  } else if cmd == "mem" {
-    "mem [--top N] | mem PID [--top N] [--diff 5s]"
-  } else if cmd == "oom" {
-    "oom"
-  } else if cmd == "vm" {
-    "vm"
-  } else if cmd == "flame" {
-    "flame cpu|alloc [SECONDS] [--out DIR] [--sample BYTES]"
-  } else if cmd == "events" {
-    "events [on sched,gc | off] [--out DIR]"
-  } else if has_sub(cmd, ".") || cmd == "describe" {
-    cmd <> " [--param VALUE …]"
-  } else {
-    "<command> …"
+// subcommands：子命令表 —— `?` 的用法表与每条命令的 synopsis 只有这一份来源
+// （两处手抄迟早漂移）。方括号里的是可选参数。
+fn subcommands() -> List(Sub) {
+  cons(Sub("ps", "[--state S] [--name SUBSTR] [--limit N]", "list actors（流式：边翻边打）"), cons(
+  Sub("where", "PID", "state + arena/heap + stack"), cons(
+  Sub("dump", "[--limit N]", "all pinned stacks（exact:false 标 ?）"), cons(
+  Sub("mem", "[--top N]", "peak RSS + arena sum + top actors"), cons(
+  Sub("mem", "PID [--top N] [--diff 5s]", "heap histogram（--diff 采两次打差分）"), cons(
+  Sub("oom", "", "last 'oom report"), cons(
+  Sub("vm", "", "process counters"), cons(
+  Sub("flame", "cpu|alloc [SECONDS] [--out DIR] [--sample BYTES]", "top stacks + files"), cons(
+  Sub("events", "on sched,gc | events off | events", "trace sink / groups / dropped"), cons(
+  Sub("?", "| quit", ""), cons(
+  Sub("<method>", "[--param VALUE …]", "raw method call（如 proc.list）"), nil)))))))))))
+}
+
+fn sub_name(s : Sub) -> String {
+  match s {
+    Sub(name, _, _) -> name
   }
 }
 
-// usage_lines：`?` 打的就是这一段。
+fn sub_desc(s : Sub) -> String {
+  match s {
+    Sub(_, _, desc) -> desc
+  }
+}
+
+// sub_syn：一行用法（`name + 可选参数`）。
+fn sub_syn(s : Sub) -> String {
+  match s {
+    Sub(name, args, _) -> if args == "" { name } else { name <> " " <> args }
+  }
+}
+
+// first_sub：表里第一个同名的行（mem 有两行：带 PID 的是它的第二条用法）。
+fn first_sub(cmd : String, subs : List(Sub)) -> option.Option(Sub) {
+  if null?(subs) {
+    option.None
+  } else if sub_name(car(subs)) == cmd {
+    option.Some(car(subs))
+  } else {
+    first_sub(cmd, cdr(subs))
+  }
+}
+
+// synopsis：一条子命令的一行用法（坏参数时 stderr 的 usage 行用）。
+fn synopsis(cmd : String) -> String {
+  match first_sub(cmd, subcommands()) {
+    option.Some(s) -> sub_syn(s)
+    option.None -> if has_sub(cmd, ".") || cmd == "describe" {
+      cmd <> " [--param VALUE …]"
+    } else {
+      "<command> …"
+    }
+  }
+}
+
+// sub_row：用法表的一行（列宽 46，描述前两格空；没描述就不留尾空白）。
+fn sub_row(s : Sub) -> String {
+  if sub_desc(s) == "" {
+    "  " <> sub_syn(s)
+  } else {
+    "  " <> str.pad_end(sub_syn(s), 46, ' ') <> "  " <> sub_desc(s)
+  }
+}
+
+// usage_lines：`?` 打的就是这一段。表头三行手写，子命令表从 subcommands 生成。
 fn usage_lines() -> List(String) {
   cons("tinyactor attach <socket-path>                     REPL（? 看命令表，quit 退出）", cons(
   "tinyactor attach <socket-path> --json                原始 JSON：一行请求 / 一行回包", cons(
   "tinyactor attach <socket-path> [--json] <command> …  一次性，退出码 = 命令成败", cons(
-  "", cons("subcommands:  (--name 是字面子串匹配，不是正则)", cons(
-  "  ps [--state S] [--name SUBSTR] [--limit N]      list actors（自动翻页）", cons(
-  "  where PID                                       state + arena/heap + stack", cons(
-  "  dump [--limit N]                                all pinned stacks（exact:false 标 ?）", cons(
-  "  mem [--top N]                                   peak RSS + arena sum + top actors", cons(
-  "  mem PID [--top N] [--diff 5s]                   heap histogram（--diff 采两次打差分）", cons(
-  "  oom                                             last 'oom report", cons(
-  "  vm                                              process counters", cons(
-  "  flame cpu|alloc [SECONDS] [--out DIR] [--sample BYTES]   top stacks + files", cons(
-  "  events on sched,gc | events off | events        trace sink / groups / dropped", cons(
-  "  ? | quit", cons(
-  "  <method> [--param VALUE …]                      raw method call（如 proc.list）",
-  nil))))))))))))))))
+  "", cons("subcommands:  (--name 是字面子串匹配，不是正则)",
+        list.map(fn(s) { sub_row(s) }, subcommands()))))))
 }
 
 // ---------------------------------------------------------------- 分发
 
-fn dispatch(sess : Session, toks : List(String)) -> Out {
+fn dispatch(sess : Session, toks : List(String), json_mode : Bool) -> Out {
   let w = car(toks)
   let rest = cdr(toks)
   if w == "quit" || w == "exit" {
@@ -1705,7 +1804,7 @@ fn dispatch(sess : Session, toks : List(String)) -> Out {
     Out(sess, ARes(json.JNull), usage_lines())
   } else if w == "ps" {
     with_flags(sess, "ps", rest, cons("state", cons("name", cons("limit", nil))),
-      fn(fl, pos) { cmd_ps(sess, fl, pos) })
+      fn(fl, pos) { cmd_ps(sess, fl, pos, json_mode) })
   } else if w == "where" {
     with_flags(sess, "where", rest, nil, fn(fl, pos) { cmd_where(sess, fl, pos) })
   } else if w == "dump" {
@@ -1766,29 +1865,18 @@ fn json_one(id : Int, ans : Ans) -> String {
   }
 }
 
-// one_shot：`attach <sock> [--json] <command> …` —— 一次问完就退。
-fn one_shot(sock : String, cmds : List(String), json_mode : Bool) -> Int {
+// with_session：dial → handshake → 把连上的会话交给 body。三种形态（一次性 /
+// REPL / --json 透传）共用这一段：握手不过就报人话 + 挂断 + 2。
+fn with_session(sock : String, banner : Bool, body : fn(Session) -> Int) -> Int {
   match dial(sock) {
     ConnErr(msg) -> {
       note("attach: " <> msg)
       2
     }
     Conn(sess) -> match handshake(sess) {
-      Rpc(s1, ARes(_)) -> match dispatch(s1, cmds) {
-        Bye(s2) -> close_sess(s2)
-        Out(s2, ans, lines) -> {
-          if json_mode {
-            let env = json_one(sess_id(s2), ans)
-            if str.length(env) > 0 {
-              print(env)
-            }
-          } else {
-            emit(lines)
-          }
-          let _ = note_of(ans)
-          let _ = close_sess(s2)
-          ans_exit(ans)
-        }
+      Rpc(s1, ARes(desc)) -> {
+        if banner { print(header_line(desc)) }
+        body(s1)
       }
       Rpc(s1, ans) -> {
         let _ = note_of(ans)
@@ -1799,25 +1887,39 @@ fn one_shot(sock : String, cmds : List(String), json_mode : Bool) -> Int {
   }
 }
 
+// stdin_reader：命令从 stdin 来（REPL 与 --json 透传共用）。
+fn stdin_reader() -> bufio.Reader {
+  bufio.reader_new(fn(n) { os.stdin_read(n) })
+}
+
+// one_shot：`attach <sock> [--json] <command> …` —— 一次问完就退。
+fn one_shot(sock : String, cmds : List(String), json_mode : Bool) -> Int {
+  with_session(sock, false, fn(s1) {
+    // 信封里的 id 是**这条命令的第一条请求**（握手占了 1，命令从 2 起），不是
+    // 最后一条 —— `--json ps` 底下就有好几条 proc.list。
+    let env_id = sess_id(s1) + 1
+    match dispatch(s1, cmds, json_mode) {
+      Bye(s2) -> close_sess(s2)
+      Out(s2, ans, lines) -> {
+        if json_mode {
+          let env = json_one(env_id, ans)
+          if str.length(env) > 0 {
+            print(env)
+          }
+        } else {
+          emit(lines)
+        }
+        let _ = note_of(ans)
+        let _ = close_sess(s2)
+        ans_exit(ans)
+      }
+    }
+  })
+}
+
 // repl：`attach <sock>` —— 抬头 + 逐行读命令。
 fn repl(sock : String) -> Int {
-  match dial(sock) {
-    ConnErr(msg) -> {
-      note("attach: " <> msg)
-      2
-    }
-    Conn(sess) -> match handshake(sess) {
-      Rpc(s1, ARes(desc)) -> {
-        print(header_line(desc))
-        repl_loop(s1, bufio.reader_new(fn(n) { os.stdin_read(n) }))
-      }
-      Rpc(s1, ans) -> {
-        let _ = note_of(ans)
-        let _ = close_sess(s1)
-        2
-      }
-    }
-  }
+  with_session(sock, true, fn(s1) { repl_loop(s1, stdin_reader()) })
 }
 
 // prompt：只在 stdin 是 tty 时打 `ta> `（§5.9 例 1 的抬头）。管道喂命令的
@@ -1849,25 +1951,29 @@ fn repl_line(sess : Session, in : bufio.Reader, line : String) -> Int {
   if null?(toks) {
     repl_loop(sess, in)
   } else {
-    match dispatch(sess, toks) {
+    match dispatch(sess, toks, false) {
       Bye(s2) -> close_sess(s2)
       Out(s2, ans, lines) -> {
         emit(lines)
         let _ = note_of(ans)
         // 连接断了（或对端不是 JSON-RPC）：这一轮没得继续，报完就走。
-        match ans {
-          AGone -> {
-            let _ = close_sess(s2)
-            2
-          }
-          ABroken(_) -> {
-            let _ = close_sess(s2)
-            2
-          }
-          _ -> repl_loop(s2, in)
+        if link_dead(ans) {
+          let _ = close_sess(s2)
+          2
+        } else {
+          repl_loop(s2, in)
         }
       }
     }
+  }
+}
+
+// link_dead：这个答案之后连接没法再用了（对端关了 / 对端不说人话）。
+fn link_dead(ans : Ans) -> Bool {
+  match ans {
+    AGone -> true
+    ABroken(_) -> true
+    _ -> false
   }
 }
 
@@ -1880,20 +1986,7 @@ fn tokens(line : String) -> List(String) {
 // json_loop：`attach <sock> --json` 不带命令 —— 一行请求原样发给服务端、一行
 // 回包原样打印（客户端不改写 id、不解析：用户自己写 JSON-RPC）。
 fn json_loop(sock : String) -> Int {
-  match dial(sock) {
-    ConnErr(msg) -> {
-      note("attach: " <> msg)
-      2
-    }
-    Conn(sess) -> match handshake(sess) {
-      Rpc(s1, ARes(_)) -> json_loop_go(s1, bufio.reader_new(fn(n) { os.stdin_read(n) }))
-      Rpc(s1, ans) -> {
-        let _ = note_of(ans)
-        let _ = close_sess(s1)
-        2
-      }
-    }
-  }
+  with_session(sock, false, fn(s1) { json_loop_go(s1, stdin_reader()) })
 }
 
 fn json_loop_go(sess : Session, in : bufio.Reader) -> Int {
