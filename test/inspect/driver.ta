@@ -620,16 +620,25 @@ fn case_busy(base) {
         ReconnectFailed(r) -> r
       }
       let code = finish_child(p, c3)
-      let ok = str.eq(ready, "READY -1 0 -1")
+            let ok = str.eq(ready, "READY -1 0 -1")
         && describe_ok(r1, 91)
         && err_with_null_id(r2, -32000)
         && eof2
         && describe_ok(r3, 93)
         && describe_ok(r4, 94)
         && code == 0
+      // 判别用的布尔与小字段放最前，describe 全文放最后：FAIL 行进了 CI 日志
+      // 会被截断，先断言结论再附现场，截断才截不掉关键信息。
       finish_case("busy-reject", ok,
-        "r1=" <> json.write(r1) <> " r2=" <> json.write(r2) <> " eof2=" <> bool_str(eof2)
-          <> " r3=" <> json.write(r3) <> " r4=" <> json.write(r4) <> " code=" <> str.from_int(code))
+        "r1ok=" <> bool_str(describe_ok(r1, 91))
+          <> " r2ok=" <> bool_str(err_with_null_id(r2, -32000))
+          <> " eof2=" <> bool_str(eof2)
+          <> " r3ok=" <> bool_str(describe_ok(r3, 93))
+          <> " r4ok=" <> bool_str(describe_ok(r4, 94))
+          <> " code=" <> str.from_int(code)
+          <> " ready=" <> ready
+          <> " r2=" <> json.write(r2)
+          <> " r4=" <> json.write(r4))
     }
   }
 }
@@ -1150,10 +1159,29 @@ fn dump_rows_ok(procs, i : Int, n : Int) -> Bool {
 }
 
 // many 模式：131 个槽（0 = 等 stdin 的 main，1..130 = drain_forever 挂起）。
+// vm-dump 前的停稳探测：夹具 main 打完 READY 还要走完 command_loop 的入口
+// 才挂进 WAIT_IO，调度慢的机器（CI 双核 + coverage）上第一条 dump 可能撞在
+// READY 与 read 之间的 RUNNING 窗口里。带上限地轮询到 procs[0] 变 wait_io
+// 再采数；等不到就按最后一次的样子放行，让断言带着现场 FAIL。
+fn settle_main_io(c, tries) {
+  if tries <= 0 {
+    0
+  } else {
+    let r = result_of(ask(c, 198, "vm.dump", "{\"offset\":0,\"limit\":1}"))
+    if str.eq(str_field(elem_at(field_of(r, "procs"), 0), "state"), "wait_io") {
+      0
+    } else {
+      let _ = time.sleep(20)
+      settle_main_io(c, tries - 1)
+    }
+  }
+}
+
 fn case_dump(base) {
   match start("many", base <> "-D") {
     Fixture(p, out, sock, ready) -> {
       let c = connect_retry(sock, 500)
+      settle_main_io(c, 100)
       // 缺省 limit = 20：131 行扫不完 ⇒ next_offset:20、truncated:true。
       let d0 = ask(c, 200, "vm.dump", "{}")
       let r0 = result_of(d0)
