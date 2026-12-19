@@ -251,7 +251,8 @@ OBJ     = $(SRC:src/%.c=$(OBJ_DIR)/%.o)
 
 .PHONY: all clean test test-basic test-gc test-actor test-module test-compiler \
         test-bootstrap test-example test-cli test-gc-asan test-gc-tsan \
-        test-asan test-tsan test-tsan-ci test-cov coverage test-1m-actor test-gc-long \
+        test-asan test-tsan test-tsan-ci test-cov coverage test-1m-actor test-1m-inspect \
+        test-gc-long \
         test-unit-gate test-kl-link test-kl-sem \
         test-inspect test-inspect-client \
         bootstrap benchmark benchmark-regression \
@@ -793,6 +794,12 @@ test-inspect-client: $(TEST_DEPS) tools/inspect_client.tabc
 
 test-1m-actor: $(TEST_DEPS)
 	@bash test/run_1m_actor.sh
+
+# 1M actor 规模下 inspect 的响应/开销门（docs/inspect-design.md §6 场景
+# 8/19/26/28/31）：要 ~1 GB RSS + 两趟 30s 稳态窗口，所以和 test-1m-actor
+# 一样是 opt-in、不进 `make test`。判据与夹具见 test/run_1m_inspect.sh。
+test-1m-inspect: $(TEST_DEPS)
+	@bash test/run_1m_inspect.sh
 
 test-gc-long: $(TEST_DEPS)
 	@bash test/run_gc_long_tests.sh
