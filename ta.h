@@ -647,7 +647,10 @@ struct VM {
     int procs_count, procs_cap;
     Proc *retired; /* dead procs deferred to vm_free (proc_die list) */
 
-    /* 名字表（§5.2 / §7-10）：只存已命名 actor 的动态数组 {pid, strdup 串}。
+    /* 名字表（§5.2 / §7-10）：只存已命名 actor，pid 索引的开放寻址哈希
+     * （api.c 私有实现；空槽 name == NULL，cap 是 2 的幂，0 = 没建表 = 0
+     * 字节）。cap 随已命名数增长，不按 procs_cap 预分配 —— 1M actor 时那就是
+     * 8 MB 空指针数组，而绝大多数 actor 一辈子没有名字。
      * 由 procs_lock 保护 —— proc.list / proc.info / proc_die 的删条目本来就在
      * 那个临界区里，不另立一把锁（也就不会给锁图加边）。条目在 proc_die 清槽
      * 的同一段持锁区里删（长跑 lifetime 下不涨），vm_free 清表兜底。 */

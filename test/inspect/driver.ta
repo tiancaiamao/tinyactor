@@ -18,6 +18,7 @@
 //（crash-name 与 trace 的 decode 由 run_inspect_tests.sh 在日志里看，见那边的注释）
 
 import "tinyactor:lib/file"
+import "tinyactor:lib/inspect"
 import "tinyactor:lib/json"
 import "tinyactor:lib/list"
 import "tinyactor:lib/net"
@@ -2524,6 +2525,230 @@ fn case_prof_stop_pending(base) {
   }
 }
 
+// ================= P3-T8：锁瘦身对拍（A）+ 名字表 O(1)（B）=================
+
+// ---- A：vm_proc_meta 锁瘦身不许改回包（对拍）----
+//
+// 口径：拿改前（HEAD）和改后各跑一遍 meta 夹具的 14 条只读回包，掩掉「跑一次
+// 变一次」的字段后逐字相同 —— 这里把那份规范化文本的多项式哈希钉成常量，
+// 改锁把任何一行的任何字段弄变了就红。（改前/改后两份原始回包的逐字 diff 与
+// 这份常量的算法同源，见 .pge 报告。）
+//
+// 只掩五个键：它们跟时钟 / RSS / 分配尺寸走，改锁不可能影响，而且同一个构建
+// 连跑两次也不等：
+//   wait_deadline_ms（now + X）、peak_rss_bytes（进程 RSS）、wait_fd（宿主给的
+//   fd 号）、heap_used / heap_used_sum（arena bump 指针 —— 跟着 actor 捕获的串
+//   多长走，连 $WORK 路径长度都能动它）。
+// 数值换成 X，null 保持 null：「键在不在、是不是 null」也是契约的一部分。
+fn val_end(s : String, j : Int) -> Int {
+  if j >= str.length(s) {
+    j
+  } else {
+    let c = str.char_at(s, j)
+    if c == ',' || c == '}' || c == ']' {
+      j
+    } else {
+      val_end(s, j + 1)
+    }
+  }
+}
+
+fn num_start(c : Int) -> Bool { (c >= '0' && c <= '9') || c == '-' }
+
+fn mask_key(s : String, key : String) -> String {
+  let pat = "\"" <> key <> "\":"
+  let i = str.index_of(s, pat)
+  if i < 0 {
+    s
+  } else {
+    let from = i + str.length(pat)
+    let j = val_end(s, from)
+    let v = str.substr(s, from, j - from)
+    let rep = if str.length(v) > 0 && num_start(str.char_at(v, 0)) { "X" } else { v }
+    str.substr(s, 0, from) <> rep <> mask_key(str.substr(s, j, str.length(s) - j), key)
+  }
+}
+
+fn canon(resp) -> String {
+  let s = json.write(resp)
+  mask_key(mask_key(mask_key(mask_key(mask_key(s, "wait_deadline_ms"),
+    "peak_rss_bytes"), "wait_fd"), "heap_used"), "heap_used_sum")
+}
+
+fn poly_chunk(s : String, i : Int, n : Int, h : Int) -> Int {
+  if i >= n {
+    h
+  } else {
+    poly_chunk(s, i + 1, n, (h * 131 + str.char_at(s, i)) % 1000000007)
+  }
+}
+
+// 一段 256 字节：整串按字节递归会把栈铺 5 KB 深，分段既浅又快。
+fn poly(s : String, off : Int, h : Int) -> Int {
+  let n = str.length(s)
+  if off >= n {
+    h
+  } else {
+    let end = if off + 256 < n { off + 256 } else { n }
+    poly(s, end, poly_chunk(s, off, end, h))
+  }
+}
+
+fn digest(resp, h : Int) -> Int { (h * 1000003 + poly(canon(resp), 0, 7)) % 1000000007 }
+
+// 改前（HEAD = 014a43e）那份规范化文本的哈希。改后必须逐字相等。
+const CANON_GOLDEN = 224446959
+
+fn case_meta_canon(base) {
+  match start("meta", base <> "-mc") {
+    Fixture(p, out, sock, ready) -> {
+      let c = connect_retry(sock, 500)
+      let h1 = digest(ask_info(c, 1, 0), 7)
+      let h2 = digest(ask_info(c, 2, 1), h1)
+      let h3 = digest(ask_info(c, 3, 2), h2)
+      let h4 = digest(ask_info(c, 4, 3), h3)
+      let h5 = digest(ask_info(c, 5, 4), h4)
+      // 空槽 5（崩掉的 crashy 的槽位）→ -32602 的 error 回包也是契约。
+      let h6 = digest(ask_info(c, 6, 5), h5)
+      let h7 = digest(ask_list(c, 7, 0, 100), h6)
+      let h8 = digest(ask(c, 8, "vm.stats", "{}"), h7)
+      let h9 = digest(ask_top(c, 9, "heap.stats", 5), h8)
+      let h10 = digest(ask(c, 10, "heap.stats", "{}"), h9)
+      let h11 = digest(ask_dump(c, 11, 0, 100), h10)
+      let h12 = digest(ask_stack(c, 12, 0), h11)
+      let h13 = digest(ask_stack(c, 13, 1), h12)
+      let h = digest(ask_objects(c, 14, 1, 8), h13)
+      // meta 夹具里有个永远卡在 flock 的 actor：收场要 join worker，所以直接
+      // 砍进程树（与 proc-meta 同）。
+      let _ = process.kill_tree(p, 9)
+      let code = process.wait(p)
+      let _ = net.close(c)
+      let ok = h == CANON_GOLDEN
+      finish_case("meta-canon", ok,
+        "hash=" <> str.from_int(h) <> " want=" <> str.from_int(CANON_GOLDEN)
+          <> " code=" <> str.from_int(code))
+    }
+  }
+}
+
+// ---- B：名字表 O(1) —— 耗时不许随已命名个数涨 ----
+//
+// 不用 fixture：这个用例自己起 2400 个 parked actor、自己命名，直接调
+// inspect.heap_stats() 计时（它跟 proc.list 一行走同一个 vm_proc_meta，名字就
+// 在那里面查）。走 RPC 的话那 ~0.3 ms 往返会把几十 µs 的扫描整个盖住。
+//
+// 判据：名字 10 → 2110 之后，同一份 actor 集（actor 数一个没动）上
+// heap_stats() 的最优耗时比值 < 2。线性扫名字表时它是
+// O(actors × 已命名个数)：实测 2400 actor 下 10 个名字 86 ms / 2110 个名字
+// 256 ms（200 次累加），哈希后 83 / 94 ms。
+// 取 5 次里的最小值：别的负载只会让某次变慢，min 最抗噪。
+fn park_child() {
+  let _ = recv()
+  park_child()
+}
+
+fn park_n(n : Int) -> Int {
+  if n <= 0 {
+    0
+  } else {
+    let _ = spawn(fn { park_child() })
+    park_n(n - 1)
+  }
+}
+
+// 给一页 pid 的前 want 个起名（名字里带下标，便于事后抽查有没有串位）。
+fn name_page(ps, want : Int, i : Int, tag : String) -> Int {
+  if i >= want {
+    0
+  } else {
+    match list.nth(ps, i) {
+      p when int?(p) -> {
+        let _ = inspect.name(p, tag <> str.from_int(i))
+        name_page(ps, want, i + 1, tag)
+      }
+      _ -> 0
+    }
+  }
+}
+
+fn heap_reps(reps : Int, i : Int) -> Int {
+  if i >= reps {
+    0
+  } else {
+    let _ = inspect.heap_stats()
+    heap_reps(reps, i + 1)
+  }
+}
+
+// 5 次里的最小值：别的负载只会让某次变慢，min 最抗噪。
+fn best_heap(reps : Int, samples : Int, best : Int) -> Int {
+  if samples <= 0 {
+    best
+  } else {
+    let t0 = time.monotonic_ms()
+    let _ = heap_reps(reps, 0)
+    let dt = time.monotonic_ms() - t0
+    best_heap(reps, samples - 1, if dt < best { dt } else { best })
+  }
+}
+
+const SCALE_REPS = 200
+
+// inspect.proc_info 回的是 (key . value) 格子的 alist，只能 car/cdr 拆
+// （TA 没有 Pair 类型）。取字符串字段，类型不符回哨兵。
+fn meta_field(al, key : String) -> String {
+  match al {
+    cons(cell, rest) ->
+      if str.eq(car(cell), key) {
+        match cdr(cell) {
+          s when string?(s) -> s
+          _ -> "<nonstr>"
+        }
+      } else {
+        meta_field(rest, key)
+      }
+    _ -> "<none>"
+  }
+}
+
+fn name_of_pid(pid : Int) -> String {
+  match inspect.proc_info(pid) {
+    nil -> "<gone>"
+    al -> meta_field(al, "name")
+  }
+}
+
+fn case_name_scaling(base) {
+  let _ = park_n(2400)
+  let page0 = inspect.procs(0, 1000)
+  // 第一段：只给 10 个 actor 起名。
+  let _ = name_page(page0, 10, 0, "s")
+  let small_heap = best_heap(SCALE_REPS, 5, 999999)
+  // 第二段：再补 2100 个名字（三页都命名），actor 数一个没变。
+  let _ = name_page(page0, 1000, 0, "s")
+  let _ = name_page(inspect.procs(1000, 1000), 1000, 0, "s")
+  let _ = name_page(inspect.procs(2000, 1000), 100, 0, "s")
+  let big_heap = best_heap(SCALE_REPS, 5, 999999)
+  // 抽查：名字没串位（大小表都一样要指对人），覆盖写生效。
+  let p1 = list.nth(page0, 1)
+  let n1 = match p1 {
+    p when int?(p) -> name_of_pid(p)
+    _ -> "<nopid>"
+  }
+  let overwrite_ok = match p1 {
+    p when int?(p) -> inspect.name(p, "over-written") == 0 && str.eq(name_of_pid(p), "over-written")
+    _ -> false
+  }
+  let unnamed_ok = str.eq(name_of_pid(999999), "<gone>")
+  // 比值判据：<2 倍（整数比，免得引浮点）。small 必须够大，否则 0 也能过。
+  let heap_ok = small_heap >= 3 && big_heap < small_heap * 2
+  let ok = heap_ok && str.eq(n1, "s1") && overwrite_ok && unnamed_ok
+  finish_case("name-scaling", ok,
+    "heap 10=" <> str.from_int(small_heap) <> "ms 2110=" <> str.from_int(big_heap)
+      <> "ms n1=" <> n1 <> " overwrite=" <> bool_str(overwrite_ok)
+      <> " unnamed=" <> bool_str(unnamed_ok))
+}
+
 fn main() {
   let base = env_or("TA_INSPECT_SOCK")
   let total =
@@ -2558,6 +2783,8 @@ fn main() {
     + case_prof_rpc(base)
     + case_prof_alloc(base)
     + case_prof_both(base)
+    + case_meta_canon(base)
+    + case_name_scaling(base)
     + case_prof_args(base)
     + case_prof_race(base)
     + case_prof_stop_pending(base)
