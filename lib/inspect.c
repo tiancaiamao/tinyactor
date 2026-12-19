@@ -687,6 +687,13 @@ static int json_object_is_empty(const char *s, int n) {
     return 1;
 }
 
+/* params 的键名缓冲（params_find 用）。必须装得下最长的参数名
+ * （"alloc_sample_bytes" = 18）。装不下的键名**不是**「没这个字段」：那种
+ * params 由派发层的 params_keys_fit 整条 -32602 挡在 handler 之外，所以进到
+ * 这里的 params 一定每个键名都解得开（下一个更长的参数名只要改这个数，
+ * 漏改的症状是用户看得见的 -32602，不再是静默取缺省）。 */
+#define INSPECT_PARAM_KEY_MAX 32
+
 /* 从 params 对象里定位一个字段（§5.5 的参数都是扁平的）。返回 1 = 找到
  * （*val / *val_len 是值的原始 span），0 = 没这个字段（params 缺失/空对象），
  * -1 不用：调用方只在成功时看 span，信封语法已由 parse_request 校验过。 */
@@ -702,9 +709,9 @@ static int params_find(const char *s, int n, const char *key, const char **val, 
         int kstart = p.pos;
         if (jp_scan_string(&p) != 0)
             return 0;
-        /* 32：最长的参数名是 "alloc_sample_bytes"（18）—— 16 装不下，
-         * 装不下就会被解码成「没这个字段」（连 -32602 都收不到）。 */
-        char kname[32];
+        /* 键名在派发层已经验过解得开（params_keys_fit）；这里 kl < 0 不可达，
+         * 真发生了也只是 kl != klen ⇒ 不匹配，不会认错字段。 */
+        char kname[INSPECT_PARAM_KEY_MAX];
         int kl = json_decode_string(p.s + kstart, p.pos - kstart, kname, (int)sizeof kname - 1);
         jp_ws(&p);
         if (p.pos >= p.n || p.s[p.pos] != ':')
@@ -727,6 +734,45 @@ static int params_find(const char *s, int n, const char *key, const char **val, 
             continue;
         }
         return 0; /* '}'：信封语法已由 parse_request 校验过，这里只管找字段 */
+    }
+}
+
+/* params 的键名都得解得开（§5.5 拒绝表）。params_find 按定长缓冲解键名，
+ * 装不下的键它无从判断「这个键是不是我要的那个」—— 当「没这个字段」会让可选
+ * 参数静默取缺省、必填参数回一条指错方向的 -32602（"alloc_sample_bytes" 就踩
+ * 过一次）。所以派发层进来先把整份 params 的键名过一遍，有一个装不下就整条
+ * -32602，不进 handler。语法（含转义合法性、UTF-8）已由 parse_request 校验过，
+ * 这里只管键名长度。返回 1 = 所有键名都装得下（params 不是对象也算过）；0 = 有
+ * 装不下的键。 */
+static int params_keys_fit(const char *s, int n) {
+    if (n <= 0 || s[0] != '{')
+        return 1;
+    JParser p = {s, n, 1};
+    for (;;) {
+        jp_ws(&p);
+        if (p.pos >= p.n || p.s[p.pos] == '}')
+            return 1;
+        int kstart = p.pos;
+        if (jp_scan_string(&p) != 0)
+            return 1;
+        char kname[INSPECT_PARAM_KEY_MAX];
+        if (json_decode_string(p.s + kstart, p.pos - kstart, kname, (int)sizeof kname - 1) < 0)
+            return 0;
+        jp_ws(&p);
+        if (p.pos >= p.n || p.s[p.pos] != ':')
+            return 1;
+        p.pos++;
+        jp_ws(&p);
+        if (jp_scan_value(&p, 1) != 0)
+            return 1;
+        jp_ws(&p);
+        if (p.pos >= p.n)
+            return 1;
+        if (p.s[p.pos] == ',') {
+            p.pos++;
+            continue;
+        }
+        return 1; /* '}'（信封语法已由 parse_request 校验过，别的字节不会出现） */
     }
 }
 
@@ -970,20 +1016,21 @@ static const InspectMethod inspect_methods[] = {
      "没有 sink → {sink_dir:null,groups:[],dropped:0,bytes:0}",
      inspect_method_trace_status, 0},
     {"prof.start", "mutating",
-     "{\"dir\":\"string\",\"kinds\":[\"string\"],\"alloc_sample_bytes\":\"int?\"}",
+     "{\"dir\":\"string\",\"kinds?\":[\"string\"],\"alloc_sample_bytes\":\"int?\"}",
      "开一轮采样（fire-and-forget：回包 ≠ 已武装，真状态看 prof.status）。kinds 缺省 [\"cpu\"]、"
      "空数组 -32602；alloc_sample_bytes 缺省 262144、四舍五入到 2 的幂再夹到 [4096,16777216]；"
      "正在采 → -32000；dir 不是目录 → -32602。alloc 空图提醒：每个 GC epoch 的分配量要 > "
      "alloc_sample_bytes（没到就整轮一个样本都不采），否则把 alloc_sample_bytes 降到 4096",
      inspect_method_prof_start, 0},
-    {"prof.dump", "mutating", "{\"dir\":\"string?\",\"kinds\":[\"string\"]}",
+    {"prof.dump", "mutating", "{\"dir\":\"string?\",\"kinds?\":[\"string\"]}",
      "当场写一轮火焰图文件（prof-<n>.json/.folded、alloc-<n>.json/.folded 同号）并出 top 10："
      "{files,top:{cpu:[{stack,weight_us,pct}],alloc:[{stack,bytes,pct}]}}，并记为 last_dump；"
      "dir/kinds 缺省取本次会话的；要了没武装的 kind → -32602；从没武装 → -32000",
      inspect_method_prof_dump, 0},
     {"prof.stop", "mutating", "{\"dir\":\"string?\"}",
      "停采并当场做最后一轮 dump → {armed:false,last_dump}；已停再调幂等（原样回上一次 "
-     "last_dump、不再 dump）；不是 prof_finish（不写终局报告、不删 ProfState）；"
+     "last_dump、不再 dump）；还躺在槽里没被 worker 认领的 prof.start 会被撤销（不 dump、"
+     "不报错 —— 那一次本来就没武装）；不是 prof_finish（不写终局报告、不删 ProfState）；"
      "从没武装 → -32000",
      inspect_method_prof_stop, 0},
     {"prof.status", "readonly", "{}",
@@ -2055,9 +2102,57 @@ static int inspect_prof_remember(InspectState *st, const InspectBuf *d) {
     return 0;
 }
 
+/* 读 params.dir 并确认它是个目录 —— prof.start / prof.dump / prof.stop 共用
+ * 这一段（三处的文案因此只有这一份）。required = 「没给就是错」：prof.start
+ * 的 dir 就是新会话的目录，无处可回落。
+ * 返回 1 = 用了 params.dir（*dir 已填）；0 = 没给且 not required（调用方回落
+ * 本次会话记的 dir）；-1 = 坏（*err 已填 → -32602：给了个坏路径不许静默回落
+ * 到会话目录 —— 那会写进另一个目录，客户端还以为写的是自己给的那个）。 */
+static int prof_dir_param(const char *params, int params_len, char *dir, int cap, int required,
+                          const char **err) {
+    int got = params_get_string(params, params_len, "dir", dir, cap);
+    if (got < 0 || (got == 1 && dir[0] == '\0') || (got == 0 && required)) {
+        *err = "params.dir must be a non-empty string";
+        return -1;
+    }
+    if (got == 0)
+        return 0;
+    struct stat sb;
+    if (stat(dir, &sb) != 0 || !S_ISDIR(sb.st_mode)) {
+        *err = "params.dir is not a directory";
+        return -1;
+    }
+    return 1;
+}
+
+/* prof.dump / prof.stop 这一轮往哪儿写：params.dir 优先，没给就回落本次会话
+ * 记的 st->prof_dir（prof.start 才有）。**没有 prof.start 会话** —— --profile /
+ * USR2 武装的进程，st->prof_dir 是 NULL —— 目录推不出来，必须由请求显式给
+ * （不猜、不拿 cwd 顶、也不跳过 dump）。
+ * 返回 0 = 成功（*used 已填，指向 *dir 或 st->prof_dir）；-1 = 坏（*err 已填）。 */
+static int prof_used_dir(const InspectState *st, const char *params, int params_len, char *dir,
+                         int cap, const char **used, const char **err) {
+    int got = prof_dir_param(params, params_len, dir, cap, 0, err);
+    if (got < 0)
+        return -1;
+    if (got == 1) {
+        *used = dir;
+        return 0;
+    }
+    /* 没给 → 回落本次会话记的 dir；st->prof_dir == NULL 就是「没有 prof.start
+     * 会话」，这时请求必须自己给 dir（上面那句）。 */
+    if (st->prof_dir == NULL) {
+        *err = "params.dir is required (no prof.start session; --profile process must pass dir)";
+        return -1;
+    }
+    *used = st->prof_dir;
+    return 0;
+}
+
 /* prof.start（§5.5/§5.6）。校验顺序照契约：① 正在采 → -32000；② 参数坏 →
- * -32602；③ dir 不是目录 → -32602。动作只有「构造 InspectProfReq 投进
- * vm->inspect_prof_req 就回包」—— 武装是 worker 在 worker_loop 顶部认领后做
+ * -32602（dir 的读取+stat 与 kinds / alloc_sample_bytes 同类：都是「参数坏」，
+ * 三者之间谁先报不影响码，只有两个参数同时坏时文案差一个 —— 没有契约钉这个）。动作只有「构造
+ * InspectProfReq 投进 vm->inspect_prof_req 就回包」—— 武装是 worker 在 worker_loop 顶部认领后做
  * 的（src/scheduler.c:inspect_prof_consume → prof_arm_kinds），本文件不调
  * prof_arm_kinds、不调 prof_init：fire-and-forget 没有屏障，回包只说「收下了」。 */
 static int inspect_method_prof_start(InspectState *st, const char *params, int params_len,
@@ -2070,10 +2165,8 @@ static int inspect_method_prof_start(InspectState *st, const char *params, int p
         return -32000; /* 拒绝表：正在采（不分 kinds） */
     }
     char dir[INSPECT_PROF_DIR_MAX];
-    if (params_get_string(params, params_len, "dir", dir, (int)sizeof dir) != 1 || dir[0] == '\0') {
-        *err = "params.dir must be a non-empty string";
-        return -32602;
-    }
+    if (prof_dir_param(params, params_len, dir, (int)sizeof dir, 1, err) < 0)
+        return -32602;    /* dir 必填：这是新会话的目录，无处可回落 */
     int kinds = PROF_CPU; /* §5.5：缺省 ["cpu"] */
     if (params_get_prof_kinds(params, params_len, "kinds", &kinds) < 0) {
         *err = "params.kinds must be a non-empty array of \"cpu\"/\"alloc\"";
@@ -2090,11 +2183,6 @@ static int inspect_method_prof_start(InspectState *st, const char *params, int p
         bytes = INSPECT_PROF_SAMPLE_DEFAULT;
     int shift = alloc_shift_round(bytes);
     int sample = 1 << shift;
-    struct stat sb;
-    if (stat(dir, &sb) != 0 || !S_ISDIR(sb.st_mode)) {
-        *err = "params.dir is not a directory";
-        return -32602;
-    }
     /* 三份分配（base / 会话的 dir / 请求的 dir）都做完再动槽：槽一旦写进去，
      * 请求就归 worker 所有（谁认领谁 free），这里再失败就漏了。 */
     char *base = inspect_prof_base(dir);
@@ -2162,21 +2250,12 @@ static int inspect_method_prof_dump(InspectState *st, const char *params, int pa
         return -32000;
     }
     char dir[INSPECT_PROF_DIR_MAX];
-    int has_dir = params_get_string(params, params_len, "dir", dir, (int)sizeof dir);
-    if (has_dir < 0 || (has_dir == 1 && dir[0] == '\0')) {
-        *err = "params.dir must be a non-empty string";
+    const char *used_dir = NULL;
+    if (prof_used_dir(st, params, params_len, dir, (int)sizeof dir, &used_dir, err) != 0)
         return -32602;
-    }
     int kinds = st->prof_kinds ? st->prof_kinds : PROF_CPU;
     if (params_get_prof_kinds(params, params_len, "kinds", &kinds) < 0) {
         *err = "params.kinds must be a non-empty array of \"cpu\"/\"alloc\"";
-        return -32602;
-    }
-    const char *used_dir = has_dir == 1 ? dir : st->prof_dir;
-    if (!used_dir) {
-        /* 没有 prof.start 会话（--profile / USR2 武装的进程）：dir 推不出来，
-         * 必须由请求显式给（不猜、不拿 cwd 顶）。 */
-        *err = "params.dir is required (no prof.start session; --profile process must pass dir)";
         return -32602;
     }
     int cpu_armed = 0;
@@ -2215,15 +2294,35 @@ static int inspect_method_prof_dump(InspectState *st, const char *params, int pa
     return 0;
 }
 
-/* prof.stop（§5.6）：两个门 store 0（本文件唯一写点）+ 立刻做最后一轮 dump
- * → {armed:false,last_dump}。**不投请求、不调 prof_finish**：终局清理
- * （prof_finish 写神谕/打报告）属 VM 收尾，这里只是停采，进程还要继续跑。
+/* prof.stop（§5.6）：收口待认领的 start + 两个门 store 0（本文件唯一写点）
+ * + 立刻做最后一轮 dump → {armed:false,last_dump}。**不投请求、不调
+ * prof_finish**：终局清理（prof_finish 写神谕/打报告）属 VM 收尾，这里只是
+ * 停采，进程还要继续跑。
  * 幂等：已经停了就原样回上一次的 last_dump，不再 dump、不报错（-32000 的表
  * 里没有「已经停了」这一条）。 */
 static int inspect_method_prof_stop(InspectState *st, const char *params, int params_len,
                                     InspectBuf *out, const char **err) {
     VM *vm = st->vm;
-    if (atomic_load_explicit(&vm->prof, memory_order_acquire) == NULL) {
+    /* 先收口槽里那份「投了但 worker 还没认领」的 prof.start（R-1）：prof.start
+     * 是 fire-and-forget（没有屏障），worker 最长 ~100 ms 后才在 worker_loop
+     * 顶部认领并武装。这里只关两个门的话，那次 start 会在本函数返回之后照旧
+     * 生效 —— 客户端以为停了、进程却在采样，再 start 还会被 -32000 拒。
+     * 所有权约定与 src/api.c:vm_free 里那处 exchange 相同（那边是进程收场的
+     * 兜底）：槽里的请求归认领者所有，谁取出来谁 free（dir 跟着 req 走）。
+     * 拿到非空 = 本次 stop 撤掉了一次还没生效的 start。两个门本来就没立，
+     * 下面自然走幂等分支（不 dump、last_dump 原样），也不再拿「从没武装过」
+     * 报 -32000 —— 客户端刚收到过 armed:true，这里回 {armed:false} 才是实话。 */
+    int cancelled = 0;
+    InspectProfReq *pending =
+        (InspectProfReq *)(void *)atomic_exchange(&vm->inspect_prof_req, (uintptr_t)0);
+    if (pending != NULL) {
+        cancelled = 1;
+        free(pending->dir);
+        free(pending);
+    }
+    /* 槽里本来就空、又从来没有 proc 状态（--profile / USR2 也没起过）：从没
+     * 武装过，没得停 → -32000 拒绝表。 */
+    if (!cancelled && atomic_load_explicit(&vm->prof, memory_order_acquire) == NULL) {
         *err = "profiler has no state (never armed)";
         return -32000;
     }
@@ -2238,23 +2337,9 @@ static int inspect_method_prof_stop(InspectState *st, const char *params, int pa
         return 0;
     }
     char dir[INSPECT_PROF_DIR_MAX];
-    int has_dir = params_get_string(params, params_len, "dir", dir, (int)sizeof dir);
-    if (has_dir < 0 || (has_dir == 1 && dir[0] == '\0')) {
-        *err = "params.dir must be a non-empty string";
+    const char *used_dir = NULL;
+    if (prof_used_dir(st, params, params_len, dir, (int)sizeof dir, &used_dir, err) != 0)
         return -32602;
-    }
-    const char *used_dir = has_dir == 1 ? dir : st->prof_dir;
-    if (!used_dir) {
-        /* 没有 prof.start 会话（--profile / USR2 武装的进程）：最后一轮 dump
-         * 要往哪儿写推不出来，必须由请求显式给（不猜、不跳过 dump）。 */
-        *err = "params.dir is required (no prof.start session; --profile process must pass dir)";
-        return -32602;
-    }
-    struct stat sb;
-    if (stat(used_dir, &sb) != 0 || !S_ISDIR(sb.st_mode)) {
-        *err = "params.dir is not a directory";
-        return -32602;
-    }
     /* 先停两个门再 dump：最后一轮记下的是「停之前」攒的那段 —— 顺序反了会
      * 多录一段没人要的尾巴。这是本文件写这两个门的唯一一处。 */
     atomic_store(&vm->prof_on, 0);
@@ -2486,6 +2571,13 @@ static int inspect_process_line(InspectState *st, Conn *c, const char *line, int
     if (req.has_params) {
         if (!req.params_is_obj)
             return inspect_send_error(c, id, id_len, -32602, "params must be an object");
+        /* 键名装不下的 params 整条拒（R-4）：handler 里的 params_find 只认
+         * 定长键名缓冲，装不下就分不清「这个键是不是我要的那个」，当「没给」
+         * 会让可选参数静默取缺省（见 params_keys_fit 的注释）。判在「必须是空
+         * 对象」之前 —— 键名读不懂时先说的是键名，不是「你多给了个字段」。 */
+        if (!params_keys_fit(req.params_ptr, req.params_len))
+            return inspect_send_error(c, id, id_len, -32602,
+                                      "params contains a key that cannot be decoded");
         if (strcmp(m->params, "{}") == 0 && !json_object_is_empty(req.params_ptr, req.params_len))
             return inspect_send_error(c, id, id_len, -32602, "params must be empty");
     }

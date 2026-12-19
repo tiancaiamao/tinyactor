@@ -17,6 +17,8 @@
  *       分母为 0 不除零（CPU 图 endValue 0 照写）。
  *   (e) 锁窗口：prof_snapshot_take 之后 ps->lock 必须是开的（写盘/渲染全在
  *       锁外），且上面那条「锁开着」的判据拿的是真锁（镜像哨兵）。
+ *   (h) dump_seq 的 ++ 必须在 ps->lock 内：持有那把锁的线程看见的号不许变，
+ *       并发 take 拿到的号不许重复。
  *
  * 为什么只能在 C 层摆：writer 吃的是 ProfSnapshot 与 ProfUnit（prof.c 私有），
  * 「take 之后锁是开的」「stderr 必须是空的」「inspect 会话终局不许落文件」这三件
@@ -25,7 +27,8 @@
  * 夹具：最小 VM + 一个 Proc + 假 walker（栈形状由测试给）+ 一张 fn_names 表
  * （名字可读，且让 prof_print_summary 的 top 有行可打）。采样走公开入口
  * prof_collect / prof_collect_bytes —— 表是自己攒的，不去碰 ProfState 的私有
- * 字段（唯一例外：借它的第一个字段 ps->lock 判锁窗口，见 TProfStateHead）。
+ * 字段（唯一例外：借 ps->lock 判锁窗口，(h) 要看 dump_seq 就得把前面的字段摆
+ * 全，见 TProfStateHead）。
  *
  * Build（仓库根，目标由 Makefile 按当前变体建；run_inspect_tests.sh 只负责跑）:
  *   make build/prof_dump_test$(MOD_SUFFIX)      # MOD_SUFFIX 空 / _asan / _tsan / _cov
@@ -35,6 +38,7 @@
 #include "ta.h"
 #include <dirent.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -206,12 +210,24 @@ static int json_balanced(const char *s) {
     return depth == 0 && in_str == 0;
 }
 
-/* ProfState 的第一个字段就是那把叶锁（§5.6 的 ps->lock）。本测试**不**镜像
- * 整个结构体（快照出口已经能读总量与表项），只借这一个字段判「take 出锁之后
- * 锁是开的」。错位的话下面的 mirror 哨兵会红：拿着这把锁喂一个分配样本，
- * prof_collect_bytes 的 trylock 必须抢不到（总量不动）。 */
+/* ProfState 从头到 dump_seq 的一份镜像：镜像把前面的字段都摆全了，是为了
+ * (h) 能读 dump_seq（它没有出口，本任务也不往 ta.h 加）。
+ * 前三个判据只借第一个字段 ps->lock：拿它判「take 出锁之后锁是开的」，错位的话
+ * 下面的 e.mirror_* 哨兵会红（拿的要是假锁，e.lock_free_after_take 就成了废话）。
+ * **改 src/prof.c 的 ProfState 字段顺序必须同步改这里。** */
 typedef struct {
     pthread_mutex_t lock;
+    void *entries;
+    int entry_count, entry_cap;
+    void *slots;
+    int slot_cap, slot_used;
+    char *out_base;
+    uint64_t total_ns;
+    uint64_t total_samples;
+    uint64_t total_bytes;
+    uint64_t total_alloc_samples;
+    uint64_t wall_start_ns;
+    int dump_seq;
 } TProfStateHead;
 
 /* 取一份快照读总量（顺带用掉一个 dump_seq —— 这只影响 seq 断言的位置）。 */
@@ -225,6 +241,76 @@ static uint64_t snap_total_bytes(VM *vm) {
     uint64_t b = snap.total_bytes;
     prof_snapshot_free(&snap);
     return b;
+}
+
+/* ---- (h) 的探针：dump_seq 的 ++ 到底在不在 ps->lock 里 ------------------
+ * 几个取者线程拼命 prof_snapshot_take、一个观察者占着锁读两遍 dump_seq。
+ * 正确实现（++ 在临界区里、被那把锁串起来）下两条判据恒真：
+ *   观察者：持锁期间没人能进临界区 ⇒ 号不许变；
+ *   取者：一次 take 一个号、且 ++ 被锁串行化 ⇒ 号不许重复。
+ * ++ 一挪出锁，两条都变成竞态（号在锁外等着写、读-改-写也不再串行）。
+ *
+ * 取者数 = 4：++ 挪出锁之后，「解锁 → 递增」这个几纳秒的窗口要在两个取者之间
+ * 重叠才现形（另外读-改-写也不再串行），人越多越容易撞上。实测（树外副本，
+ * 变异 = 把 ++ 提到 unlock 之后）：4 取者 × 20000 take 连跑 10 趟全红
+ * （h.no_dup_seq 报 51–450，正常树 0）；2 取者同样跑量只是偶发红。 */
+typedef struct {
+    struct ProfState *ps;
+    TProfStateHead *head;
+    int takes;  /* 每个取者跑多少次 */
+    int rounds; /* 观察者最多抢多少次锁 */
+} SeqProbe;
+
+#define PROBE_TAKERS 4
+#define PROBE_SEQ_MAX (1 << 20) /* 号 → 出现过；跑量远小于这个数 */
+
+static _Atomic int g_probe_takers_done;
+static _Atomic long g_probe_takes;
+static _Atomic long g_probe_rounds;
+static _Atomic long g_probe_bad_lock; /* 持锁期间 dump_seq 变过 */
+static _Atomic long g_probe_dup;      /* 两个 take 拿到同一个号 */
+static _Atomic int g_seq_seen[PROBE_SEQ_MAX];
+
+static void *probe_taker(void *arg) {
+    SeqProbe *pr = arg;
+    for (int i = 0; i < pr->takes; i++) {
+        ProfSnapshot snap;
+        uint64_t seq = 0;
+        if (!prof_snapshot_take(pr->ps, &snap, &seq)) {
+            atomic_fetch_add(&g_probe_dup, 1); /* take 不该失败：算红 */
+            continue;
+        }
+        prof_snapshot_free(&snap);
+        if (seq < PROBE_SEQ_MAX && atomic_fetch_add(&g_seq_seen[seq], 1) != 0)
+            atomic_fetch_add(&g_probe_dup, 1);
+        atomic_fetch_add(&g_probe_takes, 1);
+    }
+    atomic_fetch_add(&g_probe_takers_done, 1);
+    return NULL;
+}
+
+static void *probe_observer(void *arg) {
+    SeqProbe *pr = arg;
+    for (int i = 0; i < pr->rounds; i++) {
+        /* trylock 忙等：锁一松就钻进去（比 lock 的 futex 唤醒快得多）。 */
+        int spins = 0;
+        while (pthread_mutex_trylock(&pr->head->lock) != 0) {
+            if (atomic_load(&g_probe_takers_done) >= PROBE_TAKERS)
+                return NULL; /* 取者都跑完了，不用再抢 */
+            if (++spins % 64 == 0)
+                sched_yield();
+        }
+        int d0 = pr->head->dump_seq;
+        for (volatile int k = 0; k < 256; k++) {
+            /* 持锁空转一会儿：号要是在锁外等着写，它就落在这段里。 */
+        }
+        int d1 = pr->head->dump_seq;
+        pthread_mutex_unlock(&pr->head->lock);
+        if (d0 != d1)
+            atomic_fetch_add(&g_probe_bad_lock, 1);
+        atomic_fetch_add(&g_probe_rounds, 1);
+    }
+    return NULL;
 }
 
 int main(void) {
@@ -433,6 +519,10 @@ int main(void) {
      * 「多 take 一次」的变异会在这里红）。 */
     check("e.take_seq_next", (long long)seq, (long long)seq5 + 1);
     TProfStateHead *head = (TProfStateHead *)(void *)ps;
+    /* 镜像哨兵：镜像里摆全的那些字段必须与快照读出来的一致（错位就红）。 */
+    check("e.mirror_total_bytes", (long long)head->total_bytes, (long long)snap.total_bytes);
+    check("e.mirror_total_alloc_samples", (long long)head->total_alloc_samples,
+          (long long)snap.total_alloc_samples);
     check("e.lock_free_after_take", pthread_mutex_trylock(&head->lock) == 0, 1);
     pthread_mutex_unlock(&head->lock);
     /* 镜像哨兵：拿着这把锁喂一个分配样本 —— trylock 抢不到 ⇒ 总量不动。
@@ -583,6 +673,47 @@ int main(void) {
     free(zero_j);
     prof_finish(vm);
     check("g.state_freed", atomic_load(&vm->prof) == NULL, 1);
+
+    /* ---- (h) MUTATION B：dump_seq 的 ++ 必须在 ps->lock 内 -------------
+     * 为什么要钉：dump_seq 是「这是第几份快照」的凭据，必须与拷出来的那份表
+     * 一一对应。++ 一旦挪出锁，两张表就能拿到同一个号（读-改-写不再原子）、
+     * 持锁者也看得见号在自己手里变 —— 「号 → 表」这个映射就坏了。
+     * 两条判据，正确实现恒真，变异下都变竞态（上面探针里的两个计数器）。 */
+    char baseH[640];
+    snprintf(baseH, sizeof baseH, "%s/prof-seq", work);
+    check("h.arm", prof_arm_kinds(vm, baseH, PROF_CPU | PROF_ALLOC, 12), 1);
+    struct ProfState *psH = atomic_load(&vm->prof);
+    if (psH == NULL) {
+        printf("FAIL h.prof_arm_kinds\n");
+        return 1;
+    }
+    /* 表里有东西才像真的临界区（空表时 take 只摸两个总量）。 */
+    set_stack(1, 2);
+    prof_collect_bytes(vm, p, 4096);
+    SeqProbe pr;
+    pr.ps = psH;
+    pr.head = (TProfStateHead *)(void *)psH;
+    pr.takes = 20000;
+    pr.rounds = 200000;
+    pthread_t tk[PROBE_TAKERS], ob;
+    int made = 0;
+    for (int i = 0; i < PROBE_TAKERS; i++)
+        if (pthread_create(&tk[i], NULL, probe_taker, &pr) == 0)
+            made++;
+    if (made != PROBE_TAKERS || pthread_create(&ob, NULL, probe_observer, &pr) != 0) {
+        printf("FAIL h.pthread_create\n");
+        return 1;
+    }
+    for (int i = 0; i < PROBE_TAKERS; i++)
+        pthread_join(tk[i], NULL);
+    pthread_join(ob, NULL);
+    check("h.takes", (long long)atomic_load(&g_probe_takes), PROBE_TAKERS * 20000LL);
+    check("h.no_dup_seq", (long long)atomic_load(&g_probe_dup), 0);
+    check("h.seq_stable_under_lock", (long long)atomic_load(&g_probe_bad_lock), 0);
+    /* 观察者必须真的抢到过锁（不然上面的 0 是废话），取者也真的跑完了。 */
+    check("h.observer_ran", atomic_load(&g_probe_rounds) > 0, 1);
+    prof_finish(vm);
+    check("h.state_freed", atomic_load(&vm->prof) == NULL, 1);
 
     /* 一份 inspect 会话退出时，工作目录里不该多出任何一种 profiler 文件：
      * dump 目录里恰是那 4 个文件，dumpalloc 目录里恰是那 2 个。 */

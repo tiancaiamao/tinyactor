@@ -13,7 +13,8 @@
 //       heap-objects / heap-trunc / heap-stats / heap-prims（P1-T3 内存账）/
 //       oom-none / oom-last / oom-stopping / oom-prims（P1-T3b oom.last）/
 //       trace-rpc（P1-T3b trace.set / trace.groups / trace.status）/
-//       prof-rpc / prof-alloc / prof-both / prof-args / prof-race（P2-T5 profiler 四件套）
+//       prof-rpc / prof-alloc / prof-both / prof-args / prof-race（P2-T5 profiler 四件套）/
+//       prof-stop-pending（P2-T5b：prof.stop 收口还没被 worker 认领的 prof.start）
 //（crash-name 与 trace 的 decode 由 run_inspect_tests.sh 在日志里看，见那边的注释）
 
 import "tinyactor:lib/file"
@@ -396,6 +397,18 @@ fn case_params(base) {
       let r4 = json_of(read_line(cfd))
       let _ = send_line(cfd, "{\"jsonrpc\":\"2.0\",\"id\":25,\"method\":\"describe\",\"params\":{}}")
       let r5 = json_of(read_line(cfd))
+      // 键名装不下不再是「这个字段没给」（R-4）：handler 里的 params_find 拿定长
+      // 缓冲解键名，装不下就分不清「这个键是不是我要的那个」—— 当成「没给」
+      // 的话，带可选参数的方法会把整条请求静默当成功（缺省生效）。派发层把
+      // 这类 params 整条 -32602 挡在 handler 之外。40 个 'a' 的键远超最长的参数名
+      // （alloc_sample_bytes = 18）与 INSPECT_PARAM_KEY_MAX-1 = 31。
+      let longk = "{\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":1}"
+      let _ = send_line(cfd, "{\"jsonrpc\":\"2.0\",\"id\":26,\"method\":\"heap.stats\",\"params\":" <> longk <> "}")
+      let r6 = json_of(read_line(cfd))
+      // 同一个方法的空 params 照旧成功：上一条不是「这个请求坏了」而是「键名读
+      // 不懂」，而且 heap.stats 本来就能接受 params（不是 params must be empty）。
+      let _ = send_line(cfd, "{\"jsonrpc\":\"2.0\",\"id\":27,\"method\":\"heap.stats\",\"params\":{}}")
+      let r7 = json_of(read_line(cfd))
       let code = finish_child(p, cfd)
       let ok = str.eq(ready, "READY -1 0 -1")
         && err_with_id(r1, 21, -32602)
@@ -403,10 +416,15 @@ fn case_params(base) {
         && err_with_id(r3, 23, -32602)
         && err_with_id(r4, 24, -32602)
         && describe_ok(r5, 25)
+                // message 也要对：这条拒的是「键名读不懂」（别的 -32602 也过得了码这一关）。
+        && err_with_id(r6, 26, -32602)
+        && str.index_of(str_field(field_of(r6, "error"), "message"), "cannot be decoded") >= 0
+        && json.is_object(field_of(r7, "result"))
         && code == 0
       finish_case("params-error", ok,
         "r1=" <> json.write(r1) <> " r2=" <> json.write(r2) <> " r3=" <> json.write(r3)
-          <> " r4=" <> json.write(r4) <> " r5=" <> json.write(r5) <> " code=" <> str.from_int(code))
+          <> " r4=" <> json.write(r4) <> " r5=" <> json.write(r5) <> " r6=" <> json.write(r6)
+          <> " r7=" <> json.write(r7) <> " code=" <> str.from_int(code))
     }
   }
 }
@@ -2146,8 +2164,11 @@ fn case_prof_rpc(base) {
       // 正在采再开 → -32000（拒绝表「正在采」，不分 kinds）。
       let e_twice = ask(c, 1015, "prof.start", "{\"dir\":\"" <> dir <> "\"}")
       let ok_twice = err_with_id(e_twice, 1015, -32000)
-      // 一个 actor 自旋 600ms：300ms 之后趁它还在跑就 dump（RUNNING 现场才有 CPU 栈）。
-      let _ = send_cmd(p, "spin 600")
+      // 一个 actor 自旋 1200ms：sleep 300ms 之后趁它还在跑就 dump（RUNNING 现场才
+      // 有 CPU 栈）。裕度依据：窗口 1200ms = sleep 300ms 的 4 倍，剩下的 ~900ms 给
+      // sleep 醒来到 dump 回来这一趟（本机实测 < 10ms、树外 TSAN 下也 < 100ms）
+      // —— 窗口比 sleep 宽一个数量级才不靠机器快慢吃饭。
+      let _ = send_cmd(p, "spin 1200")
       let spun = str.trim(read_line(out))
       let _ = time.sleep(300)
       let d1 = result_of(ask(c, 1016, "prof.dump", "{}"))
@@ -2198,7 +2219,7 @@ fn case_prof_rpc(base) {
       let code = process.wait(p)
       let _ = net.close(c)
       let ok = ok_st0 && ok_nostate && ok_params && ok_dir && ok_start && ok_twice
-        && str.eq(spun, "SPUN 600") && ok_d1 && ok_noalloc && ok_dnod && ok_stop && ok_st2
+        && str.eq(spun, "SPUN 1200") && ok_d1 && ok_noalloc && ok_dnod && ok_stop && ok_st2
         && ok_idem && ok_reopen && str.eq(stopped, "STOPPED 0") && code == 0
       finish_case("prof-rpc", ok,
         "st0=" <> json.write(st0) <> " nostate=" <> json.write(e_dump0)
@@ -2260,13 +2281,22 @@ fn case_prof_alloc(base) {
       let st2 = result_of(ask(c, 1104, "prof.status", "{}"))
       let ok_st2 = !bool_field(st2, "alloc_armed") && !bool_field(st2, "cpu_armed")
         && bool_field(st2, "has_state")
-      // 取整与夹：1000 → 4096（1024 再夹到下限）、1<<40 = 1099511627776 → 16777216。
+      // 取整与夹：1000 → 4096（1024 再夹到下限）、6144 → 8192（正好在 halfway，
+      // 向上取大）、1<<40 = 1099511627776 → 16777216（夹到上限）。
       let s3 = result_of(ask(c, 1105, "prof.start",
         "{\"kinds\":[\"alloc\"],\"dir\":\"" <> dir <> "\",\"alloc_sample_bytes\":1000}"))
       let st3 = wait_armed(c, 1106, false, true, 200)
       let ok_low = bool_is(s3, "armed", true) && num_field(s3, "alloc_sample_bytes") == 4096
         && num_field(st3, "alloc_sample_bytes") == 4096
       let _ = ask(c, 1107, "prof.stop", "{}")
+      // halfway 向上取大：6144 = 4096 + 2048 正好落在 4096/8192 中间 → 8192。
+      let s_half = result_of(ask(c, 1111, "prof.start",
+        "{\"kinds\":[\"alloc\"],\"dir\":\"" <> dir <> "\",\"alloc_sample_bytes\":6144}"))
+      let st_half = wait_armed(c, 1112, false, true, 200)
+      let ok_half = bool_is(s_half, "armed", true)
+        && num_field(s_half, "alloc_sample_bytes") == 8192
+        && num_field(st_half, "alloc_sample_bytes") == 8192
+      let _ = ask(c, 1113, "prof.stop", "{}")
       let s4 = result_of(ask(c, 1108, "prof.start",
         "{\"kinds\":[\"alloc\"],\"dir\":\"" <> dir <> "\",\"alloc_sample_bytes\":1099511627776}"))
       let st4 = wait_armed(c, 1109, false, true, 200)
@@ -2278,10 +2308,11 @@ fn case_prof_alloc(base) {
       let code = process.wait(p)
       let _ = net.close(c)
       let ok = ok_s1 && str.eq(alloced, "ALLOCED 100000") && ok_d1 && ok_st2 && ok_low
-        && ok_high && str.eq(stopped, "STOPPED 0") && code == 0
+        && ok_half && ok_high && str.eq(stopped, "STOPPED 0") && code == 0
       finish_case("prof-alloc", ok,
         "s1=" <> json.write(s1) <> " st1=" <> json.write(st1) <> " d1=" <> json.write(d1)
           <> " st2=" <> json.write(st2) <> " s3=" <> json.write(s3)
+          <> " shalf=" <> json.write(s_half) <> " sthalf=" <> json.write(st_half)
           <> " s4=" <> json.write(s4) <> " st4=" <> json.write(st4)
           <> " stopped=" <> stopped <> " code=" <> str.from_int(code))
     }
@@ -2304,7 +2335,9 @@ fn case_prof_both(base) {
       let st1 = wait_armed(c, 1201, true, true, 200)
       let ok_st1 = bool_field(st1, "has_state") && bool_field(st1, "cpu_armed")
         && bool_field(st1, "alloc_armed") && num_field(st1, "alloc_sample_bytes") == 4096
-      let _ = send_cmd(p, "spin 900")
+      // 自旋/攒堆两个现场都要在 dump 那一刻还活着：窗口 1200ms = sleep 300ms 的
+      // 4 倍，剩下 ~900ms 是给「sleep 醒来 + alloc spawn + dump 回来」的。
+      let _ = send_cmd(p, "spin 1200")
       let spun = str.trim(read_line(out))
       let _ = send_cmd(p, "alloc 100000")
       let alloced = str.trim(read_line(out))
@@ -2337,7 +2370,7 @@ fn case_prof_both(base) {
       let stopped = str.trim(read_line(out))
       let code = process.wait(p)
       let _ = net.close(c)
-      let ok = ok_kinds && ok_st1 && str.eq(spun, "SPUN 900")
+      let ok = ok_kinds && ok_st1 && str.eq(spun, "SPUN 1200")
         && str.eq(alloced, "ALLOCED 100000") && ok_files && ok_cpu && ok_alc && ok_stop
         && str.eq(stopped, "STOPPED 0") && code == 0
       finish_case("prof-both", ok,
@@ -2446,7 +2479,52 @@ fn case_prof_race(base) {
           <> " code=" <> str.from_int(code))
     }
   }
-}fn main() {
+}
+
+// R-1（P2）：prof.stop 要把槽里那份「投了但 worker 还没认领」的 prof.start 一并
+// 收口。start 不等两个门立起来就立刻 stop：不收口的话那次 start 随后照样被 worker
+// 认领、进程在客户端以为已停的状态下真的开始采样（再 start 还会被 -32000 拒）。
+// 判据：stop 之后等 250ms（> worker 认领周期 ~100ms 的最坏值）再看 status —— 两个
+// 门仍 false、has_state 仍 false、last_dump 仍 null；再 start 还能成（槽里没残留）。
+//
+// 竞态留痕：worker 若在 stop 的 exchange 之前就认领了那份请求，本次 stop 看到的就是
+// 「已经武装」⇒ 走正常停（打一轮 dump，last_dump 不为 null）⇒ 这个用例的 ok_pair /
+// ok_st 会红。那个窗口 = 从 start 回包到 stop 到达（一次 UDS 来回，~0.1ms），比
+// worker 的 100ms 认领周期小三个数量级（实际几乎总是 stop 先到）。
+fn case_prof_stop_pending(base) {
+  let dir = trace_dir(base, "psp")
+  match start("prof", base <> "-pfp") {
+    Fixture(p, out, sock, ready) -> {
+      let c = connect_retry(sock, 500)
+      // 不等 cpu_armed：投完立刻 stop（回包 ≠ 已武装，所以这一对只隔着一次来回）。
+      let r1 = ask(c, 1500, "prof.start", "{\"dir\":\"" <> dir <> "\"}")
+      let s1 = result_of(r1)
+      let s2 = result_of(ask(c, 1501, "prof.stop", "{}"))
+      // 收口了那次 start ⇒ 两个门本来就没立 ⇒ 幂等分支：{armed:false,last_dump:null}。
+      let ok_pair = bool_is(s1, "armed", true) && bool_is(s2, "armed", false)
+        && null_at(s2, "last_dump")
+      let _ = time.sleep(250)
+      let st = result_of(ask(c, 1502, "prof.status", "{}"))
+      let ok_st = !bool_field(st, "cpu_armed") && !bool_field(st, "alloc_armed")
+        && !bool_field(st, "has_state") && null_at(st, "last_dump")
+      // 槽里没残留：再 start 能成，而且两个门这次真的立起来。
+      let r3 = result_of(ask(c, 1503, "prof.start", "{\"dir\":\"" <> dir <> "\"}"))
+      let st2 = wait_armed(c, 1504, true, false, 200)
+      let ok_again = bool_is(r3, "armed", true) && bool_field(st2, "cpu_armed")
+      // 收场：这一次两个门真立着 ⇒ 正常停（最后一轮 dump 进 last_dump）。
+      let s4 = result_of(ask(c, 1505, "prof.stop", "{}"))
+      let ok_final = bool_is(s4, "armed", false) && !null_at(s4, "last_dump")
+      let code = finish_child(p, c)
+      let ok = ok_pair && ok_st && ok_again && ok_final && code == 0
+      finish_case("prof-stop-pending", ok,
+        "s1=" <> json.write(s1) <> " s2=" <> json.write(s2) <> " st=" <> json.write(st)
+          <> " r3=" <> json.write(r3) <> " st2=" <> json.write(st2)
+          <> " s4=" <> json.write(s4) <> " code=" <> str.from_int(code))
+    }
+  }
+}
+
+fn main() {
   let base = env_or("TA_INSPECT_SOCK")
   let total =
     case_describe(base)
@@ -2482,6 +2560,7 @@ fn case_prof_race(base) {
     + case_prof_both(base)
     + case_prof_args(base)
     + case_prof_race(base)
+    + case_prof_stop_pending(base)
   if total == 0 {
     print("ALL PASS")
   } else {

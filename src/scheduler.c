@@ -1253,16 +1253,14 @@ static void worker_loop(VM *vm, int entry_pid, int ring_idx);
  * base：dir 是调用方给的那个目录）。谁认领谁 free：req 与 req->dir 都在这里还。
  * 一行 stderr 都不打（D9：inspect 会话不得留 "profiler:" 痕迹）。 */
 static void inspect_prof_consume(VM *vm, InspectProfReq *req) {
-    if (req->dir != NULL && *req->dir != '\0') {
-        size_t n = strlen(req->dir) + sizeof "/prof-live";
-        char *base = malloc(n);
-        if (base != NULL) {
-            snprintf(base, n, "%s/prof-live", req->dir);
-            prof_arm_kinds(vm, base, req->kinds, req->alloc_shift);
-            free(base);
-        }
-        free(req->dir);
+    size_t n = strlen(req->dir) + sizeof "/prof-live";
+    char *base = malloc(n);
+    if (base != NULL) {
+        snprintf(base, n, "%s/prof-live", req->dir);
+        prof_arm_kinds(vm, base, req->kinds, req->alloc_shift);
+        free(base);
     }
+    free(req->dir);
     free(req);
 }
 

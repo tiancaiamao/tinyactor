@@ -872,7 +872,10 @@ struct VM {
      * InspectProfReq* 存进来就回包（fire-and-forget），worker 在 worker_loop
      * 顶部 atomic_exchange 认领并执行武装 —— prof_arm/prof_init 只准在 worker
      * 正常上下文调。0 = 无请求；指针装进 uintptr_t 是为了让它是个原子。
-     * 谁认领谁 free：结构体与其中的 dir 都归认领者。 */
+     * 谁认领谁 free：结构体与其中的 dir 都归认领者。exchange 到它的有三处 ——
+     * worker_loop 顶部（正常武装）、lib/inspect.c 的 prof.stop（收口一份还没被
+     * 认领的 start：客户端说停了就不许它随后生效）、src/api.c 的 vm_free（进程
+     * 收场兜底）。三处都只 free 自己不武装。 */
     atomic_uintptr_t inspect_prof_req;
     /* 内省模块（懒 dylib）的收场钩子：serve / serve_unix 成功时装入，stop 时
      * 自清；NULL = 未起过服务（钩子要 join 的服务线程不是 worker 池线程，
@@ -1174,11 +1177,13 @@ uint64_t prof_now_ns(void);
 
 /* prof.start 的负载（§5.6）：构造者是服务线程（lib/inspect.c），认领者是
  * worker_loop —— 谁认领谁 free，结构体与其中的 dir 都由认领者释放（dir 由
- * 构造者 strdup）。base 不在这里：认领者按 "<dir>/prof-live" 拼（§5.5）。 */
+ * 构造者 strdup）。base 不在这里：认领者按 "<dir>/prof-live" 拼（§5.5）。
+ * dir **非空**（长度 ≥ 1）由投递方（lib/inspect.c 的 prof.start 参数校验）
+ * 保证：认领者直接 strlen 它、拼 base，不再判 NULL/空串。 */
 typedef struct {
     int kinds;       /* PROF_CPU | PROF_ALLOC */
     int alloc_shift; /* PROF_ALLOC 的档宽（2^shift 字节）；prof_arm_kinds 夹到 [12,24] */
-    char *dir;       /* dump 输出目录；认领者 free */
+    char *dir;       /* dump 输出目录，非空；认领者 free */
 } InspectProfReq;
 
 /* 跑 proc 的线程带着自己的 VM：proc_heap_alloc(Proc*, int) 没有 vm 参数，
@@ -1210,9 +1215,10 @@ int prof_arm_kinds(VM *vm, const char *base, int kinds, int alloc_shift);
 
 /* inspect 的一轮 dump 出口（§5.6）—— **一个入口出 files + top**，因为 §5.5 的
  * prof.dump 要求两者同源：一次 prof_snapshot_take 的那一份快照既写文件又渲染
- * top（分母、样本集、轮次序号全同）。导出面上没有第二条 top 的路：
- * prof_snapshot_take 由本函数内部独占调用，调用方拿到快照也没有写文件的公开
- * 函数可用。
+ * top（分母、样本集、轮次序号全同）。导出面上没有第二条 top 的路：写文件 +
+ * top 的公开出口只有本函数；prof_snapshot_take 导出只为读总量/表项（prof.status
+ * 与测试），它自己不写文件 —— 但它是公开的，谁都可以 take 一份读（这不破坏
+ * 上面那句：破坏的是「同一轮里 files 与 top 同源」，而那只有本函数负责）。
  * 一行 stderr 都不打（D9：inspect 会话不留 "profiler:" 痕迹），打不开某个文件
  * 就少写那个，返回值体现。 */
 
@@ -1248,8 +1254,9 @@ int prof_arm_kinds(VM *vm, const char *base, int kinds, int alloc_shift);
  * 写不出也照样占掉一个 seq（take 已经发生了）。top 用过的空串语义：out 在任何
  * 提前返回路径上都会被置成空串（cap>=1 时）。
  * 返回：>= 0 = 写出的文件位掩码（PROF_OUT_* 的或；0 = 一个都没写成）；
- *      -1 = 没得 dump（vm->prof == NULL / dir == NULL / 拷表失败）。
- * out_seq 可为 NULL（不关心序号）。 */
+ *      -1 = 没得 dump（dir == NULL / top_cap < 0 / vm->prof == NULL / 拷表失败）。
+ * out_seq 可为 NULL（不关心序号）；返回 -1 时 *out_seq 不动（不写）—— take
+ * 之前就返回的两条自然不写，take 失败那条也不写（序号在 take 成功后才知道）。 */
 int prof_dump_kinds(VM *vm, const char *dir, int kinds, int top_n, char *top, int top_cap,
                     uint64_t *out_seq);
 

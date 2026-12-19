@@ -1,10 +1,11 @@
 /* 分配采样（§5.8.1）的 C 层直证：跳档公式、字节权重、depth<=0 丢弃、
  * trylock 抢不到就丢样本、TLS 为空不采样。
  *
- * 为什么只能在 C 层摆：字节权重这一版没有出口（alloc-<n>.json 的 unit/
- * weight 参数化归 P2-T4b），TA 侧看不到 total_bytes；而「手拿着 ps->lock 的
- * 时候去分配」「没在跑 proc 的线程里分配」「walker 回 depth 0」这三件事在 TA
- * 程序里造不出来。所以这里直接驱动 ta_inline.h 里那唯一一处 arena bump。
+ * 为什么只能在 C 层摆：字节权重在 TA 侧还看不到出口（alloc-<n>.json 的 unit/
+ * weight 参数化归 P2-T4b），C 侧要从 prof_snapshot_take 的快照里才读得到
+ * total_bytes；而「手拿着 ps->lock 的时候去分配」「没在跑 proc 的线程里分配」
+ * 「walker 回 depth 0」这三件事在 TA 程序里造不出来。所以这里直接驱动
+ * ta_inline.h 里那唯一一处 arena bump。
  *
  * 夹具：最小 VM + 一个 Proc + 4 MiB arena，gc_trigger 抬到天上 —— 一次 GC
  * 都不许发生：GC 把 heap_ptr 压回 live 会让同一段地址被重复计入（§5.8.1 的
@@ -32,38 +33,58 @@ static void check(const char *what, long long got, long long want) {
     }
 }
 
-/* ---- ProfState / ProfEntry 的镜像 --------------------------------------
- * 两个结构体是 prof.c 私有的，这一版又没有快照出口（prof_snapshot_take 归
- * P2-T4b），所以只能按字段顺序抄一份来读两个总量与表项。**改 src/prof.c 的
- * typedef 必须同步改这里**（下面 mirror.out_base 那条断言就是错位的哨兵）。 */
-typedef struct {
-    int *frames;
-    int depth;
-    uint64_t weight_ns;
-    uint64_t samples;
-    uint64_t weight_bytes;
-    uint64_t samples_alloc;
-} TProfEntry;
-
-typedef struct {
-    uint64_t hash;
-    int entry;
-} TProfSlot;
-
+/* ---- 快照出口（§5.6）读总量与表项 --------------------------------------
+ * ProfState 私有，不再按字段顺序抄一份镜像结构体：抄一份就得永世跟着
+ * src/prof.c 的 typedef 走，错位也只会静静读错一个数。总量与表项一律走
+ * prof_snapshot_take（拷贝在锁内、读在锁外）。
+ *
+ * 唯一例外是第一个字段那把叶锁：借它判「拿着锁喂样本时 trylock 必须抢不到」
+ * （(d) 段），所以只镜像这一个字段。错位的话 (d) 的 busy.* 会红 —— 那条断言
+ * 就是「镜像哨兵」：上面锁的不是 prof.c 那把锁，样本就会记进去。 */
 typedef struct {
     pthread_mutex_t lock;
-    TProfEntry *entries;
-    int entry_count, entry_cap;
-    TProfSlot *slots;
-    int slot_cap, slot_used;
-    char *out_base;
-    uint64_t total_ns;
-    uint64_t total_samples;
-    uint64_t total_bytes;
-    uint64_t total_alloc_samples;
-    uint64_t wall_start_ns;
-    int dump_seq;
-} TProfState;
+} TProfStateHead;
+
+/* 取一份快照；失败给红并回 0（调用点拿到的是一份归零快照，后续断言照样红）。 */
+static int snap_take(VM *vm, ProfSnapshot *out) {
+    memset(out, 0, sizeof *out);
+    struct ProfState *ps = atomic_load(&vm->prof);
+    if (ps == NULL || !prof_snapshot_take(ps, out, NULL)) {
+        printf("FAIL prof_snapshot_take\n");
+        g_bad++;
+        return 0;
+    }
+    return 1;
+}
+
+/* 一次性读数：取快照 → 读一个字段 → 还回去。每次 take 会 ++ 一次 dump_seq，
+ * 这个测试不看写盘，所以不在乎。 */
+static uint64_t snap_bytes(VM *vm) {
+    ProfSnapshot s;
+    if (!snap_take(vm, &s))
+        return 0;
+    uint64_t v = s.total_bytes;
+    prof_snapshot_free(&s);
+    return v;
+}
+
+static uint64_t snap_alloc_samples(VM *vm) {
+    ProfSnapshot s;
+    if (!snap_take(vm, &s))
+        return 0;
+    uint64_t v = s.total_alloc_samples;
+    prof_snapshot_free(&s);
+    return v;
+}
+
+static int snap_count(VM *vm) {
+    ProfSnapshot s;
+    if (!snap_take(vm, &s))
+        return 0;
+    int v = s.count;
+    prof_snapshot_free(&s);
+    return v;
+}
 
 /* 假 walker：回 g_depth 帧（0 = 「未建帧的 proc / spawn 时父线程往子 arena
  * 的深拷」那种情形）。fid 从 1 起、无名字 —— writer 的 fn#<id> 兜底。 */
@@ -113,13 +134,11 @@ int main(void) {
     snprintf(base, sizeof base, "%s/alloc_prof_test_%d", (tmp && *tmp) ? tmp : "/tmp",
              (int)getpid());
     prof_init(vm, base);
-    TProfState *ps = (TProfState *)(void *)atomic_load(&vm->prof);
-    if (ps == NULL) {
+    if (atomic_load(&vm->prof) == NULL) {
         printf("FAIL prof_init\n");
         return 1;
     }
-    /* 镜像结构错位哨兵：out_base 必须还是上面传进去的那个串。 */
-    check("mirror.out_base", ps->out_base != NULL && strcmp(ps->out_base, base) == 0, 1);
+    TProfStateHead *head = (TProfStateHead *)(void *)atomic_load(&vm->prof);
 
     /* ---- (e) 不在跑 proc 的线程（TLS 未置位）：一个样本也不记 -----------
      * 档位已经开着了（shift=12）⇒ 唯一的门就是 TLS 本身。 */
@@ -128,9 +147,9 @@ int main(void) {
     check("gate.tls_off", ta_alloc_prof_on(), 0);
     alloc_prof_bump(p, 0, 1 << 16); /* 直接调也不许有副作用 */
     proc_heap_alloc(p, 1 << 16);    /* 走 bump 钩子也一样 */
-    check("tls_off.total_bytes", (long long)ps->total_bytes, 0);
-    check("tls_off.total_samples", (long long)ps->total_alloc_samples, 0);
-    check("tls_off.entries", ps->entry_count, 0);
+    check("tls_off.total_bytes", (long long)snap_bytes(vm), 0);
+    check("tls_off.total_samples", (long long)snap_alloc_samples(vm), 0);
+    check("tls_off.entries", snap_count(vm), 0);
 
     /* ---- (a) 档位关着（shift == 0）：钩子一次都不该进 ---------------- */
     ta_tls_vm = vm;
@@ -140,9 +159,9 @@ int main(void) {
     for (int i = 0; i < 128; i++)
         proc_heap_alloc(p, 1024); /* 128 KiB */
     check("shift0.heap_grew", p->heap_ptr - heap_at_off, 128 * 1024);
-    check("shift0.total_bytes", (long long)ps->total_bytes, 0);
-    check("shift0.total_samples", (long long)ps->total_alloc_samples, 0);
-    check("shift0.entries", ps->entry_count, 0);
+    check("shift0.total_bytes", (long long)snap_bytes(vm), 0);
+    check("shift0.total_samples", (long long)snap_alloc_samples(vm), 0);
+    check("shift0.entries", snap_count(vm), 0);
 
     /* ---- (b) shift = 12：跳档公式、字节权重、样本数 ------------------- */
     atomic_store(&vm->alloc_prof_shift, 12);
@@ -158,18 +177,21 @@ int main(void) {
     const long long allocated = (long long)h1 - h0;
     check("b.allocated_ge_100k", allocated >= 100 * 1024, 1);
     check("b.bands_ge_1", want_samples > 0, 1);
-    check("b.total_bytes", (long long)ps->total_bytes, want_bytes);
-    check("b.total_alloc_samples", (long long)ps->total_alloc_samples, want_samples);
+    check("b.total_bytes", (long long)snap_bytes(vm), want_bytes);
+    check("b.total_alloc_samples", (long long)snap_alloc_samples(vm), want_samples);
     /* 验收口径：与真实分配量之差不到一个档（2 个端点各自舍掉 < 1 档）。 */
-    check("b.bytes_near_allocated", llabs((long long)ps->total_bytes - allocated) < 4096, 1);
-    check("b.bytes_within_2_bands", llabs((long long)ps->total_bytes - allocated) < 2 * 4096, 1);
+    check("b.bytes_near_allocated", llabs((long long)snap_bytes(vm) - allocated) < 4096, 1);
+    check("b.bytes_within_2_bands", llabs((long long)snap_bytes(vm) - allocated) < 2 * 4096, 1);
     /* 样本落在 depth >= 1 的表项上：一条栈一个表项。表项可能一个都没有
      * （样本全丢）⇒ 空指针要给断言红，不是段错误。 */
-    check("b.entry_count", ps->entry_count, 1);
-    const TProfEntry *e0 = ps->entry_count > 0 ? &ps->entries[0] : NULL;
+    ProfSnapshot sn;
+    snap_take(vm, &sn);
+    check("b.entry_count", sn.count, 1);
+    const ProfEntry *e0 = sn.count > 0 ? &sn.entries[0] : NULL;
     check("b.entry_depth", e0 != NULL ? e0->depth : -1, 2);
     check("b.entry_weight_bytes", e0 != NULL ? (long long)e0->weight_bytes : -1, want_bytes);
     check("b.entry_samples_alloc", e0 != NULL ? (long long)e0->samples_alloc : -1, want_samples);
+    prof_snapshot_free(&sn);
 
     /* ---- 换一条栈（depth = 1）：新表项，两条栈各记各的 ---------------- */
     g_depth = 1;
@@ -177,11 +199,12 @@ int main(void) {
     for (int i = 0; i < 64; i++)
         bump_expect(p, 1024, &w2, &s2); /* 64 KiB */
     const int h3 = p->heap_ptr;
-    check("stacks.entry_count", ps->entry_count, 2);
+    check("stacks.entry_count", snap_count(vm), 2);
     long long sum_bytes = 0, sum_samples = 0;
     int depth_ok = 1, per_stack_ok = 0;
-    for (int i = 0; i < ps->entry_count; i++) {
-        const TProfEntry *e = &ps->entries[i];
+    snap_take(vm, &sn);
+    for (int i = 0; i < sn.count; i++) {
+        const ProfEntry *e = &sn.entries[i];
         if (e->depth < 1)
             depth_ok = 0;
         sum_bytes += (long long)e->weight_bytes;
@@ -191,53 +214,56 @@ int main(void) {
         if (e->depth == 1 && (long long)e->weight_bytes == w2)
             per_stack_ok++;
     }
+    prof_snapshot_free(&sn);
     check("stacks.depth_ge_1", depth_ok, 1);
-    check("stacks.sum_bytes", sum_bytes, (long long)ps->total_bytes);
-    check("stacks.sum_samples", sum_samples, (long long)ps->total_alloc_samples);
+    check("stacks.sum_bytes", sum_bytes, (long long)snap_bytes(vm));
+    check("stacks.sum_samples", sum_samples, (long long)snap_alloc_samples(vm));
     check("stacks.per_stack_weights", per_stack_ok, 2);
-    check("stacks.total_bytes", (long long)ps->total_bytes, want_bytes + w2);
-    check("stacks.total_samples", (long long)ps->total_alloc_samples, want_samples + s2);
+    check("stacks.total_bytes", (long long)snap_bytes(vm), want_bytes + w2);
+    check("stacks.total_samples", (long long)snap_alloc_samples(vm), want_samples + s2);
 
     /* ---- (c) depth <= 0：丢弃不记账（不许凭空多一个空栈档位） ---------- */
     g_depth = 0;
-    long long tb = (long long)ps->total_bytes;
-    long long ts = (long long)ps->total_alloc_samples;
-    int ec = ps->entry_count;
+    long long tb = (long long)snap_bytes(vm);
+    long long ts = (long long)snap_alloc_samples(vm);
+    int ec = snap_count(vm);
     for (int i = 0; i < 128; i++)
         proc_heap_alloc(p, 1024);                   /* 128 KiB = 32 档 */
     check("depth0.heap_grew", p->heap_ptr > h3, 1); /* 分配本身照常发生 */
-    check("depth0.total_bytes", (long long)ps->total_bytes, tb);
-    check("depth0.total_samples", (long long)ps->total_alloc_samples, ts);
-    check("depth0.entries", ps->entry_count, ec);
+    check("depth0.total_bytes", (long long)snap_bytes(vm), tb);
+    check("depth0.total_samples", (long long)snap_alloc_samples(vm), ts);
+    check("depth0.entries", snap_count(vm), ec);
 
     /* ---- (d) 表被别人拿着：必须立刻返回，丢样本不记账 ---------------- */
     g_depth = 2;
-    tb = (long long)ps->total_bytes;
-    ts = (long long)ps->total_alloc_samples;
-    ec = ps->entry_count;
-    pthread_mutex_lock(&ps->lock); /* 本线程持锁：换成 pthread_mutex_lock 即自锁 */
+    tb = (long long)snap_bytes(vm);
+    ts = (long long)snap_alloc_samples(vm);
+    ec = snap_count(vm);
+    /* 本线程持锁：换成 pthread_mutex_lock 即自锁。总量得在放锁之后才读得到
+     * （读总量本身要拿锁）→ 所以这里锁、分配、放，再看数没变。 */
+    pthread_mutex_lock(&head->lock);
     for (int i = 0; i < 64; i++)
         proc_heap_alloc(p, 1024); /* 64 KiB = 16 档 */
-    pthread_mutex_unlock(&ps->lock);
-    check("busy.total_bytes", (long long)ps->total_bytes, tb);
-    check("busy.total_samples", (long long)ps->total_alloc_samples, ts);
-    check("busy.entries", ps->entry_count, ec);
+    pthread_mutex_unlock(&head->lock);
+    check("busy.total_bytes", (long long)snap_bytes(vm), tb);
+    check("busy.total_samples", (long long)snap_alloc_samples(vm), ts);
+    check("busy.entries", snap_count(vm), ec);
     /* 放开之后同一条栈照旧能记账（trylock 成功那半边）。 */
     for (int i = 0; i < 64; i++)
         proc_heap_alloc(p, 1024);
-    check("free.total_bytes_gt", (long long)ps->total_bytes > tb, 1);
-    check("free.entries", ps->entry_count, ec);
+    check("free.total_bytes_gt", (long long)snap_bytes(vm) > tb, 1);
+    check("free.entries", snap_count(vm), ec);
 
     /* ---- prof_collect_bytes：外部给字节的入口（同一份核心）------------ */
-    tb = (long long)ps->total_bytes;
-    ts = (long long)ps->total_alloc_samples;
+    tb = (long long)snap_bytes(vm);
+    ts = (long long)snap_alloc_samples(vm);
     prof_collect_bytes(vm, p, 4096);
-    check("collect_bytes.bytes", (long long)ps->total_bytes, tb + 4096);
-    check("collect_bytes.samples", (long long)ps->total_alloc_samples, ts + 1);
+    check("collect_bytes.bytes", (long long)snap_bytes(vm), tb + 4096);
+    check("collect_bytes.samples", (long long)snap_alloc_samples(vm), ts + 1);
     prof_collect_bytes(vm, p, 0); /* 非正数 = 不记 */
     prof_collect_bytes(vm, p, -1);
-    check("collect_bytes.nonpos", (long long)ps->total_bytes, tb + 4096);
-    check("collect_bytes.nonpos_samples", (long long)ps->total_alloc_samples, ts + 1);
+    check("collect_bytes.nonpos", (long long)snap_bytes(vm), tb + 4096);
+    check("collect_bytes.nonpos_samples", (long long)snap_alloc_samples(vm), ts + 1);
 
     /* 收场：prof_finish 摘表 + 写两份报告（alloc 侧的输出归 P2-T4b，本测试
      * 不校验内容），写完把临时文件删掉 —— 两个文件都在 TMPDIR 下。 */
