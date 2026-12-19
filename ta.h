@@ -38,8 +38,10 @@
  * trace_sink_start / trace_groups_set / trace_status_get + TraceStatus。
  * 11：分配采样（§5.8.1）——VM 新增 alloc_prof_shift / inspect_prof_req；
  * ta.h 新增 InspectProfReq / PROF_CPU / PROF_ALLOC / ta_tls_vm 与
- * alloc_prof_bump / prof_arm_kinds / prof_collect_bytes。 */
-#define TA_ABI_VERSION 11
+ * alloc_prof_bump / prof_arm_kinds / prof_collect_bytes。
+ * 12：profiler 的输出半边（§5.6）—— ta.h 新增 ProfEntry / ProfSnapshot 与
+ * prof_snapshot_take / prof_snapshot_free / prof_dump_kinds / PROF_OUT_*。 */
+#define TA_ABI_VERSION 12
 
 __attribute__((weak)) int ta_abi_version(void) { return TA_ABI_VERSION; }
 
@@ -1106,21 +1108,57 @@ Val mbox_pop_cfunc(Proc *p);
 Val frag_copy(MsgFragment *f, Val root);
 
 /* profiler API (prof.c) — reduction-boundary sampling, --profile flag */
+
+/* 一条采样的表项（§5.6）：frames[0] 是**叶帧**（vm_walk_stack 的产出序，
+ * 与 ProcStack 同口径），输出时才反转成根→叶。两个权重共用一行表项：
+ * CPU 记 weight_ns（ns），分配记 weight_bytes（字节，§5.8.1）。 */
+typedef struct {
+    int *frames;
+    int depth;
+    uint64_t weight_ns;     /* CPU 权重：这条栈累计的块时长 */
+    uint64_t samples;       /* CPU 样本数 */
+    uint64_t weight_bytes;  /* 分配权重：这条栈累计 (b1-b0) << shift 字节 */
+    uint64_t samples_alloc; /* 分配样本数 */
+} ProfEntry;
+
+/* 一份「拷表」快照（§5.6）：prof_snapshot_take 在 ps->lock 内一次拷齐，
+ * 之后写盘、排序、取名全在锁外 —— 等锁窗口从「整个写盘时长」缩到「拷表」。
+ * entries 是深拷贝（每条 frames 各自 malloc），归 prof_snapshot_free 释放；
+ * 快照不排序（排不排、按哪个权重排是渲染与 top 各自的事）。 */
+typedef struct {
+    ProfEntry *entries;
+    int count;
+    uint64_t total_ns;    /* CPU 的 endValue（/1000）与 top pct 的分母 */
+    uint64_t total_bytes; /* 分配的 top pct 分母：两张图各算各的（§5.5） */
+    uint64_t total_samples;
+    uint64_t total_alloc_samples;
+    uint64_t wall_start_ns; /* 摘要里 wall 覆盖时长的起点 */
+} ProfSnapshot;
+
 void prof_init(VM *vm, const char *out_path); /* out_path base, NULL = "profile" */
 void prof_finish(VM *vm);                     /* dump + free; idempotent */
 void prof_collect(VM *vm, Proc *p, uint64_t dt_ns);
+/* 拷表（§5.6）：锁内拷 entries + 两个总量 + ++dump_seq（序号一并带走，出锁后
+ * 再读就是 data race）。调用方已 acquire 读到 ps；唯一约束是「不在信号
+ * handler 里」—— 内部只在 ps->lock 里拷表，持锁并发调安全，与线程无关
+ * （cfunc 分发、inspect 的服务线程都能调，§7-23）。拷贝失败（malloc）返回 0，
+ * out 归零、仍可交给 prof_snapshot_free。 */
+int prof_snapshot_take(struct ProfState *ps, ProfSnapshot *out, uint64_t *out_seq);
+void prof_snapshot_free(ProfSnapshot *s); /* 释放深拷贝；重复调安全 */
 /* 中途抓：把累计快照写成 <path>.{json,folded}，状态与采样不动（prof_finish
- * 是「终局 + 释放」，这个是「路过的出口」）。都只准在 worker 上下文调用
- * （TICK 发布方、cfunc 分发），信号 handler 与别的线程禁入，见 prof.c 头注释。
- * 返回 1 = 两个文件都写出（api.c 据此回 0/-1）。 */
+ * 是「终局 + 释放」，这个是「路过的出口」）。同 prof_snapshot_take：只要求
+ * 「不在信号 handler 里」，与线程无关。返回 1 = 两个文件都写出（api.c 据此
+ * 回 0/-1）。 */
 int prof_dump_snapshot(VM *vm, const char *path);
 void prof_arm_proc(Proc *p); /* run_proc 入口调：锚定首片起点，队等不算账 */
 /* SIGUSR2 attach：给「启动时没 --profile / TA_PROF」的进程中途开采样。
  * arm = prof_init + 置门；dump_live 把快照写成 <dir>/prof-<n>.{json,folded}
  * 并报路径到 stderr，dir 由调用方给（TA_PROF_REQ），与 --profile 的
- * 文件基名 base 是两回事。都只准从 worker 正常上下文调（prof_dump_req
- * 消费点），handler 只置标志。没有 off：诊断场景要数据持续累积，
- * prof_disarm 不存在——arm 之后唯一的终点是 prof_finish（终局报告）。 */
+ * 文件基名 base 是两回事。这两个只准从 worker 正常上下文调（prof_dump_req
+ * 消费点），handler 只置标志。
+ * 「off」不在这一层：两个门（prof_on / alloc_prof_shift）由 inspect 的
+ * prof.stop 直接 atomic_store 成 0（服务线程同步做，§5.6），prof_finish 只是
+ * 终局清理（写终局报告 + 释放 ProfState；inspect 会话开的那份它只清表、不留痕）。 */
 void prof_arm(VM *vm, const char *base);      /* base = prof_init 的输出文件基名 */
 void prof_dump_live(VM *vm, const char *dir); /* dir = attach dump 的输出目录 */
 uint64_t prof_now_ns(void);
@@ -1165,8 +1203,55 @@ void prof_collect_bytes(VM *vm, Proc *p, int64_t bytes);
 /* 按 kinds 武装（§5.6）：vm->prof 为空时才 prof_init(vm, base)（只第一次 ——
  * prof.stop 之后再 prof.start 沿用第一份，不重 init、不重置 out_base）。
  * PROF_CPU ⇒ prof_on 门；PROF_ALLOC ⇒ alloc_prof_shift 门（档位夹到 [12,24]，
- * 四舍五入到 2 的幂是调用方的事）。返回 1 = 已武装，0 = 没状态（malloc 失败）。 */
+ * 四舍五入到 2 的幂是调用方的事）。返回 1 = 已武装，0 = 没状态（malloc 失败）。
+ * 走这一条就是「inspect 会话开的状态」（prof_finish 只清表、不留痕）——
+ * 另一个入口 prof_arm（SIGUSR2 / --profile）会把它标回去，见 prof.c。 */
 int prof_arm_kinds(VM *vm, const char *base, int kinds, int alloc_shift);
+
+/* inspect 的一轮 dump 出口（§5.6）—— **一个入口出 files + top**，因为 §5.5 的
+ * prof.dump 要求两者同源：一次 prof_snapshot_take 的那一份快照既写文件又渲染
+ * top（分母、样本集、轮次序号全同）。导出面上没有第二条 top 的路：
+ * prof_snapshot_take 由本函数内部独占调用，调用方拿到快照也没有写文件的公开
+ * 函数可用。
+ * 一行 stderr 都不打（D9：inspect 会话不留 "profiler:" 痕迹），打不开某个文件
+ * 就少写那个，返回值体现。 */
+
+/* 写出的文件位掩码（prof_dump_kinds 的返回值）：文件名里的 n 就是该轮的
+ * dump_seq（n 只在 prof_snapshot_take 里 ++ 一次；一轮 dump 一个 n，两种图与
+ * top 共用它 —— 一看就是同一轮，§5.5）。 */
+#define PROF_OUT_CPU_JSON 1     /* <dir>/prof-<n>.json   */
+#define PROF_OUT_CPU_FOLDED 2   /* <dir>/prof-<n>.folded */
+#define PROF_OUT_ALLOC_JSON 4   /* <dir>/alloc-<n>.json  */
+#define PROF_OUT_ALLOC_FOLDED 8 /* <dir>/alloc-<n>.folded */
+
+/* top 列表的文本格式（prof_dump_kinds 的 top/top_cap/top_n 参数，§5.5 的
+ * prof.dump.top），lib 只负责把它包成 JSON。每行一条、栈放最后：
+ *
+ *   <kind>\t<weight>\t<pct>\t<stack>\n
+ *
+ *   kind   "cpu" | "alloc"（kinds 里有的才出，cpu 块在前、alloc 在后）
+ *   weight cpu = μs（weight_ns/1000，与同一轮 prof-<n>.json 的 weights 同口径）
+ *          alloc = 字节（weight_bytes）
+ *   pct    一位小数（0.0–100.0）；分母 = 同一份快照的 total_ns/1000（cpu）或
+ *          total_bytes（alloc）；分母为 0 时写 0.0
+ *   stack  函数名以 ';' 拼、**根→叶**（与 folded 同口径，未知名字回 fn#<id>）
+ *
+ * 每个 kind 各最多 top_n 条、按权重降序、权重为 0 的不列（与 prof_print_summary
+ * 的 top-10 同一取舍）；装不下就停在最后一个完整行（不留半行）。 */
+
+/* 一轮 dump：写 <dir>/prof-<n>.{json,folded}（CPU）与 <dir>/alloc-<n>.{json,folded}
+ * （分配）——只写 kinds 里的那几张——并把 top 列表渲染进 top（cap 是它的字节
+ * 预算，可为 0/NULL = 不要 top）。两者吃的是**同一份快照**：*out_seq 拿到的
+ * 那个 n 所对应的 prof-<n>.json 的 "endValue"，就是 top 里 cpu 那几行的 pct
+ * 分母（alloc 用 total_bytes，各算各的）。
+ * 口径与 --profile 的终局 dump 一致：空表照写文件（与 prof_write_file 同立场）；
+ * 写不出也照样占掉一个 seq（take 已经发生了）。top 用过的空串语义：out 在任何
+ * 提前返回路径上都会被置成空串（cap>=1 时）。
+ * 返回：>= 0 = 写出的文件位掩码（PROF_OUT_* 的或；0 = 一个都没写成）；
+ *      -1 = 没得 dump（vm->prof == NULL / dir == NULL / 拷表失败）。
+ * out_seq 可为 NULL（不关心序号）。 */
+int prof_dump_kinds(VM *vm, const char *dir, int kinds, int top_n, char *top, int top_cap,
+                    uint64_t *out_seq);
 
 /* ============================================================
  * trace sink (src/trace.c) — 默认关，TA 侧 trace.set_sink 显式打开
