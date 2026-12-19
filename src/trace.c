@@ -37,9 +37,11 @@
  * 写者恢复时补一条 DROP 记录。热路径不持锁；flush 是 condvar 握手，
  * 排空所有队列后 fsync（只给测试断言 / 关停路径用）。
  *
- * 活进程可读：写者线程每 TRACE_FLUSH_NS 把自己攒下的 stdio 缓冲 fflush 一次
- * （只 fflush 不 fsync）——sink 文件在进程还在跑的时候就对解码器可见，
- * 滞后上界 ≈ TRACE_FLUSH_NS + 一轮 drain。生产者的每条记录仍然零 I/O。
+ * 活进程可读：写者线程按时间门（TRACE_FLUSH_NS）把攒下的 stdio 缓冲 fflush
+ * 一次（只 fflush 不 fsync）——首批立刻、长 burst 期间每 ≤100 ms 一次、
+ * 最后一批在追平后门开时落盘；闲着且没有待刷字节时零 syscall。
+ * 任一记录的滞后上界 ≈ TRACE_FLUSH_NS + 一轮 drain，与后面还有没有事件无关。
+ * 生产者的每条记录仍然零 I/O。
  */
 #include <errno.h>
 #include <pthread.h>
@@ -64,7 +66,7 @@
 #define TRACE_QUEUE_CAP (1u << 16)    /* 每 worker 64 KiB 字节环 */
 #define TRACE_LEDGER_NAME "trace-spans.bin"
 /* 写者线程两次 fflush 之间最小间隔：时间门（不是每批）⇒ 稳态下算记录速率
- * 无关，最多 10 次/秒 syscall；这就是「活进程可读」的滞后预算。 */
+ * 无关，最多 10 次/秒 syscall；这也是「活进程可读」的滞后预算。 */
 #define TRACE_FLUSH_NS (100 * 1000000LL)
 
 typedef enum {
@@ -100,6 +102,8 @@ struct TraceSink {
     /* 上一次 fflush 的时刻（mono_ns）。写者线程独占；0 = 还没刷过 ⇒ 第一批
      * 记录立刻落盘（mono_ns 是开机以来的纳秒，恒大于 TRACE_FLUSH_NS）。 */
     int64_t last_flush_ns;
+    /* 上次 fflush 之后是否写过字节。写者线程独占；闲时靠它跳过 syscall。 */
+    int pending;
     /* 当前文件已写字节。writer 线程独占写，内省模块（trace.status）在
      * 另一条线程上读 ⇒ 必须原子（relaxed 就够：它只是个计数，不守任何
      * 不变量）。原本是普通 uint64，内省模块读它就是 data race。 */
@@ -315,13 +319,16 @@ static void write_record(TraceSink *s, const unsigned char *rec, uint32_t len) {
     if (!s->f)
         return;
     fwrite(rec, 1, len, s->f);
+    s->pending = 1;
     atomic_store_explicit(&s->file_bytes, used + len, memory_order_relaxed);
 }
 
 /* Append-only span ledger: never rotates, so B/E metadata outlives the ring. */
 static void write_ledger(TraceSink *s, const unsigned char *rec, uint32_t len) {
-    if (s->ledger)
+    if (s->ledger) {
         fwrite(rec, 1, len, s->ledger);
+        s->pending = 1;
+    }
 }
 
 /* 消费一条队列字节；返回是否推动了 tail。 */
@@ -397,6 +404,7 @@ static void flush_buffers(TraceSink *s) {
         fflush(s->f);
     if (s->ledger)
         fflush(s->ledger);
+    s->pending = 0;
 }
 
 static void drain_all(TraceSink *s) {
@@ -409,9 +417,10 @@ static void drain_all(TraceSink *s) {
         uint64_t before = atomic_load_explicit(&s->reported, memory_order_relaxed);
         write_drop_marker(s);
         progressed |= before != atomic_load_explicit(&s->reported, memory_order_relaxed);
-        /* 空转的轮不调（闲着时零 syscall）；写得再多也只在时间门开时刷一次
-         * ⇒ 成本与记录速率无关。生产者那边一个字节的额外开销都没有。 */
-        if (progressed && mono_ns() - s->last_flush_ns >= TRACE_FLUSH_NS) {
+        /* 只看时间门，不看本轮有没有新记录：长 burst 每 ≤100 ms 刷一次，
+         * 最后一批在写者追平后门一开就落盘，不会卡在 stdio 缓冲里等下一条。
+         * 没有待刷字节则零 syscall；成本与记录速率无关。 */
+        if (s->pending && mono_ns() - s->last_flush_ns >= TRACE_FLUSH_NS) {
             flush_buffers(s);
             s->last_flush_ns = mono_ns();
         }

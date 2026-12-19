@@ -16,8 +16,9 @@
   existing directory and rejects missing ones with `-32602`, so filesystem ownership stays with
   the caller.
 - Added periodic `fflush` (at most 100 ms apart) to active trace writers, with immediate flush of
-  the first records, so a ring file is decodable while the process is still alive. Power loss can
-  still discard the last ~100 ms; trace is best-effort by design.
+  the first records and of the final records once the writer catches up, so a ring file is
+  decodable while the process is still alive without waiting for more events. Idle writers make no
+  flush syscalls. Power loss can still discard the last ~100 ms; trace is best-effort by design.
 - Added streamed, paged `ps` output and a streamed `--json ps` envelope, keeping client memory
   bounded on large process tables instead of assembling the whole result before printing.
 - Changed the deadlock detector to require a continuous idle window of at least 200 ms (no
