@@ -47,6 +47,14 @@ Commands:
                                to file:line (docs/coverage-design.md).
                                Counters are dumped at exit when
                                TA_COV_DUMP_DIR is set
+  attach <socket-path> [--json] [cmd [args...]]
+                               Attach to a process serving the inspect
+                               protocol (docs/inspect-design.md §5.7): REPL
+                               by default, raw JSON one-line round-trips with
+                               --json, or run one command and exit (exit 0 ok
+                               / 1 server said no / 2 no connection). The
+                               client is tools/inspect_client.ta, run from a
+                               prebuilt .tabc image (no compile per call)
   fmt   <file>.ta              Format .ta in place (token-level, gofmt-style)
   fmt   --check <file>.ta      Check formatting; exits 1 if file differs
   vendor                       Generate ./vendor/ from ./tinyactor.deps
@@ -889,6 +897,43 @@ ensure_tavm_driver() {
     fi
 }
 
+# ensure_inspect_client_image — `attach` 的执行体（tools/inspect_client.ta）
+# 编成 .tabc 镜像交给 run_image：交互式路径每次跑一遍编译器要先付 1-2 秒，
+# 附着不该付这个钱。镜像 tools/inspect_client.tabc 被 .gitignore 的 *.tabc
+# 覆盖（不入库，fresh clone 第一次 attach 现场编一次）；缺失或比源码旧就重建，
+# 并发写照 ensure_tavm_driver（mktemp + 原子 mv，绝不直接写目标路径）。
+# 成功后全局 INSPECT_CLIENT_IMG 可直接交给 run_image。
+ensure_inspect_client_image() {
+    INSPECT_CLIENT_IMG="$SCRIPT_DIR/tools/inspect_client.tabc"
+    local src="$SCRIPT_DIR/tools/inspect_client.ta"
+    require_source "$src" || return 1
+    # 新鲜度只看源码自己：它 import 的 lib/*.ta 变了要 `make
+    # tools/inspect_client.tabc` 重出（同 ensure_tavm_driver 的「import 的
+    # 内核变了需手动 `make bootstrap`」约定 —— 镜像里已经编进了库的语义）。
+    if [ -s "$INSPECT_CLIENT_IMG" ] && [ ! "$src" -nt "$INSPECT_CLIENT_IMG" ]; then
+        return 0
+    fi
+    local tmp
+    tmp=$(mktemp "$SCRIPT_DIR/tools/.inspect_client.XXXXXX") || {
+        echo "ensure_inspect_client_image: mktemp failed in $SCRIPT_DIR/tools (rc=$?)" >&2
+        return 1
+    }
+    # 编译半程直接复用 build_tavm（driver 种子、模块解析、签名缓存都在那里）。
+    if ! build_tavm "$src" "$tmp"; then
+        echo "ensure_inspect_client_image: build failed: $src" >&2
+        rm -f "$tmp"
+        return 1
+    fi
+    # mktemp 给的是 0600；镜像要能被同机器上别的用户跑（`make` 出的那份是
+    # umask 默认的 644），否则共享安装树里第二次 attach 就 permission denied。
+    chmod 644 "$tmp" || true
+    mv -f "$tmp" "$INSPECT_CLIENT_IMG" || {
+        echo "ensure_inspect_client_image: mv $tmp -> $INSPECT_CLIENT_IMG failed (rc=$?)" >&2
+        rm -f "$tmp"
+        return 1
+    }
+}
+
 # build_tavm <src> <out> [emit_kl]: 编译半程独立出口（build 子命令；run_tavm
 # 也走这里保证两条路径同一实现）。模块解析的根由 driver 从**入口源文件**
 # 的位置推出来（向上第一个含 vendor/ 的祖先），所以这里既不传
@@ -1077,7 +1122,17 @@ CMD="$1"
 shift
 
 case "$CMD" in
-                        run)
+        attach)
+        if [ $# -lt 1 ]; then
+            echo "error: attach needs a socket path (tinyactor attach <socket-path> [--json] [cmd …])" >&2
+            exit 2
+        fi
+        ensure_inspect_client_image || exit 1
+        # 参数原样透传：socket 路径相对调用方 cwd，run_image 不换 cwd（tavm 起
+        # 程序时的 cwd 就是用户敲命令的地方），exec 出去的 rc 就是 CLI 的 rc。
+        run_image "$INSPECT_CLIENT_IMG" "$@"
+        ;;
+        run)
         if [ $# -lt 1 ]; then usage; fi
         SRC="$(absolute_path "$1")"
         shift

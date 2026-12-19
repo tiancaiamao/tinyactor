@@ -253,7 +253,7 @@ OBJ     = $(SRC:src/%.c=$(OBJ_DIR)/%.o)
         test-bootstrap test-example test-cli test-gc-asan test-gc-tsan \
         test-asan test-tsan test-tsan-ci test-cov coverage test-1m-actor test-gc-long \
         test-unit-gate test-kl-link test-kl-sem \
-        test-inspect \
+        test-inspect test-inspect-client \
         bootstrap benchmark benchmark-regression \
                 benchmark-clean fmt fmt-version-check kernfuzz-fast \
         test-fmt-guard test-tour wasm install \
@@ -630,6 +630,18 @@ lib/bootstrap.tabc: $(BOOTSTRAP_SRCS) $(filter-out tavm,$(DRIVER_DEPS)) | tavm
 lib/bootstrap/driver.kl: $(BOOTSTRAP_SRCS) $(filter-out tavm,$(DRIVER_DEPS)) | tavm
 	@$(MAKE) --no-print-directory bootstrap
 
+# inspect 客户端镜像：`tinyactor attach` 的执行体（tools/inspect_client.ta）。
+# attach 是交互式路径，镜像交给 run_image 直跑（每次编译付 1-2s 不值当），
+# 新鲜度检查与并发写在 tinyactor 的 ensure_inspect_client_image 里（同
+# ensure_tavm_driver 范式）。产物被 .gitignore 的 *.tabc 覆盖（**不入库**），
+# 本规则只让 `make` 提前建好 —— 测试的计时不必含一次编译。
+# 依赖 := 编译半程要的驱动种子 + 编期 dlopen 的 C 模块（同 lib/bootstrap.tabc）。
+# `| vendor tavm` 都是 order-only：两者都是 .PHONY（每次 make 都"变新"），放
+# 普通 prerequisite 会把「每次 make 都重编」传染成每次白付 2s 编译；它们只是
+# 得先存在（vendor/ 是 import 解析的根），不需要变新。
+tools/inspect_client.tabc: tools/inspect_client.ta $(filter-out tavm,$(DRIVER_DEPS)) | vendor tavm
+	./tinyactor build tools/inspect_client.ta tools/inspect_client.tabc
+
 clean:
 	rm -rf $(OBJ) obj_asan obj_tsan obj_cov coverage tavm tavm_asan \
 		tavm_tsan lib/*.so lib/*.dylib lib/bootstrap/driver.kl
@@ -773,6 +785,12 @@ test-signal: $(TEST_DEPS)
 test-inspect: $(TEST_DEPS) $(INSPECT_CTESTS)
 	@bash test/run_inspect_tests.sh
 
+# inspect 客户端门（P3-T6）：`tinyactor attach` 的三种形态（REPL / --json /
+# 一次性命令）+ flame 的「谁开的谁关」+ 假服务端（protocol != 1）+ 坏参数。
+# tools/inspect_client.tabc 先建好：交互式路径不该把编译算进用例的时间。
+test-inspect-client: $(TEST_DEPS) tools/inspect_client.tabc
+	@bash test/run_inspect_client_tests.sh
+
 test-1m-actor: $(TEST_DEPS)
 	@bash test/run_1m_actor.sh
 
@@ -810,7 +828,7 @@ wasm: $(TEST_DEPS)
 #                  默认核数封顶 8）。coverage-ta 这类在 recipe 里跑 test 的地方
 #                  就是这条路，别处也可以不用 -j。
 # TEST_JOBS=1 退回完全串行——定位单个用例或怀疑并发交互时用。
-test: test-basic test-gc test-actor test-module test-compiler test-example test-cli test-unit-gate test-opcode-mirror test-kl-link test-kl-sem test-kill-tree test-signal test-inspect test-fmt-guard test-tour
+test: test-basic test-gc test-actor test-module test-compiler test-example test-cli test-unit-gate test-opcode-mirror test-kl-link test-kl-sem test-kill-tree test-signal test-inspect test-inspect-client test-fmt-guard test-tour
 
 # ============================================================
 # Coverage targets
