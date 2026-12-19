@@ -1057,6 +1057,100 @@ fn run_oomprims() {
   0
 }
 
+// ---------------- P3-T7b 补缺夹具模式（§6 场景 2/15/18/20 的现场） ----------------
+
+// 场景 2 的第二个 parked actor：recv_after(60s) 挂上去 → recv_deadline_ms 被武装
+// （ta.h:383-388）。60s 远大于驱动那趟的寿命，所以查询时它一直停在 WAIT_RECV。
+fn recv_after_forever() {
+  let _ = recv_after(60000)
+  recv_after_forever()
+}
+
+// 打 `READY`，名字与槽位由驱动按 name 找（不赌 spawn 顺序）。
+fn run_deadline(sock) {
+  let _r1 = spawn(fn { drain_forever() })
+  let _r2 = spawn(fn { recv_after_forever() })
+  let ps = inspect.procs(0, 20)
+  let _ = inspect.name(pid_at(ps, 1), "drecv")
+  let _ = inspect.name(pid_at(ps, 2), "ddl")
+  let _ = inspect.serve_unix(sock)
+  print("READY")
+}
+
+// 场景 15：`fds` 命令把本进程的 /dev/fd 条目数打回给驱动（fd 泄漏的唯一可观测量
+// —— 服务线程在子进程里，驱动数不到它的 fd）。`list_dir` 自己那个目录句柄两次
+// 采样都在，差值里自然消掉。
+fn fds_cmd_loop() {
+  let cmd = str.trim(read_line(""))
+  if cmd == "stop" {
+    let r = inspect.stop()
+    print("STOPPED " <> str.from_int(r))
+  } else if cmd == "fds" {
+    print("FDS " <> str.from_int(list.length(file.list_dir("/dev/fd"))))
+    fds_cmd_loop()
+  } else if cmd == "exit" || cmd == "" {
+    0
+  } else {
+    fds_cmd_loop()
+  }
+}
+
+fn run_fdcount(sock) {
+  let _ = inspect.serve_unix(sock)
+  print("READY")
+}
+
+// 场景 18 的 `_exit` 漏斗：`exit` 命令走 os.exit（worker 线程里 exit()，绕过
+// inspect.stop 与 vm_run 的收场），退出码 7 必须原样带到进程外。
+fn hardexit_cmd_loop() {
+  let cmd = str.trim(read_line(""))
+  if cmd == "stop" {
+    let r = inspect.stop()
+    print("STOPPED " <> str.from_int(r))
+  } else if cmd == "exit" {
+    os.exit(7)
+  } else if cmd == "" {
+    0
+  } else {
+    hardexit_cmd_loop()
+  }
+}
+
+fn run_hardexit(sock) {
+  let _ = inspect.serve_unix(sock)
+  print("READY")
+}
+
+// 场景 20：spawn-die 洪水。每轮 16 个「起来就返回」的 actor + 2 ms 让它们死透，
+// 这样 10 秒压测里 pid 消耗 ≤ 8 万（MAX_PROCS 1M 的天花板远够，不会撞 procs[]
+// 上限 abort），而任何时刻表里都有十几个刚起来 / 正在死的槽给 proc.stack 抓。
+fn die_done() { 0 }
+
+fn rapid_burst(n) {
+  if n <= 0 {
+    0
+  } else {
+    let _ = spawn(fn { die_done() })
+    rapid_burst(n - 1)
+  }
+}
+
+fn rapid_spawner(n) {
+  if n <= 0 {
+    0
+  } else {
+    rapid_burst(16)
+    let _ = time.sleep(2)
+    rapid_spawner(n - 1)
+  }
+}
+
+fn run_rapid(sock) {
+  let _ = inspect.serve_unix(sock)
+  let _ = spawn(fn { rapid_spawner(20000) })
+  print("READY")
+}
+
 fn main() {
   let args = os.args()
   let mode = arg_at(args, 1)
@@ -1077,9 +1171,21 @@ fn main() {
   } else if mode == "oom" {
     run_oom(sock)
     command_loop()
-  } else if mode == "stack-dead" {
+    } else if mode == "stack-dead" {
     // 不读命令：run_stack_dead 返回 = main 正常死（批量标 DEAD 的触发点）。
     run_stack_dead(sock)
+  } else if mode == "deadline" {
+    run_deadline(sock)
+    command_loop()
+  } else if mode == "fds" {
+    run_fdcount(sock)
+    fds_cmd_loop()
+  } else if mode == "hardexit" {
+    run_hardexit(sock)
+    hardexit_cmd_loop()
+  } else if mode == "rapid" {
+    run_rapid(sock)
+    command_loop()
   } else {
     if mode == "fd" {
       run_fd(sock)
