@@ -31,6 +31,10 @@
 //   stack-dead <sock>  main 崩死（1/0；只有崩死走 proc_die 批量标 DEAD 那段，正常
 //                      返回只置 entry_done）后 parked actor 栈仍可读（场景 9）
 //   churn <sock>       24 个不停 park / 超时唤醒的 actor（并发 churn 压测）
+//
+// P2-T5 的 profiler 场景：
+//   prof <sock>   命令环 `spin <ms>` / `alloc <n>` / `stop`（运行期 prof.start
+//                 武装起来之后的两种采样现场）；打 `READY`
 
 import "tinyactor:lib/file"
 import "tinyactor:lib/inspect"
@@ -970,6 +974,61 @@ fn run_trace(sock) {
   trace_cmd_loop()
 }
 
+// ---------------- P2-T5 profiler 场景（S12 / S29 / S30） ----------------
+
+// 自旋到 deadline 再挂起。CPU 采样只在「正在跑」的 proc 的 slice 边界上取栈，
+// 所以要一个真的 RUNNING 现场；尾递归不给栈加深度，帧里始终有 spin_until。
+fn spin_until(deadline) {
+  if time.monotonic_ms() >= deadline {
+    let _ = recv()
+    0
+  } else {
+    spin_until(deadline)
+  }
+}
+
+// 攒 n 个 pair 再挂住（parked 但把堆攥在手里）。分配采样取自 proc_heap_alloc
+// 的 arena 跳档点，栈里的叶帧就是这里这个函数名，所以驱动能认出来。
+fn hold_pairs(n, acc) {
+  if n <= 0 {
+    let _ = recv()
+    acc
+  } else {
+    hold_pairs(n - 1, cons(n, acc))
+  }
+}
+
+// prof 模式的命令环：`spin <ms>` 起一个自旋 actor、`alloc <n>` 起一个攒堆
+// actor（都要等到真的起了才回一行，driver 才知道现场在了）、`stop` 收场。
+fn prof_cmd_loop() {
+  let cmd = str.trim(read_line(""))
+  if cmd == "stop" {
+    let r = inspect.stop()
+    print("STOPPED " <> str.from_int(r))
+  } else if str.index_of(cmd, "spin ") == 0 {
+    let ms = str.to_int(str.substr(cmd, 5, str.length(cmd) - 5))
+    let _ = spawn(fn { spin_until(time.monotonic_ms() + ms) })
+    print("SPUN " <> str.from_int(ms))
+    prof_cmd_loop()
+  } else if str.index_of(cmd, "alloc ") == 0 {
+    let n = str.to_int(str.substr(cmd, 6, str.length(cmd) - 6))
+    let _ = spawn(fn { hold_pairs(n, nil) })
+    print("ALLOCED " <> str.from_int(n))
+    prof_cmd_loop()
+  } else if cmd == "exit" || cmd == "" {
+    0
+  } else {
+    prof_cmd_loop()
+  }
+}
+
+fn run_prof(sock) {
+  let _ = inspect.serve_unix(sock)
+  print("READY")
+  prof_cmd_loop()
+}
+
+
 // TA 原语 inspect.oom_last() 的正例：没 'oom 过 → report/ts_ms 都是 nil；打过
 // 一次 → report 是含 "** CRASH" 的 String、ts_ms 是 Int、truncated 为 false。
 fn run_oomprims() {
@@ -1013,6 +1072,8 @@ fn main() {
     run_stopping(sock)
   } else if mode == "trace" {
     run_trace(sock)
+  } else if mode == "prof" {
+    run_prof(sock)
   } else if mode == "oom" {
     run_oom(sock)
     command_loop()

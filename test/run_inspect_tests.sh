@@ -25,6 +25,10 @@
 # 猜对象目录与 -fsanitize 链接参数。
 # 负例部分（spec L1-4）：错类型 / 多余参数必须被 tinyactor build 拒绝，输出含
 # E0001/E0002；欠元数是合法部分应用，不作负例。
+# P2-T5 profiler 四件套（prof.start / prof.dump / prof.stop / prof.status）：
+# 会话基本面与拒绝表、只开 alloc 的取整夹取与分配采样、两张图同轮快照、
+# --profile 已有的武装下 start 必拒，以及「整趟日志里不得有 profiler:」（每次
+# inspect 会话自己不留痕；--profile 子进程那份既有的退出摘要被驱动挪进独立文件）。
 #
 # 脚本不写死 dylib 名：tavm 按编译期的 MOD_SUFFIX 懒装载对应变体，所以
 # ASAN=1 / TSAN=1 构建跑的是同一份脚本。
@@ -71,11 +75,23 @@ log="$WORK/driver.log"
 run_with_timeout "${TA_INSPECT_TIMEOUT:-360}" "$PROJECT_DIR/tinyactor" run "$SCRIPT_DIR/inspect/driver.ta" >"$log" 2>&1
 status=$?
 
+# S12 的另一半：prof 那几趟会话下来，堆住的是 prof 文件、不是 stderr —— driver
+# 那一趟（含 fixture 子进程的 stdout/stderr）里一个 "profiler:" 都不许有
+# （--profile 那份既有的退出摘要，驱动已把它落到独立文件、不进这份日志）。
+# 判在 C 直证之前：alloc_prof_test / prof_dump_test 自己也会起 --profile 子进程，
+# 它们那份 prof_finish 摘要本来就打在 stderr 上（既有行为，不是 inspect 会话）。
+if grep -qF "profiler:" "$log"; then
+  echo "FAIL - prof-silent (profiler: leaked into the log)" >>"$log"
+else
+  echo "PASS - prof-silent" >>"$log"
+fi
+
 cases="describe-shape unknown-method params-error garbage-line half-packet stop-eof
        exit-without-stop serve-twice serve-fd serve-unix-fail busy-reject proc-meta
        proc-paging proc-prims proc-stuck proc-stack vm-dump stack-dead stack-churn
        heap-objects heap-trunc heap-stats heap-prims
        oom-none oom-last oom-stopping oom-prims trace-rpc
+       prof-rpc prof-alloc prof-both prof-args prof-race
        reject-serve-unix-type reject-stop-arg reject-serve-unix-arity
        reject-inspect-name-type reject-inspect-procs-type
        reject-inspect-proc-info-type reject-inspect-name-arity
@@ -150,7 +166,7 @@ if [ "$status" -eq 0 ] && [ -z "$missing" ] && ! grep -qF "FAIL - " "$log" && [ 
   grep -F "PASS - " "$log"
   # 条数不写死：加一个用例不必再记着改这里。
   npass="$(grep -cF "PASS - " "$log")"
-  echo -e "${GREEN}✅ PASS${NC} (inspect: $npass cases, protocol + lifecycle + metadata + stack + heap + oom.last + trace + compile-reject)"
+  echo -e "${GREEN}✅ PASS${NC} (inspect: $npass cases, protocol + lifecycle + metadata + stack + heap + oom.last + trace + prof + compile-reject)"
   PASSED=$((PASSED + 1))
 else
   echo -e "${RED}❌ FAIL${NC} (exit $status, missing:${missing:- none}, sanitizer: $([ -n "$reports" ] && echo yes || echo none))"

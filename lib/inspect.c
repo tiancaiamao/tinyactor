@@ -15,6 +15,15 @@
  * serve / serve_unix 成功时向 VM 登记收场钩子（ta.h 的 inspect_stop_hook）；
  * 进程退出时 main.c 与 vm_free 各调一次，本模块的 stop 幂等所以安全。
  *
+ * prof 四件套（§5.5/§5.6，P2-T5）：prof.start / prof.dump / prof.stop /
+ * prof.status 只在 JSON-RPC 面，没有新的 cfunc。只有 prof.start 投请求
+ * （vm->inspect_prof_req，fire-and-forget：回包不等于已武装，真状态用
+ * prof.status 查）；prof.dump 与 prof.stop 由服务线程同步跑 ta.h 的
+ * prof_dump_kinds（files 与 top 同一份快照）；prof.stop 是「停采」不是
+ * 「终局」—— 不调 prof_finish，ProfState 留在 VM 里等进程自己收场。会话
+ * 记账（kinds / 夹完的 alloc_sample_bytes / dir / base / 最近一轮 dump）
+ * 是服务线程私有的，就住在 InspectState 里，别的线程不碰。
+ *
  * 线程模型：一条专用 pthread 负责 accept / 读行 / 派发 / 写行（监听 fd 由
  * serve_unix 在自己的 cfunc 里同步建好：socket/unlink/bind/listen 都不是
  * 等待，返回值必须说真话）。
@@ -693,7 +702,9 @@ static int params_find(const char *s, int n, const char *key, const char **val, 
         int kstart = p.pos;
         if (jp_scan_string(&p) != 0)
             return 0;
-        char kname[16];
+        /* 32：最长的参数名是 "alloc_sample_bytes"（18）—— 16 装不下，
+         * 装不下就会被解码成「没这个字段」（连 -32602 都收不到）。 */
+        char kname[32];
         int kl = json_decode_string(p.s + kstart, p.pos - kstart, kname, (int)sizeof kname - 1);
         jp_ws(&p);
         if (p.pos >= p.n || p.s[p.pos] != ':')
@@ -771,12 +782,12 @@ static int params_get_bool(const char *s, int n, const char *key, int *out) {
     return -1;
 }
 
-/* 取一个「组名数组」字段 → 位图。返回 1 = 取到；0 = 没这个字段；-1 = 不是
- * 数组，或里头有不认得的名字（→ -32602）。
- * 词表只有一份（trace.c 的 trace_group_lookup）：C 层 selector 对未知名返回
- * 0 且被当成功（「业务事件名」），所以校验必须在这边做，否则 ["bogus"] 会
- * 静默通过（§5.5、场景 14）。 */
-static int params_get_group_mask(const char *s, int n, const char *key, unsigned *mask) {
+/* 取一个「名字数组」字段 → 位图：每个元素过 lookup（词表只有一份，在各自
+ * 的模块里），有不认得的名字整条 -1；空数组合法（mask = 0）。返回 1 = 取到；
+ * 0 = 没这个字段；-1 = 不是数组 / 有不认得的名字（→ -32602）。
+ * trace.groups 与 prof.start/prof.dump 的 kinds 共用这一个解析器（§5.5）。 */
+static int params_get_name_mask(const char *s, int n, const char *key,
+                                int (*lookup)(const char *, unsigned *), unsigned *mask) {
     const char *v = NULL;
     int vlen = 0;
     if (params_find(s, n, key, &v, &vlen) != 1)
@@ -801,11 +812,10 @@ static int params_get_group_mask(const char *s, int n, const char *key, unsigned
         if (jp_scan_string(&p) != 0)
             return -1;
         char name[32];
-        int nl = json_decode_string(p.s + sstart, p.pos - sstart, name, (int)sizeof name - 1);
-        if (nl < 0)
+        if (json_decode_string(p.s + sstart, p.pos - sstart, name, (int)sizeof name - 1) < 0)
             return -1;
         unsigned bit = 0;
-        if (!trace_group_lookup(name, &bit))
+        if (!lookup(name, &bit))
             return -1;
         m |= bit;
         jp_ws(&p);
@@ -825,6 +835,37 @@ static int params_get_group_mask(const char *s, int n, const char *key, unsigned
     return 1;
 }
 
+/* trace 的组名数组（§5.5）。词表只有一份（trace.c 的 trace_group_lookup）：
+ * C 层 selector 对未知名返回 0 且被当成功（「业务事件名」），所以校验必须
+ * 在这边做，否则 ["bogus"] 会静默通过（§5.5、场景 14）。 */
+static int params_get_group_mask(const char *s, int n, const char *key, unsigned *mask) {
+    return params_get_name_mask(s, n, key, trace_group_lookup, mask);
+}
+
+/* ------------------------------------------------- 服务状态（一个 VM 一份） */
+
+/* 服务线程私有的记账（§5.6）。定义放在方法表前面：handler 的第一个参数就是
+ * 它 —— prof 四件套要用它记的会话状态（kinds / dir / base / last_dump）。
+ * 除了 vm 与两个 fd，全部字段只在服务线程上读写，不需要锁。 */
+typedef struct InspectState {
+    VM *vm;
+    pthread_mutex_t lock;
+    pthread_t thread;
+    int thread_started;
+    int stopping;
+    int listen_fd;   /* serve_unix 在 cfunc 里建好的监听 fd；-1 = 无 */
+    int conn_fd;     /* 当前连接 fd（accept 得到或 serve 接管）；-1 = 无 */
+    char *sock_path; /* serve_unix 的路径；NULL = serve(fd) */
+    /* prof 会话（§5.6）：只有 prof.* 四个方法读写，全在服务线程上。
+     * prof_kinds == 0 = 还没有过 prof.start 会话（--profile / USR2 武装的进程）。 */
+    int prof_kinds;
+    int prof_sample_bytes; /* 上一次 prof.start 夹完并回显的那个值 */
+    char *prof_dir;        /* prof.start 给的 dir 原文 */
+    char *prof_base;       /* "<dir>/prof-live" */
+    char *prof_last_dump;  /* 最近一轮 dump 的 {files,top} 原文（JSON 字面量） */
+    struct InspectState *next;
+} InspectState;
+
 /* --------------------------------------------------------------- 方法表 */
 
 /* 方法描述表是数据表（§5.5）：describe 的结果从这张表生成，加命令只加一行；
@@ -834,34 +875,43 @@ typedef struct {
     const char *side;    /* readonly / mutating / debug */
     const char *params;  /* 参数形状摘要（"{}" = 必须为空对象） */
     const char *summary; /* 给模型看的一句话说明（中文） */
-    int (*handle)(VM *vm, const char *params, int params_len, InspectBuf *out, const char **err);
+    int (*handle)(InspectState *st, const char *params, int params_len, InspectBuf *out,
+                  const char **err);
     int max_limit; /* 分页上限；0 = 不分页（describe 里只在 >0 时才出现这个字段） */
 } InspectMethod;
 
-static int inspect_method_describe(VM *vm, const char *params, int params_len, InspectBuf *out,
-                                   const char **err);
-static int inspect_method_proc_list(VM *vm, const char *params, int params_len, InspectBuf *out,
-                                    const char **err);
-static int inspect_method_proc_info(VM *vm, const char *params, int params_len, InspectBuf *out,
-                                    const char **err);
-static int inspect_method_proc_stack(VM *vm, const char *params, int params_len, InspectBuf *out,
-                                     const char **err);
-static int inspect_method_vm_dump(VM *vm, const char *params, int params_len, InspectBuf *out,
-                                  const char **err);
-static int inspect_method_vm_stats(VM *vm, const char *params, int params_len, InspectBuf *out,
-                                   const char **err);
-static int inspect_method_heap_stats(VM *vm, const char *params, int params_len, InspectBuf *out,
-                                     const char **err);
-static int inspect_method_heap_objects(VM *vm, const char *params, int params_len, InspectBuf *out,
-                                       const char **err);
-static int inspect_method_oom_last(VM *vm, const char *params, int params_len, InspectBuf *out,
-                                   const char **err);
-static int inspect_method_trace_set(VM *vm, const char *params, int params_len, InspectBuf *out,
-                                    const char **err);
-static int inspect_method_trace_groups(VM *vm, const char *params, int params_len, InspectBuf *out,
-                                       const char **err);
-static int inspect_method_trace_status(VM *vm, const char *params, int params_len, InspectBuf *out,
-                                       const char **err);
+static int inspect_method_describe(InspectState *st, const char *params, int params_len,
+                                   InspectBuf *out, const char **err);
+static int inspect_method_proc_list(InspectState *st, const char *params, int params_len,
+                                    InspectBuf *out, const char **err);
+static int inspect_method_proc_info(InspectState *st, const char *params, int params_len,
+                                    InspectBuf *out, const char **err);
+static int inspect_method_proc_stack(InspectState *st, const char *params, int params_len,
+                                     InspectBuf *out, const char **err);
+static int inspect_method_vm_dump(InspectState *st, const char *params, int params_len,
+                                  InspectBuf *out, const char **err);
+static int inspect_method_vm_stats(InspectState *st, const char *params, int params_len,
+                                   InspectBuf *out, const char **err);
+static int inspect_method_heap_stats(InspectState *st, const char *params, int params_len,
+                                     InspectBuf *out, const char **err);
+static int inspect_method_heap_objects(InspectState *st, const char *params, int params_len,
+                                       InspectBuf *out, const char **err);
+static int inspect_method_oom_last(InspectState *st, const char *params, int params_len,
+                                   InspectBuf *out, const char **err);
+static int inspect_method_trace_set(InspectState *st, const char *params, int params_len,
+                                    InspectBuf *out, const char **err);
+static int inspect_method_trace_groups(InspectState *st, const char *params, int params_len,
+                                       InspectBuf *out, const char **err);
+static int inspect_method_trace_status(InspectState *st, const char *params, int params_len,
+                                       InspectBuf *out, const char **err);
+static int inspect_method_prof_start(InspectState *st, const char *params, int params_len,
+                                     InspectBuf *out, const char **err);
+static int inspect_method_prof_dump(InspectState *st, const char *params, int params_len,
+                                    InspectBuf *out, const char **err);
+static int inspect_method_prof_stop(InspectState *st, const char *params, int params_len,
+                                    InspectBuf *out, const char **err);
+static int inspect_method_prof_status(InspectState *st, const char *params, int params_len,
+                                      InspectBuf *out, const char **err);
 
 /* proc.list 的分页口径（§5.5）：默认 100 行、上限 1000 行/页。上限存在的理由
  * 是锁：一页最多 1000 行 ⇒ 每行一次 p->mbox_lock 进出的上限也就是 1000。 */
@@ -919,11 +969,35 @@ static const InspectMethod inspect_methods[] = {
      "trace sink 现状：{sink_dir,groups,dropped,bytes}（groups 是此刻开着的组名）；"
      "没有 sink → {sink_dir:null,groups:[],dropped:0,bytes:0}",
      inspect_method_trace_status, 0},
+    {"prof.start", "mutating",
+     "{\"dir\":\"string\",\"kinds\":[\"string\"],\"alloc_sample_bytes\":\"int?\"}",
+     "开一轮采样（fire-and-forget：回包 ≠ 已武装，真状态看 prof.status）。kinds 缺省 [\"cpu\"]、"
+     "空数组 -32602；alloc_sample_bytes 缺省 262144、四舍五入到 2 的幂再夹到 [4096,16777216]；"
+     "正在采 → -32000；dir 不是目录 → -32602。alloc 空图提醒：每个 GC epoch 的分配量要 > "
+     "alloc_sample_bytes（没到就整轮一个样本都不采），否则把 alloc_sample_bytes 降到 4096",
+     inspect_method_prof_start, 0},
+    {"prof.dump", "mutating", "{\"dir\":\"string?\",\"kinds\":[\"string\"]}",
+     "当场写一轮火焰图文件（prof-<n>.json/.folded、alloc-<n>.json/.folded 同号）并出 top 10："
+     "{files,top:{cpu:[{stack,weight_us,pct}],alloc:[{stack,bytes,pct}]}}，并记为 last_dump；"
+     "dir/kinds 缺省取本次会话的；要了没武装的 kind → -32602；从没武装 → -32000",
+     inspect_method_prof_dump, 0},
+    {"prof.stop", "mutating", "{\"dir\":\"string?\"}",
+     "停采并当场做最后一轮 dump → {armed:false,last_dump}；已停再调幂等（原样回上一次 "
+     "last_dump、不再 dump）；不是 prof_finish（不写终局报告、不删 ProfState）；"
+     "从没武装 → -32000",
+     inspect_method_prof_stop, 0},
+    {"prof.status", "readonly", "{}",
+     "profiler 现状：{cpu_armed,alloc_armed,alloc_sample_bytes,has_state,out_base,live_dir,"
+     "last_dump}（只读两个原子门与 vm->prof 指针，不碰 ps->lock）。alloc 空图提醒：每个 GC "
+     "epoch 的分配量要 > alloc_sample_bytes（没到就整轮一个样本都不采），否则把 "
+     "alloc_sample_bytes 降到 4096",
+     inspect_method_prof_status, 0},
     {NULL, NULL, NULL, NULL, NULL, 0},
 };
 
-static int inspect_method_describe(VM *vm, const char *params, int params_len, InspectBuf *out,
-                                   const char **err) {
+static int inspect_method_describe(InspectState *st, const char *params, int params_len,
+                                   InspectBuf *out, const char **err) {
+    VM *vm = st->vm;
     (void)params;
     (void)params_len;
     ibuf_puts(out, "{\"protocol\":1,\"runtime\":\"tinyactor\",\"version\":");
@@ -1305,8 +1379,9 @@ static int top_param(const char *params, int params_len, int def, int max, int *
     return 0;
 }
 
-static int inspect_method_proc_list(VM *vm, const char *params, int params_len, InspectBuf *out,
-                                    const char **err) {
+static int inspect_method_proc_list(InspectState *st, const char *params, int params_len,
+                                    InspectBuf *out, const char **err) {
+    VM *vm = st->vm;
     int64_t off, lim;
     int rc =
         page_params(params, params_len, INSPECT_PAGE_DEFAULT, INSPECT_PAGE_MAX, &off, &lim, err);
@@ -1336,33 +1411,34 @@ static int inspect_method_proc_list(VM *vm, const char *params, int params_len, 
     return 0;
 }
 
-static int inspect_method_proc_stack(VM *vm, const char *params, int params_len, InspectBuf *out,
-                                     const char **err) {
+static int inspect_method_proc_stack(InspectState *st, const char *params, int params_len,
+                                     InspectBuf *out, const char **err) {
+    VM *vm = st->vm;
     int64_t pid = -1;
     if (params_get_int(params, params_len, "pid", &pid) != 1) {
         *err = "pid is required and must be an integer";
         return -32602;
     }
-    ProcStack st;
+    ProcStack pst;
     /* 槽为空才是 -32602（§7-2）；槽还在但 state 是 dead → 照常给 state + 栈。 */
-    if (pid < 0 || pid > 0x7fffffff || !vm_proc_stack(vm, (int)pid, &st)) {
+    if (pid < 0 || pid > 0x7fffffff || !vm_proc_stack(vm, (int)pid, &pst)) {
         *err = "no such pid";
         return -32602;
     }
     ibuf_puts(out, "{\"pid\":");
-    ibuf_long(out, st.pid);
-    const char *s = proc_state_name(st.state);
+    ibuf_long(out, pst.pid);
+    const char *s = proc_state_name(pst.state);
     ibuf_puts(out, ",\"state\":");
     ibuf_json_string(out, s, (int)strlen(s));
     /* exact:false（RUNNING / WAIT_IO / pin 复核失败）不是错误：帧就是空，
      * state 给真值，客户端照 §5.3 的表知道这条栈不能信。 */
     ibuf_puts(out, ",\"exact\":");
-    ibuf_bool(out, st.exact);
+    ibuf_bool(out, pst.exact);
     ibuf_puts(out, ",\"depth\":");
-    ibuf_long(out, st.depth);
+    ibuf_long(out, pst.depth);
     ibuf_puts(out, ",\"truncated\":");
-    ibuf_bool(out, st.truncated);
-    ibuf_frames(out, vm, &st);
+    ibuf_bool(out, pst.truncated);
+    ibuf_frames(out, vm, &pst);
     ibuf_put(out, "}", 1);
     if (out->bad) {
         *err = "out of memory";
@@ -1371,8 +1447,9 @@ static int inspect_method_proc_stack(VM *vm, const char *params, int params_len,
     return 0;
 }
 
-static int inspect_method_vm_dump(VM *vm, const char *params, int params_len, InspectBuf *out,
-                                  const char **err) {
+static int inspect_method_vm_dump(InspectState *st, const char *params, int params_len,
+                                  InspectBuf *out, const char **err) {
+    VM *vm = st->vm;
     int64_t off, lim;
     int rc =
         page_params(params, params_len, INSPECT_DUMP_DEFAULT, INSPECT_DUMP_MAX, &off, &lim, err);
@@ -1403,8 +1480,9 @@ static int inspect_method_vm_dump(VM *vm, const char *params, int params_len, In
     return 0;
 }
 
-static int inspect_method_proc_info(VM *vm, const char *params, int params_len, InspectBuf *out,
-                                    const char **err) {
+static int inspect_method_proc_info(InspectState *st, const char *params, int params_len,
+                                    InspectBuf *out, const char **err) {
+    VM *vm = st->vm;
     int64_t pid = -1;
     if (params_get_int(params, params_len, "pid", &pid) != 1) {
         *err = "pid is required and must be an integer";
@@ -1428,8 +1506,9 @@ static int inspect_method_proc_info(VM *vm, const char *params, int params_len, 
     return 0;
 }
 
-static int inspect_method_heap_stats(VM *vm, const char *params, int params_len, InspectBuf *out,
-                                     const char **err) {
+static int inspect_method_heap_stats(InspectState *st, const char *params, int params_len,
+                                     InspectBuf *out, const char **err) {
+    VM *vm = st->vm;
     int top_n = INSPECT_HEAP_STATS_TOP_DEFAULT;
     int rc = top_param(params, params_len, INSPECT_HEAP_STATS_TOP_DEFAULT,
                        INSPECT_HEAP_STATS_TOP_MAX, &top_n, err);
@@ -1467,8 +1546,9 @@ static int inspect_method_heap_stats(VM *vm, const char *params, int params_len,
     return 0;
 }
 
-static int inspect_method_vm_stats(VM *vm, const char *params, int params_len, InspectBuf *out,
-                                   const char **err) {
+static int inspect_method_vm_stats(InspectState *st, const char *params, int params_len,
+                                   InspectBuf *out, const char **err) {
+    VM *vm = st->vm;
     (void)params;
     (void)params_len;
     VmStats vs;
@@ -1502,8 +1582,9 @@ static int inspect_method_vm_stats(VM *vm, const char *params, int params_len, I
     return 0;
 }
 
-static int inspect_method_heap_objects(VM *vm, const char *params, int params_len, InspectBuf *out,
-                                       const char **err) {
+static int inspect_method_heap_objects(InspectState *st, const char *params, int params_len,
+                                       InspectBuf *out, const char **err) {
+    VM *vm = st->vm;
     int64_t pid = -1;
     if (params_get_int(params, params_len, "pid", &pid) != 1) {
         *err = "pid is required and must be an integer";
@@ -1588,8 +1669,9 @@ static int inspect_method_heap_objects(VM *vm, const char *params, int params_le
 /* 最近一份 'oom 报告（§5.8）：整段多行文本当一个 JSON 字符串，走的还是
  * ibuf_json_string 那个唯一的转义器 ⇒ 报告里带 " \ 控制字符也破不了一行
  * 一条的 framing（§5.5 四条语义第一条）。 */
-static int inspect_method_oom_last(VM *vm, const char *params, int params_len, InspectBuf *out,
-                                   const char **err) {
+static int inspect_method_oom_last(InspectState *st, const char *params, int params_len,
+                                   InspectBuf *out, const char **err) {
+    VM *vm = st->vm;
     (void)params;
     (void)params_len;
     char text[TA_OOM_REPORT_MAX];
@@ -1639,8 +1721,9 @@ static void ibuf_trace_status(InspectBuf *b, const TraceStatus *st) {
 
 /* 建 sink（一进程一次）。@err 两种状态拒绝（-32000）与两种参数错（-32602）
  * 分得开，是 trace_sink_start 的返回码存在的理由。 */
-static int inspect_method_trace_set(VM *vm, const char *params, int params_len, InspectBuf *out,
-                                    const char **err) {
+static int inspect_method_trace_set(InspectState *st, const char *params, int params_len,
+                                    InspectBuf *out, const char **err) {
+    VM *vm = st->vm;
     char dir[TA_TRACE_DIR_MAX];
     if (params_get_string(params, params_len, "dir", dir, (int)sizeof dir) != 1) {
         *err = "params.dir must be a string";
@@ -1662,8 +1745,8 @@ static int inspect_method_trace_set(VM *vm, const char *params, int params_len, 
     }
     /* dir 必须是已存在的目录：不校验就成了「说好了却什么都没有」（trace.c 的
      * fopen 失败只体现在它的返回码上，事后没人看得见）。与 prof.start 同口径。 */
-    struct stat st;
-    if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
+    struct stat sb;
+    if (stat(dir, &sb) != 0 || !S_ISDIR(sb.st_mode)) {
         *err = "params.dir is not a directory";
         return -32602;
     }
@@ -1695,8 +1778,9 @@ static int inspect_method_trace_set(VM *vm, const char *params, int params_len, 
 
 /* 拨组。白名单校验在这里（词表本身只有 trace.c 一份）；on 缺省 true。
  * 没有 sink 时回 -32000：那是状态拒绝（没东西可拨），不是参数错。 */
-static int inspect_method_trace_groups(VM *vm, const char *params, int params_len, InspectBuf *out,
-                                       const char **err) {
+static int inspect_method_trace_groups(InspectState *st, const char *params, int params_len,
+                                       InspectBuf *out, const char **err) {
+    VM *vm = st->vm;
     unsigned mask = 0;
     if (params_get_group_mask(params, params_len, "groups", &mask) != 1) {
         *err = "params.groups must be an array of \"sched\"/\"gc\"/\"all\"";
@@ -1711,10 +1795,10 @@ static int inspect_method_trace_groups(VM *vm, const char *params, int params_le
         *err = "trace sink not started";
         return -32000;
     }
-    TraceStatus st;
-    memset(&st, 0, sizeof st);
-    trace_status_get(vm, &st);
-    ibuf_trace_status(out, &st);
+    TraceStatus ts;
+    memset(&ts, 0, sizeof ts);
+    trace_status_get(vm, &ts);
+    ibuf_trace_status(out, &ts);
     if (out->bad) {
         *err = "out of memory";
         return -32603;
@@ -1722,17 +1806,526 @@ static int inspect_method_trace_groups(VM *vm, const char *params, int params_le
     return 0;
 }
 
-static int inspect_method_trace_status(VM *vm, const char *params, int params_len, InspectBuf *out,
-                                       const char **err) {
+static int inspect_method_trace_status(InspectState *st, const char *params, int params_len,
+                                       InspectBuf *out, const char **err) {
+    VM *vm = st->vm;
     (void)params;
     (void)params_len;
-    TraceStatus st;
-    memset(&st, 0, sizeof st);
-    if (!trace_status_get(vm, &st)) {
+    TraceStatus ts;
+    memset(&ts, 0, sizeof ts);
+    if (!trace_status_get(vm, &ts)) {
         ibuf_puts(out, "{\"sink_dir\":null,\"groups\":[],\"dropped\":0,\"bytes\":0}");
         return 0;
     }
-    ibuf_trace_status(out, &st);
+    ibuf_trace_status(out, &ts);
+    if (out->bad) {
+        *err = "out of memory";
+        return -32603;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------ prof 四件套 */
+
+/* prof 的口径（§5.5、§5.8.1）：dir 上限、alloc_sample_bytes 的缺省与档位、
+ * top 的条数与缓冲。dir 与 ta.h 的 TA_TRACE_DIR_MAX 同量级（256）——
+ * "<dir>/prof-live" 与 "<dir>/alloc-<n>.folded" 都装得进 INSPECT_PROF_PATH_MAX。 */
+#define INSPECT_PROF_DIR_MAX 256
+#define INSPECT_PROF_PATH_MAX (INSPECT_PROF_DIR_MAX + 64)
+#define INSPECT_PROF_SAMPLE_DEFAULT 262144LL /* §5.8.1：缺省 256 KiB */
+#define INSPECT_PROF_SHIFT_MIN 12            /* 4 KiB */
+#define INSPECT_PROF_SHIFT_MAX 24            /* 16 MiB */
+#define INSPECT_PROF_TOP_N 10                /* §5.5：top 10 条 */
+/* top 缓冲：10 条 × 两张图（cpu/alloc）。一条最坏 = "alloc\t" + 20 位数字 +
+ * "\t100.0\t" + 64 帧 ×(32 B 名字 + ';') + '\n' ≈ 2.3 KiB ⇒ 一张图 23 KiB、
+ * 两张 46 KiB；64 KiB 装得下（ta.h 保证装不下时截在整行上）。每轮 dump 一次
+ * malloc/free，不常驻。 */
+#define INSPECT_PROF_TOP_CAP 65536
+
+/* prof 的 kind 词表（§5.5）：只有 cpu / alloc 两个（位 = ta.h 的 PROF_*）。
+ * 与 trace_group_lookup 同形状，好让 params_get_name_mask 两边共用。 */
+static int prof_kind_lookup(const char *name, unsigned *bit) {
+    if (strcmp(name, "cpu") == 0) {
+        *bit = PROF_CPU;
+        return 1;
+    }
+    if (strcmp(name, "alloc") == 0) {
+        *bit = PROF_ALLOC;
+        return 1;
+    }
+    return 0;
+}
+
+/* prof 的 kinds 数组（§5.5）。与 trace.groups 同一套解析（params_get_name_mask），
+ * 只有一处不同：**空数组非法** —— 「一种都不采」不是合法请求（-32602）。
+ * 返回 1 = 取到；0 = 没这个字段；-1 = 坏（→ -32602）。 */
+static int params_get_prof_kinds(const char *s, int n, const char *key, int *kinds) {
+    unsigned m = 0;
+    int rc = params_get_name_mask(s, n, key, prof_kind_lookup, &m);
+    if (rc <= 0)
+        return rc;
+    if (m == 0)
+        return -1;
+    *kinds = (int)m;
+    return 1;
+}
+
+/* alloc_sample_bytes → 档位（log2）。§5.8.1：先四舍五入到最近的 2 的幂
+ * （恰好 halfway 向上取大），再把结果夹到 [12,24]（4 KiB..16 MiB）。
+ * 先取整再夹：夹完的档位一定是 2 的幂，prof_arm_kinds 里就不会再被夹一次
+ * （回包的值必须就是真跑的值）。 */
+static int alloc_shift_round(int64_t bytes) {
+    int k = 0;
+    while (k < 62 && ((int64_t)1 << (k + 1)) <= bytes)
+        k++; /* bytes ∈ [2^k, 2^(k+1)) */
+    /* halfway = 2^k + 2^(k-1)（k ≥ 1 时才有意义）：恰好在 halfway 向上取。 */
+    if (k >= 1 && bytes >= ((int64_t)1 << k) + ((int64_t)1 << (k - 1)))
+        k++;
+    if (k < INSPECT_PROF_SHIFT_MIN)
+        k = INSPECT_PROF_SHIFT_MIN;
+    if (k > INSPECT_PROF_SHIFT_MAX)
+        k = INSPECT_PROF_SHIFT_MAX;
+    return k;
+}
+
+/* 两个原子门（§5.5 拒绝表的「正在采」判据）：prof_on != 0 = cpu 在采、
+ * alloc_prof_shift != 0 = alloc 在采（0 是「关」，不是「档位 0」）。
+ * 返回 1 = 任一在采。**读**全走这一个函数（prof.start/dump/stop/status）；
+ * 本文件对这两个门的**写**（store 0）只有 prof.stop 一处 —— 武装是 VM 侧
+ * worker 认领请求后做的（src/prof.c:prof_arm_kinds）。 */
+static int inspect_prof_gates(VM *vm, int *cpu_armed, int *alloc_shift) {
+    *cpu_armed = atomic_load(&vm->prof_on) != 0;
+    *alloc_shift = atomic_load(&vm->alloc_prof_shift);
+    return *cpu_armed || *alloc_shift != 0;
+}
+
+/* 会话 base：<dir>/prof-live。与 src/scheduler.c:inspect_prof_consume 里拼的
+ * 是同一个串（那边是 worker 认领时拼，这里是回包/status 用），两处必须一致。
+ * 返回 malloc 的串，调用方 free。 */
+static char *inspect_prof_base(const char *dir) {
+    int n = (int)strlen(dir) + (int)sizeof "/prof-live";
+    char *s = malloc((size_t)n);
+    if (!s)
+        return NULL;
+    snprintf(s, (size_t)n, "%s/prof-live", dir);
+    return s;
+}
+
+/* kinds 位图 → 回包里的数组。§5.5：顺序固定 cpu 在前、alloc 在后。 */
+static void ibuf_prof_kinds(InspectBuf *b, int kinds) {
+    const char *sep = "";
+    ibuf_put(b, "[", 1);
+    if (kinds & PROF_CPU) {
+        ibuf_puts(b, "\"cpu\"");
+        sep = ",";
+    }
+    if (kinds & PROF_ALLOC) {
+        ibuf_puts(b, sep);
+        ibuf_puts(b, "\"alloc\"");
+    }
+    ibuf_put(b, "]", 1);
+}
+
+/* prof.stop 的回包壳：{armed:false,last_dump:<d 或 null>}（两个出口同形状）。 */
+static int ibuf_prof_stop_reply(InspectBuf *out, const char *d, int dlen) {
+    ibuf_puts(out, "{\"armed\":false,\"last_dump\":");
+    if (d)
+        ibuf_put(out, d, dlen);
+    else
+        ibuf_puts(out, "null");
+    ibuf_put(out, "}", 1);
+    return out->bad ? -1 : 0;
+}
+
+/* top 文本 → {"cpu":[…],"alloc":[…]}（§5.5 的 top.cpu[].weight_us /
+ * top.alloc[].bytes）。每行是 ta.h 的 "<kind>\t<weight>\t<pct>\t<stack>\n"
+ * （cpu 块在前、alloc 在后）；pct 已是一位小数，weight 与 pct **原样吐**
+ * （它们由渲染器算好，这里再算一遍就是第二份口径）。stack 是应用给的名字，
+ * 过 ibuf_json_string。ta.h 保证截在整行上，保险起见见不到三个 tab 就跳过。 */
+static int inspect_prof_top_json(InspectBuf *d, const char *top, int len) {
+    InspectBuf cpu = {0};
+    InspectBuf alloc = {0};
+    int i = 0;
+    while (i < len) {
+        const char *line = top + i;
+        const char *nl = memchr(line, '\n', (size_t)(len - i));
+        if (!nl)
+            break; /* 半行（ta.h 说不会出现）：不认 */
+        int ll = (int)(nl - line);
+        i += ll + 1;
+        const char *t1 = memchr(line, '\t', (size_t)ll);
+        if (!t1)
+            continue;
+        const char *t2 = memchr(t1 + 1, '\t', (size_t)(line + ll - (t1 + 1)));
+        if (!t2)
+            continue;
+        const char *t3 = memchr(t2 + 1, '\t', (size_t)(line + ll - (t2 + 1)));
+        if (!t3)
+            continue;
+        int alloc_kind = (int)(t1 - line) == 5 && memcmp(line, "alloc", 5) == 0;
+        InspectBuf *b = alloc_kind ? &alloc : &cpu;
+        if (b->len > 0)
+            ibuf_put(b, ",", 1);
+        ibuf_puts(b, "{\"stack\":");
+        ibuf_json_string(b, t3 + 1, (int)(line + ll - (t3 + 1)));
+        ibuf_puts(b, alloc_kind ? ",\"bytes\":" : ",\"weight_us\":");
+        ibuf_put(b, t1 + 1, (int)(t2 - (t1 + 1)));
+        ibuf_puts(b, ",\"pct\":");
+        ibuf_put(b, t2 + 1, (int)(t3 - (t2 + 1)));
+        ibuf_put(b, "}", 1);
+    }
+    ibuf_puts(d, "{\"cpu\":[");
+    if (cpu.len > 0)
+        ibuf_put(d, cpu.data, cpu.len);
+    ibuf_puts(d, "],\"alloc\":[");
+    if (alloc.len > 0)
+        ibuf_put(d, alloc.data, alloc.len);
+    ibuf_put(d, "]}", 2);
+    int bad = cpu.bad || alloc.bad || d->bad;
+    ibuf_free(&cpu);
+    ibuf_free(&alloc);
+    return bad ? -1 : 0;
+}
+
+/* 跑一轮 prof_dump_kinds 并把结果写成 {files:[…],top:{…}}（§5.5 的
+ * prof.dump 回包体）。files 与 top 吃 ta.h 的**同一份**快照（同一个 n、
+ * 同一个 seq）—— 这是本模块唯一调 prof_dump_kinds 的地方：prof.dump 与
+ * prof.stop 的最后一轮都走它，没有第二条导出路径。
+ * 返回 0 或 -32603（*err 已填）。 */
+static int inspect_prof_dump_body(VM *vm, const char *dir, int kinds, InspectBuf *d,
+                                  const char **err) {
+    char *top = malloc(INSPECT_PROF_TOP_CAP);
+    if (!top) {
+        *err = "out of memory";
+        return -32603;
+    }
+    uint64_t seq = 0;
+    int mask = prof_dump_kinds(vm, dir, kinds, INSPECT_PROF_TOP_N, top, INSPECT_PROF_TOP_CAP, &seq);
+    if (mask < 0) {
+        free(top);
+        *err = "profiler has no state to dump";
+        return -32603;
+    }
+    /* 只列实际写成的文件（PROF_OUT_* 位掩码）；顺序固定，同一轮共用一个 n。 */
+    static const struct {
+        int bit;
+        const char *prefix;
+        const char *ext;
+    } fm[] = {
+        {PROF_OUT_CPU_JSON, "prof", "json"},
+        {PROF_OUT_CPU_FOLDED, "prof", "folded"},
+        {PROF_OUT_ALLOC_JSON, "alloc", "json"},
+        {PROF_OUT_ALLOC_FOLDED, "alloc", "folded"},
+    };
+    ibuf_puts(d, "{\"files\":[");
+    const char *sep = "";
+    for (size_t i = 0; i < sizeof fm / sizeof fm[0]; i++) {
+        if ((mask & fm[i].bit) == 0)
+            continue;
+        char path[INSPECT_PROF_PATH_MAX];
+        snprintf(path, sizeof path, "%s/%s-%llu.%s", dir, fm[i].prefix, (unsigned long long)seq,
+                 fm[i].ext);
+        ibuf_put(d, sep, (int)strlen(sep));
+        ibuf_json_string(d, path, (int)strlen(path));
+        sep = ",";
+    }
+    ibuf_puts(d, "],\"top\":");
+    int rc = inspect_prof_top_json(d, top, (int)strlen(top));
+    free(top);
+    if (rc != 0 || d->bad) {
+        *err = "out of memory";
+        return -32603;
+    }
+    ibuf_put(d, "}", 1);
+    if (d->bad) {
+        *err = "out of memory";
+        return -32603;
+    }
+    return 0;
+}
+
+/* 记下这一轮的结果原文（prof.status / prof.stop 原样回它）。服务线程私有、
+ * 无锁（§5.6）。返回 0 或 -1（OOM：旧值不动）。 */
+static int inspect_prof_remember(InspectState *st, const InspectBuf *d) {
+    char *copy = strdup(d->data ? d->data : "");
+    if (!copy)
+        return -1;
+    free(st->prof_last_dump);
+    st->prof_last_dump = copy;
+    return 0;
+}
+
+/* prof.start（§5.5/§5.6）。校验顺序照契约：① 正在采 → -32000；② 参数坏 →
+ * -32602；③ dir 不是目录 → -32602。动作只有「构造 InspectProfReq 投进
+ * vm->inspect_prof_req 就回包」—— 武装是 worker 在 worker_loop 顶部认领后做
+ * 的（src/scheduler.c:inspect_prof_consume → prof_arm_kinds），本文件不调
+ * prof_arm_kinds、不调 prof_init：fire-and-forget 没有屏障，回包只说「收下了」。 */
+static int inspect_method_prof_start(InspectState *st, const char *params, int params_len,
+                                     InspectBuf *out, const char **err) {
+    VM *vm = st->vm;
+    int cpu_armed = 0;
+    int shift_armed = 0;
+    if (inspect_prof_gates(vm, &cpu_armed, &shift_armed)) {
+        *err = "profiler already armed";
+        return -32000; /* 拒绝表：正在采（不分 kinds） */
+    }
+    char dir[INSPECT_PROF_DIR_MAX];
+    if (params_get_string(params, params_len, "dir", dir, (int)sizeof dir) != 1 || dir[0] == '\0') {
+        *err = "params.dir must be a non-empty string";
+        return -32602;
+    }
+    int kinds = PROF_CPU; /* §5.5：缺省 ["cpu"] */
+    if (params_get_prof_kinds(params, params_len, "kinds", &kinds) < 0) {
+        *err = "params.kinds must be a non-empty array of \"cpu\"/\"alloc\"";
+        return -32602;
+    }
+    int64_t bytes = 0;
+    int got = params_get_int(params, params_len, "alloc_sample_bytes", &bytes);
+    /* kinds 不含 alloc 也照旧校验：坏值不因为「这次用不上」就放过（§5.5）。 */
+    if (got < 0 || (got == 1 && bytes <= 0)) {
+        *err = "params.alloc_sample_bytes must be a positive integer";
+        return -32602;
+    }
+    if (got == 0)
+        bytes = INSPECT_PROF_SAMPLE_DEFAULT;
+    int shift = alloc_shift_round(bytes);
+    int sample = 1 << shift;
+    struct stat sb;
+    if (stat(dir, &sb) != 0 || !S_ISDIR(sb.st_mode)) {
+        *err = "params.dir is not a directory";
+        return -32602;
+    }
+    /* 三份分配（base / 会话的 dir / 请求的 dir）都做完再动槽：槽一旦写进去，
+     * 请求就归 worker 所有（谁认领谁 free），这里再失败就漏了。 */
+    char *base = inspect_prof_base(dir);
+    char *sdir = strdup(dir);
+    InspectProfReq *req = malloc(sizeof *req);
+    char *rdir = req ? strdup(dir) : NULL;
+    if (!base || !sdir || !req || !rdir) {
+        free(base);
+        free(sdir);
+        free(req);
+        free(rdir);
+        *err = "out of memory";
+        return -32603;
+    }
+    req->kinds = kinds;
+    req->alloc_shift = shift;
+    req->dir = rdir;
+    /* fire-and-forget 唯一的竞态口（§5.6）：上一次 prof.start 刚投、worker 还
+     * 没认领时两个门都还是 0，① 拦不住。这里 CAS 从 0 抢槽：抢不到 = 槽里已经
+     * 有一份待认领的请求（也就是「正在采」），按 ① 同一条回 -32000，自己这份
+     * 原地释放（不覆盖 —— 覆盖会让旧请求永远没人 free）。
+     * 这是本文件写 vm->inspect_prof_req 的唯一一处。 */
+    uintptr_t expected = 0;
+    if (!atomic_compare_exchange_strong(&vm->inspect_prof_req, &expected, (uintptr_t)req)) {
+        free(rdir);
+        free(req);
+        free(base);
+        free(sdir);
+        *err = "profiler already armed";
+        return -32000;
+    }
+    free(st->prof_dir);
+    free(st->prof_base);
+    st->prof_dir = sdir;
+    st->prof_base = base;
+    st->prof_kinds = kinds;
+    st->prof_sample_bytes = sample;
+    ibuf_puts(out, "{\"armed\":true,\"kinds\":");
+    ibuf_prof_kinds(out, kinds);
+    ibuf_puts(out, ",\"alloc_sample_bytes\":");
+    ibuf_long(out, sample);
+    ibuf_puts(out, ",\"out_dir\":");
+    ibuf_json_string(out, dir, (int)strlen(dir));
+    ibuf_puts(out, ",\"base\":");
+    ibuf_json_string(out, base, (int)strlen(base));
+    ibuf_put(out, "}", 1);
+    if (out->bad) {
+        /* 请求已经投出去了（worker 会认领）：这条回包丢了也只是「客户端没拿到
+         * 回执」，prof.status 说的是真话。 */
+        *err = "out of memory";
+        return -32603;
+    }
+    return 0;
+}
+
+/* prof.dump（§5.5/§5.6）：服务线程同步跑一轮（inspect_prof_dump_body → ta.h
+ * 的 prof_dump_kinds），files 与 top 同一份快照。dir/kinds 缺省取本次会话记
+ * 下的；**请求了没武装的那种 kind → -32602**（客户端据此翻成人话，服务端不
+ * 静默回空表）；从没武装过（vm->prof == NULL）→ -32000。 */
+static int inspect_method_prof_dump(InspectState *st, const char *params, int params_len,
+                                    InspectBuf *out, const char **err) {
+    VM *vm = st->vm;
+    if (atomic_load_explicit(&vm->prof, memory_order_acquire) == NULL) {
+        *err = "profiler has no state (never armed)";
+        return -32000;
+    }
+    char dir[INSPECT_PROF_DIR_MAX];
+    int has_dir = params_get_string(params, params_len, "dir", dir, (int)sizeof dir);
+    if (has_dir < 0 || (has_dir == 1 && dir[0] == '\0')) {
+        *err = "params.dir must be a non-empty string";
+        return -32602;
+    }
+    int kinds = st->prof_kinds ? st->prof_kinds : PROF_CPU;
+    if (params_get_prof_kinds(params, params_len, "kinds", &kinds) < 0) {
+        *err = "params.kinds must be a non-empty array of \"cpu\"/\"alloc\"";
+        return -32602;
+    }
+    const char *used_dir = has_dir == 1 ? dir : st->prof_dir;
+    if (!used_dir) {
+        /* 没有 prof.start 会话（--profile / USR2 武装的进程）：dir 推不出来，
+         * 必须由请求显式给（不猜、不拿 cwd 顶）。 */
+        *err = "params.dir is required (no prof.start session; --profile process must pass dir)";
+        return -32602;
+    }
+    int cpu_armed = 0;
+    int shift_armed = 0;
+    (void)inspect_prof_gates(vm, &cpu_armed, &shift_armed);
+    if ((kinds & PROF_CPU) && !cpu_armed) {
+        *err = "cpu sampling not armed";
+        return -32602;
+    }
+    if ((kinds & PROF_ALLOC) && shift_armed == 0) {
+        *err = "alloc sampling not armed";
+        return -32602;
+    }
+    struct stat sb;
+    if (stat(used_dir, &sb) != 0 || !S_ISDIR(sb.st_mode)) {
+        *err = "params.dir is not a directory";
+        return -32602;
+    }
+    InspectBuf d = {0};
+    int rc = inspect_prof_dump_body(vm, used_dir, kinds, &d, err);
+    if (rc != 0) {
+        ibuf_free(&d);
+        return rc;
+    }
+    if (inspect_prof_remember(st, &d) != 0) {
+        ibuf_free(&d);
+        *err = "out of memory";
+        return -32603;
+    }
+    ibuf_put(out, d.data, d.len);
+    ibuf_free(&d);
+    if (out->bad) {
+        *err = "out of memory";
+        return -32603;
+    }
+    return 0;
+}
+
+/* prof.stop（§5.6）：两个门 store 0（本文件唯一写点）+ 立刻做最后一轮 dump
+ * → {armed:false,last_dump}。**不投请求、不调 prof_finish**：终局清理
+ * （prof_finish 写神谕/打报告）属 VM 收尾，这里只是停采，进程还要继续跑。
+ * 幂等：已经停了就原样回上一次的 last_dump，不再 dump、不报错（-32000 的表
+ * 里没有「已经停了」这一条）。 */
+static int inspect_method_prof_stop(InspectState *st, const char *params, int params_len,
+                                    InspectBuf *out, const char **err) {
+    VM *vm = st->vm;
+    if (atomic_load_explicit(&vm->prof, memory_order_acquire) == NULL) {
+        *err = "profiler has no state (never armed)";
+        return -32000;
+    }
+    int cpu_armed = 0;
+    int shift_armed = 0;
+    if (!inspect_prof_gates(vm, &cpu_armed, &shift_armed)) {
+        if (ibuf_prof_stop_reply(out, st->prof_last_dump,
+                                 st->prof_last_dump ? (int)strlen(st->prof_last_dump) : 0) != 0) {
+            *err = "out of memory";
+            return -32603;
+        }
+        return 0;
+    }
+    char dir[INSPECT_PROF_DIR_MAX];
+    int has_dir = params_get_string(params, params_len, "dir", dir, (int)sizeof dir);
+    if (has_dir < 0 || (has_dir == 1 && dir[0] == '\0')) {
+        *err = "params.dir must be a non-empty string";
+        return -32602;
+    }
+    const char *used_dir = has_dir == 1 ? dir : st->prof_dir;
+    if (!used_dir) {
+        /* 没有 prof.start 会话（--profile / USR2 武装的进程）：最后一轮 dump
+         * 要往哪儿写推不出来，必须由请求显式给（不猜、不跳过 dump）。 */
+        *err = "params.dir is required (no prof.start session; --profile process must pass dir)";
+        return -32602;
+    }
+    struct stat sb;
+    if (stat(used_dir, &sb) != 0 || !S_ISDIR(sb.st_mode)) {
+        *err = "params.dir is not a directory";
+        return -32602;
+    }
+    /* 先停两个门再 dump：最后一轮记下的是「停之前」攒的那段 —— 顺序反了会
+     * 多录一段没人要的尾巴。这是本文件写这两个门的唯一一处。 */
+    atomic_store(&vm->prof_on, 0);
+    atomic_store(&vm->alloc_prof_shift, 0);
+    /* kinds：会话记的；没有会话（--profile）就取刚停掉的那几种。 */
+    int kinds = st->prof_kinds;
+    if (kinds == 0)
+        kinds = (cpu_armed ? PROF_CPU : 0) | (shift_armed != 0 ? PROF_ALLOC : 0);
+    InspectBuf d = {0};
+    int rc = inspect_prof_dump_body(vm, used_dir, kinds, &d, err);
+    if (rc != 0) {
+        ibuf_free(&d);
+        return rc;
+    }
+    if (inspect_prof_remember(st, &d) != 0) {
+        ibuf_free(&d);
+        *err = "out of memory";
+        return -32603;
+    }
+    rc = ibuf_prof_stop_reply(out, d.data, d.len);
+    ibuf_free(&d);
+    if (rc != 0) {
+        *err = "out of memory";
+        return -32603;
+    }
+    return 0;
+}
+
+/* prof.status（§5.6）：只读两个原子门 + 只读 vm->prof 指针（**不解引用**，
+ * 所以不碰 ps->lock：prof.dump 持锁拷表期间这条照样秒回，场景 31）。
+ * - has_state = acquire load 的 vm->prof 指针非空。
+ * - out_base = 本次会话的 base；没有 prof.start 会话时回 null —— 那只能是
+ *   --profile / USR2 武装的进程，它的 out_base 记在 ProfState 里，而这里不能
+ *   解引用它（§5.6 的 UAF 窗口就靠「只读指针」挡住）。§5.5 允许拿不到就给 null。
+ * - live_dir = getenv("TA_PROF_REQ")，没设 → null。
+ * - alloc_sample_bytes：武装中 = 1 << alloc_prof_shift（VM 侧夹在 [12,24]）；
+ *   否则 = 会话记的值，无会话 → 0。
+ * - last_dump = 服务线程最近一轮 dump 的原文，没有 → null。 */
+static int inspect_method_prof_status(InspectState *st, const char *params, int params_len,
+                                      InspectBuf *out, const char **err) {
+    VM *vm = st->vm;
+    (void)params;
+    (void)params_len;
+    int cpu_armed = 0;
+    int shift_armed = 0;
+    (void)inspect_prof_gates(vm, &cpu_armed, &shift_armed);
+    ibuf_puts(out, "{\"cpu_armed\":");
+    ibuf_bool(out, cpu_armed);
+    ibuf_puts(out, ",\"alloc_armed\":");
+    ibuf_bool(out, shift_armed != 0);
+    ibuf_puts(out, ",\"alloc_sample_bytes\":");
+    ibuf_long(out, shift_armed != 0 ? (1LL << shift_armed) : st->prof_sample_bytes);
+    ibuf_puts(out, ",\"has_state\":");
+    ibuf_bool(out, atomic_load_explicit(&vm->prof, memory_order_acquire) != NULL);
+    ibuf_puts(out, ",\"out_base\":");
+    if (st->prof_base)
+        ibuf_json_string(out, st->prof_base, (int)strlen(st->prof_base));
+    else
+        ibuf_puts(out, "null");
+    ibuf_puts(out, ",\"live_dir\":");
+    const char *live = getenv("TA_PROF_REQ");
+    if (live && *live)
+        ibuf_json_string(out, live, (int)strlen(live));
+    else
+        ibuf_puts(out, "null");
+    ibuf_puts(out, ",\"last_dump\":");
+    if (st->prof_last_dump)
+        ibuf_puts(out, st->prof_last_dump);
+    else
+        ibuf_puts(out, "null");
+    ibuf_put(out, "}", 1);
     if (out->bad) {
         *err = "out of memory";
         return -32603;
@@ -1759,18 +2352,6 @@ static const InspectMethod *inspect_find_method(const InspectRequest *req) {
 }
 
 /* ------------------------------------------------------------ 服务与连接 */
-
-typedef struct InspectState {
-    VM *vm;
-    pthread_mutex_t lock;
-    pthread_t thread;
-    int thread_started;
-    int stopping;
-    int listen_fd;   /* serve_unix 在 cfunc 里建好的监听 fd；-1 = 无 */
-    int conn_fd;     /* 当前连接 fd（accept 得到或 serve 接管）；-1 = 无 */
-    char *sock_path; /* serve_unix 的路径；NULL = serve(fd) */
-    struct InspectState *next;
-} InspectState;
 
 /* 全局只有这张按 VM* 查找的键表和它的锁（同 lib/timer.c 的 g_timer_states）。 */
 static InspectState *g_inspect_states = NULL;
@@ -1880,7 +2461,8 @@ static int inspect_send_result(Conn *c, const char *id, int id_len, const Inspec
 }
 
 /* 处理一行请求。返回 0 = 连接可继续；-1 = 写失败/对端已断，调用方关连接。 */
-static int inspect_process_line(VM *vm, Conn *c, const char *line, int len) {
+static int inspect_process_line(InspectState *st, Conn *c, const char *line, int len) {
+    VM *vm = st->vm;
     InspectRequest req;
     if (parse_request(line, len, &req) != 0)
         return inspect_send_error(c, "null", 4, -32603, "malformed request");
@@ -1909,7 +2491,7 @@ static int inspect_process_line(VM *vm, Conn *c, const char *line, int len) {
     }
     InspectBuf result = {0};
     const char *err = NULL;
-    int rc = m->handle(vm, req.params_ptr, req.params_len, &result, &err);
+    int rc = m->handle(st, req.params_ptr, req.params_len, &result, &err);
     if (rc != 0) {
         ibuf_free(&result);
         return inspect_send_error(c, id, id_len, rc, err ? err : "internal error");
@@ -1923,7 +2505,7 @@ static int inspect_process_line(VM *vm, Conn *c, const char *line, int len) {
  * 缓冲 1 MiB + 1 字节：攒到没有换行且超限就回 -32603 并断开（§5.5）。
  * lfd >= 0（serve_unix）时同一个 poll 还盯监听 fd：服务期间新连上来的
  * 连接立刻 -32000 + close，不许堵在 backlog 里等第一条结束。 */
-static void inspect_serve_conn(VM *vm, InspectState *st, int fd, int lfd) {
+static void inspect_serve_conn(InspectState *st, int fd, int lfd) {
     char *buf = malloc(INSPECT_LINE_MAX + 1);
     if (!buf)
         return;
@@ -1939,7 +2521,7 @@ static void inspect_serve_conn(VM *vm, InspectState *st, int fd, int lfd) {
             if (!nl)
                 break;
             int line_len = (int)(nl - (buf + start));
-            if (inspect_process_line(vm, &c, buf + start, line_len) != 0) {
+            if (inspect_process_line(st, &c, buf + start, line_len) != 0) {
                 closed = 1;
                 break;
             }
@@ -2006,7 +2588,6 @@ static void inspect_serve_conn(VM *vm, InspectState *st, int fd, int lfd) {
  * - serve(fd) 模式：接管调用方交来的已连接 fd，服务完这条连接即退出。 */
 static void *inspect_thread(void *arg) {
     InspectState *st = (InspectState *)arg;
-    VM *vm = st->vm;
     /* 对端消失时 write() 会触发 SIGPIPE（默认终止宿主进程）。只在本线程
      * 屏蔽，不改进程级 disposition——其它模块/宿主可能自管 SIGPIPE。 */
     sigset_t pipe_set;
@@ -2018,7 +2599,7 @@ static void *inspect_thread(void *arg) {
     int take_fd = st->conn_fd;
     pthread_mutex_unlock(&st->lock);
     if (take_fd >= 0) {
-        inspect_serve_conn(vm, st, take_fd, -1);
+        inspect_serve_conn(st, take_fd, -1);
         pthread_mutex_lock(&st->lock);
         if (st->conn_fd == take_fd)
             st->conn_fd = -1;
@@ -2076,7 +2657,7 @@ static void *inspect_thread(void *arg) {
             close(fd);
             break;
         }
-        inspect_serve_conn(vm, st, fd, lfd);
+        inspect_serve_conn(st, fd, lfd);
         pthread_mutex_lock(&st->lock);
         if (st->conn_fd == fd)
             st->conn_fd = -1;
@@ -2209,6 +2790,10 @@ static void inspect_stop(VM *vm) {
         unlink(st->sock_path);
         free(st->sock_path);
     }
+    /* prof 会话的三份串也是本线程的（服务线程已 join，没有别人在读）。 */
+    free(st->prof_dir);
+    free(st->prof_base);
+    free(st->prof_last_dump);
     pthread_mutex_destroy(&st->lock);
     free(st);
 }

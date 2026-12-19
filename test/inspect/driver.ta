@@ -12,7 +12,8 @@
 //       proc-stack / vm-dump / stack-dead / stack-churn /
 //       heap-objects / heap-trunc / heap-stats / heap-prims（P1-T3 内存账）/
 //       oom-none / oom-last / oom-stopping / oom-prims（P1-T3b oom.last）/
-//       trace-rpc（P1-T3b trace.set / trace.groups / trace.status）
+//       trace-rpc（P1-T3b trace.set / trace.groups / trace.status）/
+//       prof-rpc / prof-alloc / prof-both / prof-args / prof-race（P2-T5 profiler 四件套）
 //（crash-name 与 trace 的 decode 由 run_inspect_tests.sh 在日志里看，见那边的注释）
 
 import "tinyactor:lib/file"
@@ -306,6 +307,16 @@ fn describe_shape(resp) {
     && method_side_ok(method_at(methods, "trace.set"), "mutating")
     && method_side_ok(method_at(methods, "trace.groups"), "mutating")
     && method_ok(method_at(methods, "trace.status"))
+    // P2-T5：profiler 四件套。start/dump/stop 改 runtime 状态（mutating），
+    // status 只读；四条都不分页（没有 max_limit）。
+    && method_side_ok(method_at(methods, "prof.start"), "mutating")
+    && !has_key(method_at(methods, "prof.start"), "max_limit")
+    && method_side_ok(method_at(methods, "prof.dump"), "mutating")
+    && !has_key(method_at(methods, "prof.dump"), "max_limit")
+    && method_side_ok(method_at(methods, "prof.stop"), "mutating")
+    && !has_key(method_at(methods, "prof.stop"), "max_limit")
+    && method_ok(method_at(methods, "prof.status"))
+    && !has_key(method_at(methods, "prof.status"), "max_limit")
 }
 
 fn describe_ok(resp, id) {
@@ -1988,7 +1999,454 @@ fn case_trace(base) {
   }
 }
 
-fn main() {
+// ---- P2-T5 profiler 四件套（prof.start / prof.dump / prof.stop / prof.status） ----
+// 注意：fixture 的 socket 与 trace_dir 都是 base-<tag>，两条 tag 必须岔开。
+
+fn bool_field(j, key : String) -> Bool {
+  match field_of(j, key) {
+    v when json.is_bool(v) -> json.bool_value(v)
+    _ -> false
+  }
+}
+
+// JSON 数组里的第 i 个元素当字符串取（files 的路径、kinds 的名字）。
+fn jstr_at(j, i : Int) -> String {
+  match elem_at(j, i) {
+    v when json.is_string(v) -> json.string_value(v)
+    _ -> "<missing>"
+  }
+}
+
+// 数值字段（JInt / JFloat 都收）→ Float：top 的 pct 是 "75.0" 这样的 JSON。
+fn float_field(j, key : String) -> Float {
+  match field_of(j, key) {
+    v when json.is_float(v) -> json.float_value(v)
+    v when json.is_int(v) -> int.to_float(json.int_value(v))
+    _ -> -1.0
+  }
+}
+
+fn str_has(s, sub : String) -> Bool { str.index_of(s, sub) >= 0 }
+
+// prof.start 是 fire-and-forget：回包不等于已武装，真状态只有 prof.status 的两个
+// 门说得准。有界轮询到 (want_cpu, want_alloc)，超时回最后一次快照（断言自己红）。
+fn wait_armed(c, id, want_cpu : Bool, want_alloc : Bool, tries) -> json.Json {
+  let st = result_of(ask(c, id, "prof.status", "{}"))
+  if tries <= 0
+    || (bool_field(st, "cpu_armed") == want_cpu && bool_field(st, "alloc_armed") == want_alloc) {
+    st
+  } else {
+    let _ = time.sleep(10)
+    wait_armed(c, id, want_cpu, want_alloc, tries - 1)
+  }
+}
+
+// top.<kind> 的每条都得有非空 stack 与整数 <field>（cpu 是 weight_us、alloc 是
+// bytes —— 字段名错了就红），且不许出现另一张图的字段名。
+fn top_fields_ok(arr, i : Int, n : Int, field : String, other : String) -> Bool {
+  if i >= n {
+    true
+  } else {
+    let e = elem_at(arr, i)
+    str.length(str_field(e, "stack")) > 0 && int_at(e, field) && !has_key(e, other)
+      && top_fields_ok(arr, i + 1, n, field, other)
+  }
+}
+
+fn top_pct_range(arr, i : Int, n : Int) -> Bool {
+  if i >= n {
+    true
+  } else {
+    let p = float_field(elem_at(arr, i), "pct")
+    p >= 0.0 && p <= 100.0 && top_pct_range(arr, i + 1, n)
+  }
+}
+
+// pct 合计 ≤ 100.0 + 0.05·n：渲染器逐条 %.1f（每条至多进位 0.05），所以「真值合计
+// ≤ 100」在回包里最多看得到 100 + 0.05n —— 再宽就是在漏错。
+fn top_pct_ok(arr, i : Int, n : Int, acc : Float) -> Bool {
+  if i >= n {
+    acc <= 100.0 + 0.05 * int.to_float(n)
+  } else {
+    top_pct_ok(arr, i + 1, n, acc + float_field(elem_at(arr, i), "pct"))
+  }
+}
+
+// --profile 进程的启动器：`--profile=<pbase>` 让进程一起来就在采（S13 要的现场），
+// TA_PROF_REQ 给 prof.status 的 live_dir 一个真值。stderr 落到独立文件：--profile
+// 进程退出时既有 prof_finish 会打 `profiler: …`（不是本组的「inspect 不留痕」判据），
+// 混进 driver 日志会让那条 grep 假红。
+fn start_armed(mode, sock, pbase, live_dir, errfile) {
+  let tavm = env_or("TA_INSPECT_TAVM")
+  let fixture = env_or("TA_INSPECT_FIXTURE")
+  let cmd = "TA_PROF_REQ='" <> live_dir <> "'; export TA_PROF_REQ; exec '" <> tavm
+    <> "' -q --profile='" <> pbase <> "' '" <> fixture <> "' " <> mode <> " '" <> sock
+    <> "' 2>'" <> errfile <> "'"
+  match process.run("/bin/sh", ["-c", cmd]) {
+    result.Ok(p) -> {
+      let out = process.stdout_r(p)
+      Fixture(p, out, sock, str.trim(read_line(out)))
+    }
+    result.Err(_) -> {
+      print("FAIL - setup (cannot spawn /bin/sh)")
+      os.exit(1)
+    }
+  }
+}
+
+// 场景 12 + 会话基本面：没会话时 status 全空、dump/stop → -32000；参数与 dir 的
+// 拒绝表（每条 -32602）；开 cpu → 轮询到武装 → 自旋现场 → dump（prof-1.json /
+// .folded 真的落盘、speedscope 带 unit）→ 只开 cpu 却要 alloc → -32602 → stop
+// （最后一轮 prof-2.*）→ 幂等 stop（last_dump 原样）→ 停后再 start 序号沿用（prof-3.*）。
+fn case_prof_rpc(base) {
+  let dir = trace_dir(base, "pfd")
+  match start("prof", base <> "-pfr") {
+    Fixture(p, out, sock, ready) -> {
+      let c = connect_retry(sock, 500)
+      let st0 = result_of(ask(c, 1000, "prof.status", "{}"))
+      let ok_st0 = !bool_field(st0, "cpu_armed") && !bool_field(st0, "alloc_armed")
+        && !bool_field(st0, "has_state") && num_field(st0, "alloc_sample_bytes") == 0
+        && null_at(st0, "out_base") && null_at(st0, "live_dir") && null_at(st0, "last_dump")
+      // 从没 arm 过：没有东西可 dump / 可停 → -32000（不是参数错）。
+      let e_dump0 = ask(c, 1001, "prof.dump", "{}")
+      let e_stop0 = ask(c, 1002, "prof.stop", "{}")
+      let ok_nostate = err_with_id(e_dump0, 1001, -32000) && err_with_id(e_stop0, 1002, -32000)
+      // 参数坏一律 -32602（还没 arm，所以参数校验先撞上）。
+      let e_nodir = ask(c, 1003, "prof.start", "{}")
+      let e_emptydir = ask(c, 1004, "prof.start", "{\"dir\":\"\"}")
+      let e_emptykinds = ask(c, 1005, "prof.start", "{\"dir\":\"" <> dir <> "\",\"kinds\":[]}")
+      let e_boguskind = ask(c, 1006, "prof.start", "{\"dir\":\"" <> dir <> "\",\"kinds\":[\"bogus\"]}")
+      let e_zero = ask(c, 1007, "prof.start", "{\"dir\":\"" <> dir <> "\",\"alloc_sample_bytes\":0}")
+      let e_neg = ask(c, 1008, "prof.start", "{\"dir\":\"" <> dir <> "\",\"alloc_sample_bytes\":-1}")
+      let e_frac = ask(c, 1009, "prof.start", "{\"dir\":\"" <> dir <> "\",\"alloc_sample_bytes\":1.5}")
+      let e_str = ask(c, 1010, "prof.start", "{\"dir\":\"" <> dir <> "\",\"alloc_sample_bytes\":\"big\"}")
+      let ok_params = err_with_id(e_nodir, 1003, -32602) && err_with_id(e_emptydir, 1004, -32602)
+        && err_with_id(e_emptykinds, 1005, -32602) && err_with_id(e_boguskind, 1006, -32602)
+        && err_with_id(e_zero, 1007, -32602) && err_with_id(e_neg, 1008, -32602)
+        && err_with_id(e_frac, 1009, -32602) && err_with_id(e_str, 1010, -32602)
+      // dir 不是目录（不存在 / 是普通文件）也是 -32602。
+      let _ = file.write(dir <> "/afile", "x")
+      let e_nod = ask(c, 1011, "prof.start", "{\"dir\":\"" <> dir <> "/nope\"}")
+      let e_file = ask(c, 1012, "prof.start", "{\"dir\":\"" <> dir <> "/afile\"}")
+      let ok_dir = err_with_id(e_nod, 1011, -32602) && err_with_id(e_file, 1012, -32602)
+      // 开 cpu：缺省 kinds 就是 ["cpu"]、缺省 alloc_sample_bytes 262144；两个门在
+      // status 里真的立起来了才算武装（回包只说明「收下了」）。
+      let s1 = result_of(ask(c, 1013, "prof.start", "{\"dir\":\"" <> dir <> "\"}"))
+      let st1 = wait_armed(c, 1014, true, false, 200)
+      let ok_start = bool_is(s1, "armed", true) && size_of(field_of(s1, "kinds")) == 1
+        && str.eq(jstr_at(field_of(s1, "kinds"), 0), "cpu")
+        && num_field(s1, "alloc_sample_bytes") == 262144
+        && str.eq(str_field(s1, "out_dir"), dir)
+        && str.eq(str_field(s1, "base"), dir <> "/prof-live")
+        && bool_field(st1, "has_state") && bool_field(st1, "cpu_armed")
+        && !bool_field(st1, "alloc_armed")
+        && str.eq(str_field(st1, "out_base"), dir <> "/prof-live")
+        && num_field(st1, "alloc_sample_bytes") == 262144
+        && null_at(st1, "live_dir") && null_at(st1, "last_dump")
+      // 正在采再开 → -32000（拒绝表「正在采」，不分 kinds）。
+      let e_twice = ask(c, 1015, "prof.start", "{\"dir\":\"" <> dir <> "\"}")
+      let ok_twice = err_with_id(e_twice, 1015, -32000)
+      // 一个 actor 自旋 600ms：300ms 之后趁它还在跑就 dump（RUNNING 现场才有 CPU 栈）。
+      let _ = send_cmd(p, "spin 600")
+      let spun = str.trim(read_line(out))
+      let _ = time.sleep(300)
+      let d1 = result_of(ask(c, 1016, "prof.dump", "{}"))
+      let f1 = field_of(d1, "files")
+      let top1 = field_of(d1, "top")
+      let cpu1 = field_of(top1, "cpu")
+      let ncpu1 = size_of(cpu1)
+      let ok_d1 = size_of(f1) == 2
+        && str.eq(jstr_at(f1, 0), dir <> "/prof-1.json")
+        && str.eq(jstr_at(f1, 1), dir <> "/prof-1.folded")
+        && ncpu1 > 0 && top_fields_ok(cpu1, 0, ncpu1, "weight_us", "bytes")
+        && top_pct_range(cpu1, 0, ncpu1) && top_pct_ok(cpu1, 0, ncpu1, 0.0)
+        && size_of(field_of(top1, "alloc")) == 0
+        // 文件真的写出来了，而且是 speedscope 的 microseconds 口径。
+        && file.exists(dir <> "/prof-1.json") == 1
+        && file.exists(dir <> "/prof-1.folded") == 1
+        && str_has(file.read(dir <> "/prof-1.json"), "\"unit\": \"microseconds\"")
+      // 会话只开了 cpu：要 alloc 的 dump → -32602，不静默回空表。
+      let e_noalloc = ask(c, 1017, "prof.dump", "{\"kinds\":[\"alloc\"]}")
+      let ok_noalloc = err_with_id(e_noalloc, 1017, -32602)
+        && str_has(str_field(field_of(e_noalloc, "error"), "message"), "alloc sampling not armed")
+      // dump 的 dir 不是目录 → -32602。
+      let e_dnod = ask(c, 1018, "prof.dump", "{\"dir\":\"" <> dir <> "/nope\"}")
+      let ok_dnod = err_with_id(e_dnod, 1018, -32602)
+      // stop：同步停采 + 最后一轮 dump（序号往前走到 2），回包 armed:false。
+      let s2 = result_of(ask(c, 1019, "prof.stop", "{}"))
+      let ld2 = field_of(s2, "last_dump")
+      let ok_stop = bool_is(s2, "armed", false)
+        && str.eq(jstr_at(field_of(ld2, "files"), 0), dir <> "/prof-2.json")
+        && size_of(field_of(ld2, "files")) == 2
+      // 停后 status：两门 false、has_state 仍 true、last_dump 就是这一轮。
+      let st2 = result_of(ask(c, 1020, "prof.status", "{}"))
+      let ok_st2 = !bool_field(st2, "cpu_armed") && !bool_field(st2, "alloc_armed")
+        && bool_field(st2, "has_state")
+        && str.eq(json.write(field_of(st2, "last_dump")), json.write(ld2))
+      // 幂等：已经停了再 stop 不打新一轮、last_dump 原样，也不报错。
+      let s3 = result_of(ask(c, 1021, "prof.stop", "{}"))
+      let ok_idem = bool_is(s3, "armed", false)
+        && str.eq(json.write(field_of(s3, "last_dump")), json.write(ld2))
+      // 停后能重开，且序号沿用（3，不重 prof_init）。
+      let s4 = result_of(ask(c, 1022, "prof.start", "{\"dir\":\"" <> dir <> "\"}"))
+      let st4 = wait_armed(c, 1023, true, false, 200)
+      let d4 = result_of(ask(c, 1024, "prof.dump", "{}"))
+      let ok_reopen = bool_is(s4, "armed", true) && bool_field(st4, "cpu_armed")
+        && str.eq(jstr_at(field_of(d4, "files"), 0), dir <> "/prof-3.json")
+      let _ = send_cmd(p, "stop")
+      let stopped = str.trim(read_line(out))
+      let code = process.wait(p)
+      let _ = net.close(c)
+      let ok = ok_st0 && ok_nostate && ok_params && ok_dir && ok_start && ok_twice
+        && str.eq(spun, "SPUN 600") && ok_d1 && ok_noalloc && ok_dnod && ok_stop && ok_st2
+        && ok_idem && ok_reopen && str.eq(stopped, "STOPPED 0") && code == 0
+      finish_case("prof-rpc", ok,
+        "st0=" <> json.write(st0) <> " nostate=" <> json.write(e_dump0)
+          <> " emptydir=" <> json.write(e_emptydir) <> " emptykinds=" <> json.write(e_emptykinds)
+          <> " bogus=" <> json.write(e_boguskind) <> " zero=" <> json.write(e_zero)
+          <> " frac=" <> json.write(e_frac) <> " str=" <> json.write(e_str)
+          <> " nod=" <> json.write(e_nod) <> " file=" <> json.write(e_file)
+          <> " s1=" <> json.write(s1) <> " st1=" <> json.write(st1)
+          <> " twice=" <> json.write(e_twice) <> " spun=" <> spun
+          <> " d1=" <> json.write(d1) <> " noalloc=" <> json.write(e_noalloc)
+          <> " dnod=" <> json.write(e_dnod) <> " s2=" <> json.write(s2)
+          <> " st2=" <> json.write(st2) <> " s3=" <> json.write(s3)
+          <> " d4=" <> json.write(d4) <> " stopped=" <> stopped
+          <> " code=" <> str.from_int(code))
+    }
+  }
+}
+
+// 场景 29：只开 alloc（4096）→ status 只 alloc 那条 door 立着 → 攒堆 actor → dump
+// 只出 alloc-1.*（没有 prof-*）、top.cpu 空、top.alloc 的栈里有那个分配函数 →
+// stop → alloc_armed:false / has_state:true。顺带验 alloc_sample_bytes 的取整与
+// 夹取（1000 → 4096、1<<40 → 16777216）。
+fn case_prof_alloc(base) {
+  let dir = trace_dir(base, "pad")
+  match start("prof", base <> "-pfa") {
+    Fixture(p, out, sock, ready) -> {
+      let c = connect_retry(sock, 500)
+      let s1 = result_of(ask(c, 1100, "prof.start",
+        "{\"kinds\":[\"alloc\"],\"dir\":\"" <> dir <> "\",\"alloc_sample_bytes\":4096}"))
+      let ok_s1 = bool_is(s1, "armed", true) && size_of(field_of(s1, "kinds")) == 1
+        && str.eq(jstr_at(field_of(s1, "kinds"), 0), "alloc")
+        && num_field(s1, "alloc_sample_bytes") == 4096
+        && str.eq(str_field(s1, "base"), dir <> "/prof-live")
+      let st1 = wait_armed(c, 1101, false, true, 200)
+      let ok_st1 = bool_field(st1, "has_state") && !bool_field(st1, "cpu_armed")
+        && bool_field(st1, "alloc_armed") && num_field(st1, "alloc_sample_bytes") == 4096
+      // 攒堆 actor：100k pair（每个 GC epoch 的分配量远大于 4 KiB 的档）。
+      let _ = send_cmd(p, "alloc 100000")
+      let alloced = str.trim(read_line(out))
+      let _ = time.sleep(100)
+      let d1 = result_of(ask(c, 1102, "prof.dump", "{}"))
+      let f1 = field_of(d1, "files")
+      let top = field_of(d1, "top")
+      let alc = field_of(top, "alloc")
+      let nall = size_of(alc)
+      let ok_d1 = size_of(f1) == 2
+        && str.eq(jstr_at(f1, 0), dir <> "/alloc-1.json")
+        && str.eq(jstr_at(f1, 1), dir <> "/alloc-1.folded")
+        && size_of(field_of(top, "cpu")) == 0
+        && nall > 0 && top_fields_ok(alc, 0, nall, "bytes", "weight_us")
+        && top_pct_range(alc, 0, nall) && top_pct_ok(alc, 0, nall, 0.0)
+        // top.alloc 的第一条就是分配现场那条栈：叶帧是 fixture 里的 hold_pairs。
+        && str_has(str_field(elem_at(alc, 0), "stack"), "hold_pairs")
+        // 只开了 alloc：不许冒出 cpu 那张图的文件；分配图的口径是 unit "none"。
+        && file.exists(dir <> "/prof-1.json") == 0
+        && file.exists(dir <> "/alloc-1.json") == 1
+        && str_has(file.read(dir <> "/alloc-1.json"), "\"unit\": \"none\"")
+      let _ = ask(c, 1103, "prof.stop", "{}")
+      let st2 = result_of(ask(c, 1104, "prof.status", "{}"))
+      let ok_st2 = !bool_field(st2, "alloc_armed") && !bool_field(st2, "cpu_armed")
+        && bool_field(st2, "has_state")
+      // 取整与夹：1000 → 4096（1024 再夹到下限）、1<<40 = 1099511627776 → 16777216。
+      let s3 = result_of(ask(c, 1105, "prof.start",
+        "{\"kinds\":[\"alloc\"],\"dir\":\"" <> dir <> "\",\"alloc_sample_bytes\":1000}"))
+      let st3 = wait_armed(c, 1106, false, true, 200)
+      let ok_low = bool_is(s3, "armed", true) && num_field(s3, "alloc_sample_bytes") == 4096
+        && num_field(st3, "alloc_sample_bytes") == 4096
+      let _ = ask(c, 1107, "prof.stop", "{}")
+      let s4 = result_of(ask(c, 1108, "prof.start",
+        "{\"kinds\":[\"alloc\"],\"dir\":\"" <> dir <> "\",\"alloc_sample_bytes\":1099511627776}"))
+      let st4 = wait_armed(c, 1109, false, true, 200)
+      let ok_high = bool_is(s4, "armed", true) && num_field(s4, "alloc_sample_bytes") == 16777216
+        && num_field(st4, "alloc_sample_bytes") == 16777216
+      let _ = ask(c, 1110, "prof.stop", "{}")
+      let _ = send_cmd(p, "stop")
+      let stopped = str.trim(read_line(out))
+      let code = process.wait(p)
+      let _ = net.close(c)
+      let ok = ok_s1 && str.eq(alloced, "ALLOCED 100000") && ok_d1 && ok_st2 && ok_low
+        && ok_high && str.eq(stopped, "STOPPED 0") && code == 0
+      finish_case("prof-alloc", ok,
+        "s1=" <> json.write(s1) <> " st1=" <> json.write(st1) <> " d1=" <> json.write(d1)
+          <> " st2=" <> json.write(st2) <> " s3=" <> json.write(s3)
+          <> " s4=" <> json.write(s4) <> " st4=" <> json.write(st4)
+          <> " stopped=" <> stopped <> " code=" <> str.from_int(code))
+    }
+  }
+}
+
+// 场景 30：kinds 要两种（cpu + alloc）→ 一轮 dump 出四个文件、同一个 n；top.cpu 的
+// 权重字段是 weight_us、top.alloc 的是 bytes，两张图的 pct 各自 0..100 且合计 ≤ 100。
+fn case_prof_both(base) {
+  let dir = trace_dir(base, "pbd")
+  match start("prof", base <> "-pfb") {
+    Fixture(p, out, sock, ready) -> {
+      let c = connect_retry(sock, 500)
+      let s1 = result_of(ask(c, 1200, "prof.start",
+        "{\"kinds\":[\"cpu\",\"alloc\"],\"dir\":\"" <> dir <> "\",\"alloc_sample_bytes\":4096}"))
+      let kinds = field_of(s1, "kinds")
+      let ok_kinds = bool_is(s1, "armed", true) && size_of(kinds) == 2
+        && str.eq(jstr_at(kinds, 0), "cpu") && str.eq(jstr_at(kinds, 1), "alloc")
+        && num_field(s1, "alloc_sample_bytes") == 4096
+      let st1 = wait_armed(c, 1201, true, true, 200)
+      let ok_st1 = bool_field(st1, "has_state") && bool_field(st1, "cpu_armed")
+        && bool_field(st1, "alloc_armed") && num_field(st1, "alloc_sample_bytes") == 4096
+      let _ = send_cmd(p, "spin 900")
+      let spun = str.trim(read_line(out))
+      let _ = send_cmd(p, "alloc 100000")
+      let alloced = str.trim(read_line(out))
+      let _ = time.sleep(300)
+      let d1 = result_of(ask(c, 1202, "prof.dump", "{}"))
+      let f1 = field_of(d1, "files")
+      let top = field_of(d1, "top")
+      let cpu = field_of(top, "cpu")
+      let alc = field_of(top, "alloc")
+      let ncpu = size_of(cpu)
+      let nall = size_of(alc)
+      // 四个文件同一个 n（一轮一份快照），顺序固定：cpu 两张在前、alloc 两张在后。
+      let ok_files = size_of(f1) == 4
+        && str.eq(jstr_at(f1, 0), dir <> "/prof-1.json")
+        && str.eq(jstr_at(f1, 1), dir <> "/prof-1.folded")
+        && str.eq(jstr_at(f1, 2), dir <> "/alloc-1.json")
+        && str.eq(jstr_at(f1, 3), dir <> "/alloc-1.folded")
+        && file.exists(dir <> "/prof-1.json") == 1
+        && file.exists(dir <> "/alloc-1.json") == 1
+      let ok_cpu = ncpu > 0 && top_fields_ok(cpu, 0, ncpu, "weight_us", "bytes")
+        && top_pct_range(cpu, 0, ncpu) && top_pct_ok(cpu, 0, ncpu, 0.0)
+        && str_has(str_field(elem_at(cpu, 0), "stack"), "spin_until")
+      let ok_alc = nall > 0 && top_fields_ok(alc, 0, nall, "bytes", "weight_us")
+        && top_pct_range(alc, 0, nall) && top_pct_ok(alc, 0, nall, 0.0)
+        && str_has(str_field(elem_at(alc, 0), "stack"), "hold_pairs")
+      let s2 = result_of(ask(c, 1203, "prof.stop", "{}"))
+      let ok_stop = bool_is(s2, "armed", false)
+        && size_of(field_of(field_of(s2, "last_dump"), "files")) == 4
+      let _ = send_cmd(p, "stop")
+      let stopped = str.trim(read_line(out))
+      let code = process.wait(p)
+      let _ = net.close(c)
+      let ok = ok_kinds && ok_st1 && str.eq(spun, "SPUN 900")
+        && str.eq(alloced, "ALLOCED 100000") && ok_files && ok_cpu && ok_alc && ok_stop
+        && str.eq(stopped, "STOPPED 0") && code == 0
+      finish_case("prof-both", ok,
+        "s1=" <> json.write(s1) <> " st1=" <> json.write(st1) <> " d1=" <> json.write(d1)
+          <> " s2=" <> json.write(s2) <> " stopped=" <> stopped
+          <> " code=" <> str.from_int(code))
+    }
+  }
+}
+
+// 场景 13：--profile 武装起来的进程（起来就在采）→ prof.start 必被拒绝 -32000；
+// 没有 prof.start 会话 ⇒ 缺 dir 的 dump/stop 是 -32602（dir 推不出来，不猜 cwd），
+// 要没武装的 alloc 也是 -32602；显式给 dir 的 dump/stop 照常能用。
+fn case_prof_args(base) {
+  let dir = trace_dir(base, "pxd")
+  let live = dir <> "/live"
+  let errfile = base <> "-pfg.err"
+  match start_armed("serve", base <> "-pfg", dir <> "/final", live, errfile) {
+    Fixture(p, out, sock, ready) -> {
+      let c = connect_retry(sock, 500)
+      let st0 = result_of(ask(c, 1300, "prof.status", "{}"))
+      let ok_st0 = bool_field(st0, "has_state") && bool_field(st0, "cpu_armed")
+        && !bool_field(st0, "alloc_armed") && num_field(st0, "alloc_sample_bytes") == 0
+        // 没有 prof.start 会话：out_base 推不出来 → null（不 Deref ps->out_base）。
+        && null_at(st0, "out_base") && null_at(st0, "last_dump")
+        && str.eq(str_field(st0, "live_dir"), live)
+      // S13：--profile / USR2 已经武装 → prof.start -32000（拒绝表第一条）。
+      let e_start = ask(c, 1301, "prof.start", "{\"dir\":\"" <> dir <> "\"}")
+      let ok_start = err_with_id(e_start, 1301, -32000)
+      // 没有会话：不显式给 dir 的 dump / stop 推不出目录 → -32602。
+      let e_nodir = ask(c, 1302, "prof.dump", "{}")
+      let e_stopnodir = ask(c, 1303, "prof.stop", "{}")
+      let ok_nodir = err_with_id(e_nodir, 1302, -32602)
+        && err_with_id(e_stopnodir, 1303, -32602)
+      // 要没武装的 alloc → -32602（不是空表）。
+      let e_alloc = ask(c, 1304, "prof.dump", "{\"dir\":\"" <> dir <> "\",\"kinds\":[\"alloc\"]}")
+      let ok_alloc = err_with_id(e_alloc, 1304, -32602)
+        && str_has(str_field(field_of(e_alloc, "error"), "message"), "alloc sampling not armed")
+      // 显式给 dir 的 dump 照常写盘（cpu 在采）。
+      let d1 = result_of(ask(c, 1305, "prof.dump", "{\"dir\":\"" <> dir <> "\"}"))
+      let ok_d1 = size_of(field_of(d1, "files")) == 2
+        && str.eq(jstr_at(field_of(d1, "files"), 0), dir <> "/prof-1.json")
+        && file.exists(dir <> "/prof-1.json") == 1
+      // stop：停采 + 最后一轮（序号 2），kinds 取「刚停掉的」= cpu。
+      let s2 = result_of(ask(c, 1306, "prof.stop", "{\"dir\":\"" <> dir <> "\"}"))
+      let ok_s2 = bool_is(s2, "armed", false)
+        && str.eq(jstr_at(field_of(field_of(s2, "last_dump"), "files"), 0),
+                  dir <> "/prof-2.json")
+      // 已停再 stop：幂等（不用再给 dir），last_dump 原样。
+      let s3 = result_of(ask(c, 1307, "prof.stop", "{}"))
+      let ok_s3 = bool_is(s3, "armed", false)
+        && str.eq(json.write(field_of(s3, "last_dump")),
+                  json.write(field_of(s2, "last_dump")))
+      let st2 = result_of(ask(c, 1308, "prof.status", "{}"))
+      let ok_st2 = !bool_field(st2, "cpu_armed") && !bool_field(st2, "alloc_armed")
+        && bool_field(st2, "has_state") && null_at(st2, "out_base")
+      let code = finish_child(p, c)
+      let ok = str.eq(ready, "READY -1 0 -1") && ok_st0 && ok_start && ok_nodir
+        && ok_alloc && ok_d1 && ok_s2 && ok_s3 && ok_st2 && code == 0
+      finish_case("prof-args", ok,
+        "st0=" <> json.write(st0) <> " start=" <> json.write(e_start)
+          <> " nodir=" <> json.write(e_nodir) <> " stopnodir=" <> json.write(e_stopnodir)
+          <> " alloc=" <> json.write(e_alloc) <> " d1=" <> json.write(d1)
+          <> " s2=" <> json.write(s2) <> " s3=" <> json.write(s3)
+          <> " st2=" <> json.write(st2) <> " code=" <> str.from_int(code))
+    }
+  }
+}
+
+// fire-and-forget 唯一的竞态口：连投两次 prof.start（中间不等 worker 认领）。第二次
+// 要么 -32000（槽被占 / 已经在采），要么也 armed:true（第一个刚被取走、两个门还没立
+// 的窄窗）—— 后者也不是漏：两份请求都由认领者 free，最终只有一个会话。驱动这边只
+// 要断言「不出第二种结果以外的东西」+ 之后 dump/stop 照常 + 进程不崩（TSAN 面由
+// runner 的树外副本兜）。
+fn case_prof_race(base) {
+  let d1 = trace_dir(base, "pr1")
+  let d2 = trace_dir(base, "pr2")
+  let d3 = trace_dir(base, "pr3")
+  match start("prof", base <> "-pfq") {
+    Fixture(p, out, sock, ready) -> {
+      let c = connect_retry(sock, 500)
+      // 两条都不等武装就投（ask 只等回包 —— 回包是 CAS 之后立刻写的，worker 还没
+      // 认领；不去等 prof.status 那两个门，才是竞态窗里那一投）。
+      let r1 = ask(c, 1400, "prof.start", "{\"dir\":\"" <> d1 <> "\"}")
+      let r2 = ask(c, 1401, "prof.start", "{\"dir\":\"" <> d2 <> "\"}")
+      let ok_r1 = num_field(r1, "id") == 1400 && bool_is(result_of(r1), "armed", true)
+      let ok_r2 = num_field(r2, "id") == 1401
+        && (error_code(r2) == -32000 || bool_is(result_of(r2), "armed", true))
+      let st = wait_armed(c, 1402, true, false, 200)
+      let ok_st = bool_field(st, "has_state") && bool_field(st, "cpu_armed")
+        && !bool_field(st, "alloc_armed")
+        && (str.eq(str_field(st, "out_base"), d1 <> "/prof-live")
+            || str.eq(str_field(st, "out_base"), d2 <> "/prof-live"))
+      // dump / stop 都给显式 dir：不依赖两次里谁赢了。
+      let dm = result_of(ask(c, 1403, "prof.dump", "{\"dir\":\"" <> d3 <> "\"}"))
+      let stops = result_of(ask(c, 1404, "prof.stop", "{\"dir\":\"" <> d3 <> "\"}"))
+      let ok_done = size_of(field_of(dm, "files")) == 2
+        && str.eq(jstr_at(field_of(dm, "files"), 0), d3 <> "/prof-1.json")
+        && bool_is(stops, "armed", false)
+        && size_of(field_of(field_of(stops, "last_dump"), "files")) == 2
+      let code = finish_child(p, c)
+      let ok = ok_r1 && ok_r2 && ok_st && ok_done && code == 0
+      finish_case("prof-race", ok,
+        "r1=" <> json.write(r1) <> " r2=" <> json.write(r2) <> " st=" <> json.write(st)
+          <> " dm=" <> json.write(dm) <> " stops=" <> json.write(stops)
+          <> " code=" <> str.from_int(code))
+    }
+  }
+}fn main() {
   let base = env_or("TA_INSPECT_SOCK")
   let total =
     case_describe(base)
@@ -2019,6 +2477,11 @@ fn main() {
     + case_oom_stopping(base)
     + case_oom_prims(base)
     + case_trace(base)
+    + case_prof_rpc(base)
+    + case_prof_alloc(base)
+    + case_prof_both(base)
+    + case_prof_args(base)
+    + case_prof_race(base)
   if total == 0 {
     print("ALL PASS")
   } else {
