@@ -82,11 +82,14 @@ else
 fi
 run_with_timeout "$driver_timeout" "$PROJECT_DIR/tinyactor" run "$SCRIPT_DIR/inspect/driver.ta" >"$log" 2>&1
 status=$?
+# driver 的用例行必须在 C 直证（run_ctest / crash-name）追加之前采：那之后
+# 再 grep tail -1 拿到的永远是 "PASS - crash-name"，定位不到 driver 卡点。
+driver_ran="$(grep -cE '^(PASS|FAIL) - ' "$log" 2>/dev/null || true)"
+driver_pass="$(grep -cE '^PASS - ' "$log" 2>/dev/null || true)"
+driver_last="$(grep -E '^(PASS|FAIL) - ' "$log" 2>/dev/null | tail -1 || true)"
 # 超时也得说出「跑了哪些、卡在哪条」：driver 的 print 每条都 fflush，日志
 # 上文就是已跑完的用例；只报 46 条 missing + 一条假 crash-name 没有定位价值。
 if [ "$status" -eq 124 ]; then
-  driver_ran="$(grep -cE '^(PASS|FAIL) - ' "$log" 2>/dev/null || true)"
-  driver_last="$(grep -E '^(PASS|FAIL) - ' "$log" 2>/dev/null | tail -1 || true)"
   driver_msg="FAIL - driver-timeout (run_with_timeout ${driver_timeout}s 预算用尽，已跑完 ${driver_ran:-0} 条用例，最后完成：${driver_last:-无}；下一条就是卡点，细节见日志上文)"
   echo "$driver_msg" >>"$log"
   # 只有 driver.log 会被后续判据读，摘要只 tail 12 行会把这条挤掉；超时时
@@ -200,7 +203,7 @@ else
   if grep -qE "^FAIL - " "$log"; then
     grep -E "^FAIL - " "$log" | cut -c1-1200 | sed 's/^/    ! /'
   fi
-  echo "    ? completed: $(grep -cE '^PASS - ' "$log") PASS, last: $(grep -E '^(PASS|FAIL) - ' "$log" | tail -1 | cut -c1-60)"
+  echo "    ? completed: ${driver_pass:-0} PASS, last: $(echo "${driver_last:-}" | cut -c1-60)"
   FAILED=$((FAILED + 1))
   FAILED_TESTS+=("inspect (exit $status, missing:${missing:- none})")
 fi

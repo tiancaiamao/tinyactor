@@ -626,6 +626,9 @@ fn case_busy(base) {
       let _ = send_line(c2, "{\"jsonrpc\":\"2.0\",\"id\":92,\"method\":\"describe\"}")
       let r2 = json_of(read_line(c2))
       let eof2 = expects_eof(c2)
+      // eof2k 这个诊断必须在 close 之前采：fd 一关再读就是 EBADF，只会打
+      // 出毫无归因价值的 "err"（CI 上它就是这么骗了我们一轮的）。
+      let eof2k = if eof2 { "eof" } else { expects_eof_kind(c2) }
       let _ = net.close(c2)
       // 第一条不受影响：同一连接继续服务。
       let _ = send_line(c1, "{\"jsonrpc\":\"2.0\",\"id\":93,\"method\":\"describe\"}")
@@ -633,8 +636,8 @@ fn case_busy(base) {
       let _ = net.close(c1)
       // 第一条断开后，下一条连接恢复正常服务。服务端要等 poller 看见 c1 的 EOF
       // 才释放会话，这个窗口在 coverage / sanitizer 变体上比「关掉就连」长，
-      // 立即重连会撞上 -32000 —— 带上限地重连，直到被服务为止。
-      let rec = reconnect_served(sock, 94, 200, json.parse("null"))
+      // 立即重连会撞上 -32000 —— 带预算地重连，直到被服务为止。
+      let rec = reconnect_served(sock, 94, 30000, json.parse("null"))
       let c3 = match rec {
         ServedOk(fd, _) -> fd
         ReconnectFailed(_) -> -1
@@ -661,7 +664,7 @@ fn case_busy(base) {
           <> " r4ok=" <> bool_str(describe_ok(r4, 94))
           <> " code=" <> str.from_int(code)
           <> " ready=" <> ready
-          <> " eof2k=" <> (if eof2 { "eof" } else { expects_eof_kind(c2) })
+          <> " eof2k=" <> eof2k
           <> " r2=" <> json.write(r2)
           <> " r4=" <> json.write(r4))
     }
@@ -669,13 +672,17 @@ fn case_busy(base) {
 }
 
 // 连上、问一句 describe：被服务就带着 fd 和回包回来；被拒（-32000：上一条
-// 会话还没被服务端回收）就关掉、歇 10 ms 再试。tries 用尽带最后一次回包回来。
+// 会话还没被服务端回收）就关掉、歇 10 ms 再试。上限按墙钟预算算而不是按
+// 次数：单次重试本身就要吃 5–10 s（connect_retry 500ms×10 + read 5s），
+// 按次数死等在真回归时会以无现场的 driver-timeout 收场而不是 FAIL 行。
+// 预算用尽带最后一次回包回来。
 type Reconnect { ServedOk(fd, resp)  ReconnectFailed(last) }
 
-fn reconnect_served(sock, id, tries, last) {
-  if tries <= 0 {
+fn reconnect_served(sock, id, budget_ms, last) {
+  if budget_ms <= 0 {
     ReconnectFailed(last)
   } else {
+    let t0 = time.monotonic_ms()
     let fd = connect_retry(sock, 500)
     let _ = send_line(fd, "{\"jsonrpc\":\"2.0\",\"id\":" <> str.from_int(id)
       <> ",\"method\":\"describe\",\"params\":{}}")
@@ -683,9 +690,10 @@ fn reconnect_served(sock, id, tries, last) {
     if describe_ok(r, id) {
       ServedOk(fd, r)
     } else {
+      let spent = time.monotonic_ms() - t0
       let _ = net.close(fd)
       let _ = time.sleep(10)
-      reconnect_served(sock, id, tries - 1, r)
+      reconnect_served(sock, id, budget_ms - spent, r)
     }
   }
 }
@@ -2714,15 +2722,17 @@ fn case_prof_stop_pending(base) {
       // 一场真竞速，两条结局都合法（满载 CI 实测会走到 claimed 路）：
       //   pending：stop 抢先 ⇒ 幂等分支 {armed:false, last_dump:null}；
       //   claimed：worker 先认领、stop 走正常停 ⇒ last_dump 是那一轮的 dump。
-      // 共同契约只有「armed 变 false + 门全落」；st 的 has_state 在 claimed
-      // 路还能滞后一拍才清，只对 pending 路断言。
+      // 两条路的 status 各有确定性期望，不该放空任何一边：claimed 路上
+      // vm->prof 一经认领只在 VM 退出时才拆（src/prof.c，stop 不清指针），
+      // last_dump 是 stop 当场写定的 ⇒ has_state:true 且 last_dump 非空；
+      // pending 路两处都该是空。
       let claimed = !null_at(s2, "last_dump")
       let ok_pair = bool_is(s1, "armed", true) && bool_is(s2, "armed", false)
       let _ = time.sleep(250)
       let st = result_of(ask(c, 1502, "prof.status", "{}"))
       let ok_st = !bool_field(st, "cpu_armed") && !bool_field(st, "alloc_armed")
         && (if claimed {
-          true
+          bool_field(st, "has_state") && !null_at(st, "last_dump")
         } else {
           !bool_field(st, "has_state") && null_at(st, "last_dump")
         })
