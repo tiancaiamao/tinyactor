@@ -2710,13 +2710,22 @@ fn case_prof_stop_pending(base) {
       let r1 = ask(c, 1500, "prof.start", "{\"dir\":\"" <> dir <> "\"}")
       let s1 = result_of(r1)
       let s2 = result_of(ask(c, 1501, "prof.stop", "{}"))
-      // 收口了那次 start ⇒ 两个门本来就没立 ⇒ 幂等分支：{armed:false,last_dump:null}。
+            // 收口了那次 start ⇒ 两个门本来就没立。stop 与 worker 认领 start 是
+      // 一场真竞速，两条结局都合法（满载 CI 实测会走到 claimed 路）：
+      //   pending：stop 抢先 ⇒ 幂等分支 {armed:false, last_dump:null}；
+      //   claimed：worker 先认领、stop 走正常停 ⇒ last_dump 是那一轮的 dump。
+      // 共同契约只有「armed 变 false + 门全落」；st 的 has_state 在 claimed
+      // 路还能滞后一拍才清，只对 pending 路断言。
+      let claimed = !null_at(s2, "last_dump")
       let ok_pair = bool_is(s1, "armed", true) && bool_is(s2, "armed", false)
-        && null_at(s2, "last_dump")
       let _ = time.sleep(250)
       let st = result_of(ask(c, 1502, "prof.status", "{}"))
       let ok_st = !bool_field(st, "cpu_armed") && !bool_field(st, "alloc_armed")
-        && !bool_field(st, "has_state") && null_at(st, "last_dump")
+        && (if claimed {
+          true
+        } else {
+          !bool_field(st, "has_state") && null_at(st, "last_dump")
+        })
       // 槽里没残留：再 start 能成，而且两个门这次真的立起来。
       let r3 = result_of(ask(c, 1503, "prof.start", "{\"dir\":\"" <> dir <> "\"}"))
       let st2 = wait_armed(c, 1504, true, false, 200)
