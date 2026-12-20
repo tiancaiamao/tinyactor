@@ -644,7 +644,7 @@ fn case_busy(base) {
         ReconnectFailed(r) -> r
       }
       let code = finish_child(p, c3)
-            let ok = str.eq(ready, "READY -1 0 -1")
+      let ok = str.eq(ready, "READY -1 0 -1")
         && describe_ok(r1, 91)
         && err_with_null_id(r2, -32000)
         && eof2
@@ -2710,7 +2710,7 @@ fn case_prof_stop_pending(base) {
       let r1 = ask(c, 1500, "prof.start", "{\"dir\":\"" <> dir <> "\"}")
       let s1 = result_of(r1)
       let s2 = result_of(ask(c, 1501, "prof.stop", "{}"))
-            // 收口了那次 start ⇒ 两个门本来就没立。stop 与 worker 认领 start 是
+      // 收口了那次 start ⇒ 两个门本来就没立。stop 与 worker 认领 start 是
       // 一场真竞速，两条结局都合法（满载 CI 实测会走到 claimed 路）：
       //   pending：stop 抢先 ⇒ 幂等分支 {armed:false, last_dump:null}；
       //   claimed：worker 先认领、stop 走正常停 ⇒ last_dump 是那一轮的 dump。
