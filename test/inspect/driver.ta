@@ -2857,41 +2857,96 @@ fn digest(resp, h : Int) -> Int { (h * 1000003 + poly(canon(resp), 0, 7)) % 1000
 // 规范化文本（掩掉机器/时机敏感键后）的哈希。改后必须逐字相等。
 const CANON_GOLDEN = -612179390
 
+// 逐拍钉死值（与 CANON_GOLDEN 同一次本地运行钉出）。哈希是链式的：总哈希
+// 不等时定位不了是哪一拍的回包变了——一个键漂了，后面全歪。FAIL 行报出
+// 首个分叉的 step 号 + 该拍规范化文本（截 700 字节）才是可诊断的红。
+const CANON_STEPS = [975539307, 304556271, 57289483, 345693331, 187011410,
+  -530809554, 831205410, -844721575, -302382736, -618950886, -271694954,
+  63469616, 222160347, -612179390]
+
+// 逐拍对照，回首个分叉的 step 号（全对回 0）。
+fn first_bad_step(hs, i, golds) -> Int {
+  if i > list.length(hs) {
+    0
+  } else if list.nth(hs, i - 1) != list.nth(golds, i - 1) {
+    i
+  } else {
+    first_bad_step(hs, i + 1, golds)
+  }
+}
+
+// TA_CANON_DEBUG=1：每拍规范化文本落盘（<base>-mc-dbg/step<n>.canon）+ 打各拍
+// 哈希。这是排查 golden 漂移的现场工具：插桩与不插桩各跑一次，diff 文本
+// 即得漏掩的键。
+fn dump_step_canons(dir, cs, hs, i) -> Int {
+  if i > list.length(cs) {
+    0
+  } else {
+    print("mc-step " <> str.from_int(i) <> " hash=" <> str.from_int(list.nth(hs, i - 1)))
+    let _ = file.write(dir <> "/step" <> str.from_int(i) <> ".canon", list.nth(cs, i - 1))
+    dump_step_canons(dir, cs, hs, i + 1)
+  }
+}
+
 fn case_meta_canon(base) {
   match start("meta", base <> "-mc") {
     Fixture(p, out, sock, ready) -> {
       let c = connect_retry(sock, 500)
-      let h1 = digest(ask_info(c, 1, 0), 7)
-      let h2 = digest(ask_info(c, 2, 1), h1)
-      let h3 = digest(ask_info(c, 3, 2), h2)
-      let h4 = digest(ask_info(c, 4, 3), h3)
-      let h5 = digest(ask_info(c, 5, 4), h4)
+      let dbg = env_or("TA_CANON_DEBUG") != ""
+      let dbgdir = if dbg { trace_dir(base, "mc-dbg") } else { "" }
+      let r1 = ask_info(c, 1, 0)
+      let h1 = digest(r1, 7)
+      let r2 = ask_info(c, 2, 1)
+      let h2 = digest(r2, h1)
+      let r3 = ask_info(c, 3, 2)
+      let h3 = digest(r3, h2)
+      let r4 = ask_info(c, 4, 3)
+      let h4 = digest(r4, h3)
+      let r5 = ask_info(c, 5, 4)
+      let h5 = digest(r5, h4)
       // 空槽 5（崩掉的 crashy 的槽位）→ -32602 的 error 回包也是契约。
-      let h6 = digest(ask_info(c, 6, 5), h5)
-      let h7 = digest(ask_list(c, 7, 0, 100), h6)
-      let h8 = digest(ask(c, 8, "vm.stats", "{}"), h7)
-      let h9 = digest(ask_top(c, 9, "heap.stats", 5), h8)
-      let h10 = digest(ask(c, 10, "heap.stats", "{}"), h9)
-      let h11 = digest(ask_dump(c, 11, 0, 100), h10)
-      let h12 = digest(ask_stack(c, 12, 0), h11)
-      let h13 = digest(ask_stack(c, 13, 1), h12)
-      let h = digest(ask_objects(c, 14, 1, 8), h13)
+      let r6 = ask_info(c, 6, 5)
+      let h6 = digest(r6, h5)
+      let r7 = ask_list(c, 7, 0, 100)
+      let h7 = digest(r7, h6)
+      let r8 = ask(c, 8, "vm.stats", "{}")
+      let h8 = digest(r8, h7)
+      let r9 = ask_top(c, 9, "heap.stats", 5)
+      let h9 = digest(r9, h8)
+      let r10 = ask(c, 10, "heap.stats", "{}")
+      let h10 = digest(r10, h9)
+      let r11 = ask_dump(c, 11, 0, 100)
+      let h11 = digest(r11, h10)
+      let r12 = ask_stack(c, 12, 0)
+      let h12 = digest(r12, h11)
+      let r13 = ask_stack(c, 13, 1)
+      let h13 = digest(r13, h12)
+      let r14 = ask_objects(c, 14, 1, 8)
+      let h14 = digest(r14, h13)
       // meta 夹具里有个永远卡在 flock 的 actor：收场要 join worker，所以直接
       // 砍进程树（与 proc-meta 同）。
       let _ = process.kill_tree(p, 9)
       let code = process.wait(p)
       let _ = net.close(c)
-      let ok = h == CANON_GOLDEN
+      let hs = [h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14]
+      let bad = first_bad_step(hs, 1, CANON_STEPS)
+      let canons = [canon(r1), canon(r2), canon(r3), canon(r4), canon(r5), canon(r6),
+        canon(r7), canon(r8), canon(r9), canon(r10), canon(r11), canon(r12),
+        canon(r13), canon(r14)]
+      if dbg {
+        let _ = dump_step_canons(dbgdir, canons, hs, 1)
+      }
+            let ok = h14 == CANON_GOLDEN
       finish_case("meta-canon", ok,
-        "hash=" <> str.from_int(h) <> " want=" <> str.from_int(CANON_GOLDEN)
+        "hash=" <> str.from_int(h14) <> " want=" <> str.from_int(CANON_GOLDEN)
           <> " code=" <> str.from_int(code)
-          <> " steps=" <> str.from_int(h1) <> "," <> str.from_int(h2) <> ","
-            <> str.from_int(h3) <> "," <> str.from_int(h4) <> ","
-            <> str.from_int(h5) <> "," <> str.from_int(h6) <> ","
-            <> str.from_int(h7) <> "," <> str.from_int(h8) <> ","
-            <> str.from_int(h9) <> "," <> str.from_int(h10) <> ","
-            <> str.from_int(h11) <> "," <> str.from_int(h12) <> ","
-            <> str.from_int(h13))
+          <> (if bad > 0 {
+            " bad-step=" <> str.from_int(bad)
+              <> " want=" <> str.from_int(list.nth(CANON_STEPS, bad - 1))
+              <> " canon=" <> str.substr(list.nth(canons, bad - 1), 0, 700)
+          } else {
+            ""
+          }))
     }
   }
 }
