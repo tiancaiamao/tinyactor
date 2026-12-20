@@ -155,9 +155,12 @@ static void race_body(VM *vm, int pid) {
     if (pthread_create(&th, NULL, forcer_thread, &f) != 0)
         exit(1);
     int seen_io = 0, seen_recv = 0;
-    /* 前 4000 拍是固定的 TSAN 对撞量；后 500 拍只是兜底：新线程可能被压到
-     * 采样之后才起，让出 CPU 直到两路都采到（见下面的断言）。 */
-    for (int i = 0; i < 4500; i++) {
+    /* 前 4000 拍是固定的 TSAN 对撞量；之后只是兜底：新线程可能被压到采样
+     * 之后才起，慢/满载机器上 actor 还没走到那条 read——让出 CPU 直到两路
+     * 都采到。50 万拍封顶：vm_proc_meta 每拍亚微秒，封顶也只是几十毫秒量
+     * 级的墙钟，却把「窗口比调度慢」这一类抖动整个关掉（CI 实测 4500 拍
+     * 在满载 coverage-c 下只见一路）。 */
+    for (int i = 0; i < 500000; i++) {
         ProcMeta m;
         if (vm_proc_meta(vm, pid, &m) != 1)
             check("race.alive", 0, 0, 1);
@@ -172,10 +175,12 @@ static void race_body(VM *vm, int pid) {
         if (m.name[0] != '\0' && strcmp(m.name, RACE_NAMES[0]) != 0 &&
             strcmp(m.name, RACE_NAMES[1]) != 0 && strcmp(m.name, RACE_NAMES[2]) != 0)
             check("race.name_corrupt", 0, 0, 1);
-        if (i % 16 == 0 || i >= 4000)
+        if (i % 16 == 0)
             sched_yield();
         if (i >= 4000 && seen_io > 0 && seen_recv > 0)
             break;
+        if (i >= 4000 && (seen_io == 0 || seen_recv == 0))
+            sched_yield();
     }
     atomic_store(&f.stop, 1);
     pthread_join(th, NULL);

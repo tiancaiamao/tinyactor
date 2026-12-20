@@ -2759,8 +2759,10 @@ fn case_prof_stop_pending(base) {
 //   wait_deadline_ms / recv_deadline_ms（now + X）、peak_rss_bytes（进程 RSS）、
 //   wait_fd（宿主给的 fd 号）、heap_used / heap_used_sum（arena bump 指针 ——
 //   跟着 actor 捕获的串多长走，连 $WORK 路径长度都能动它）、
-//   arena（当前 chunk 字节数 —— 收敛/GC 时机跟着机器速度走，coverage 与
-//   双核 CI 上实测同一夹具能报出与开发机不同的值）。
+//   arena（当前 chunk 字节数）、arena_sum（ heap.stats 的 arena 合计 —— 同
+//   一时机敏感性，mask_key 的键匹配 "arena": 不会命中它，得单独掩）、
+//   gc_pending / gc_trigger（proc.info 里的 GC 调度瞬态 —— coverage 变体
+//   拖慢 C 运行时后 GC 节拍全变，实测 coverage-c 的哈希因此独红）。
 // 不掩的：procs_cap（编译期常量）、active_procs / procs_count / wait_count /
 // mbox_*（夹具摆好的 actor 数与消息数，READY 后静止）—— 这些是契约内容。
 // 数值换成 X，null 保持 null：「键在不在、是不是 null」也是契约的一部分。
@@ -2795,10 +2797,30 @@ fn mask_key(s : String, key : String) -> String {
 
 fn canon(resp) -> String {
   let s = json.write(resp)
-  mask_key(mask_key(mask_key(mask_key(mask_key(mask_key(mask_key(mask_key(mask_key(mask_key(s,
-    "wait_deadline_ms"), "recv_deadline_ms"), "peak_rss_bytes"), "wait_fd"),
-    "heap_used"), "heap_used_sum"), "nworkers"), "busy_workers"), "rq_count"),
-    "arena")
+  mask_key(
+    mask_key(
+      mask_key(
+        mask_key(
+          mask_key(
+            mask_key(
+              mask_key(
+                mask_key(
+                  mask_key(
+                    mask_key(
+                      mask_key(
+                        mask_key(
+                          mask_key(s, "wait_deadline_ms"), "recv_deadline_ms"),
+                          "peak_rss_bytes"),
+                        "wait_fd"),
+                      "heap_used"),
+                    "heap_used_sum"),
+                  "nworkers"),
+                "busy_workers"),
+              "rq_count"),
+            "arena"),
+          "arena_sum"),
+        "gc_pending"),
+      "gc_trigger")
 }
 
 fn poly_chunk(s : String, i : Int, n : Int, h : Int) -> Int {
@@ -2823,7 +2845,7 @@ fn poly(s : String, off : Int, h : Int) -> Int {
 fn digest(resp, h : Int) -> Int { (h * 1000003 + poly(canon(resp), 0, 7)) % 1000000007 }
 
 // 规范化文本（掩掉机器/时机敏感键后）的哈希。改后必须逐字相等。
-const CANON_GOLDEN = 515818270
+const CANON_GOLDEN = -612179390
 
 fn case_meta_canon(base) {
   match start("meta", base <> "-mc") {
