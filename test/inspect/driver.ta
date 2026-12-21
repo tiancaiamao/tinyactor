@@ -82,12 +82,36 @@ fn read_line(fd) {
   read_line_acc(fd, "")
 }
 
-// 5s 内必须看到对端关闭：读到数据（协议多发了不该发的）或 'timeout 都算失败。
+// 5s 内必须看到对端关闭：读到数据（协议多发了不该发的）或 -1 都算失败。
+// 忙拒后的 EOF 要等服务线程 shutdown/close，coverage 加速拟真的双核 CI 上
+// read_timeout 的死线可能先于事件到点（跑出 'timeout）—— 超时不定罪，带上
+// 限重试；只有「等到了数据 / 报错」才是契约违例，立即失败。
+fn expects_eof_try(fd, rounds) {
+  if rounds <= 0 {
+    false
+  } else {
+    match net.read_timeout(fd, 4096, 2000) {
+      'eof -> true
+      nil -> expects_eof_try(fd, rounds)
+      'timeout -> expects_eof_try(fd, rounds - 1)
+      _ -> false
+    }
+  }
+}
+
 fn expects_eof(fd) {
-  match net.read_timeout(fd, 4096, 5000) {
-    'eof -> true
-    nil -> expects_eof(fd)
-    _ -> false
+  expects_eof_try(fd, 5)
+}
+
+// 诊断用：expects_eof 失败时补一枪 100ms 的短读，看对端到底给的是什么。
+fn expects_eof_kind(fd) {
+  match net.read_timeout(fd, 4096, 100) {
+    'eof -> "eof"
+    nil -> "pending"
+    'timeout -> "timeout"
+    d when int?(d) -> "err"
+    d when string?(d) -> "data:" <> str.from_int(str.length(d))
+    _ -> "other"
   }
 }
 
@@ -571,17 +595,28 @@ fn case_busy(base) {
       let _ = send_line(c2, "{\"jsonrpc\":\"2.0\",\"id\":92,\"method\":\"describe\"}")
       let r2 = json_of(read_line(c2))
       let eof2 = expects_eof(c2)
+      // eof2k 这个诊断必须在 close 之前采：fd 一关再读就是 EBADF，只会打
+      // 出毫无归因价值的 "err"（CI 上它就是这么骗了我们一轮的）。
+      let eof2k = if eof2 { "eof" } else { expects_eof_kind(c2) }
       let _ = net.close(c2)
       // 第一条不受影响：同一连接继续服务。
       let _ = send_line(c1, "{\"jsonrpc\":\"2.0\",\"id\":93,\"method\":\"describe\"}")
       let r3 = json_of(read_line(c1))
       let _ = net.close(c1)
-      // 第一条断开后，下一条连接恢复正常服务。
-      let c3 = connect_retry(sock, 500)
-      let _ = send_line(c3, "{\"jsonrpc\":\"2.0\",\"id\":94,\"method\":\"describe\"}")
-      let r4 = json_of(read_line(c3))
+      // 第一条断开后，下一条连接恢复正常服务。服务端要等 poller 看见 c1 的 EOF
+      // 才释放会话，这个窗口在 coverage / sanitizer 变体上比「关掉就连」长，
+      // 立即重连会撞上 -32000 —— 带预算地重连，直到被服务为止。
+      let rec = reconnect_served(sock, 94, 30000, json.parse("null"))
+      let c3 = match rec {
+        ServedOk(fd, _) -> fd
+        ReconnectFailed(_) -> -1
+      }
+      let r4 = match rec {
+        ServedOk(_, r) -> r
+        ReconnectFailed(r) -> r
+      }
       let code = finish_child(p, c3)
-            let ok = str.eq(ready, "READY -1 0 -1")
+      let ok = str.eq(ready, "READY -1 0 -1")
         && describe_ok(r1, 91)
         && err_with_null_id(r2, -32000)
         && eof2
@@ -598,8 +633,36 @@ fn case_busy(base) {
           <> " r4ok=" <> bool_str(describe_ok(r4, 94))
           <> " code=" <> str.from_int(code)
           <> " ready=" <> ready
+          <> " eof2k=" <> eof2k
           <> " r2=" <> json.write(r2)
           <> " r4=" <> json.write(r4))
+    }
+  }
+}
+
+// 连上、问一句 describe：被服务就带着 fd 和回包回来；被拒（-32000：上一条
+// 会话还没被服务端回收）就关掉、歇 10 ms 再试。上限按墙钟预算算而不是按
+// 次数：单次重试本身就要吃 5–10 s（connect_retry 500ms×10 + read 5s），
+// 按次数死等在真回归时会以无现场的 driver-timeout 收场而不是 FAIL 行。
+// 预算用尽带最后一次回包回来。
+type Reconnect { ServedOk(fd, resp)  ReconnectFailed(last) }
+
+fn reconnect_served(sock, id, budget_ms, last) {
+  if budget_ms <= 0 {
+    ReconnectFailed(last)
+  } else {
+    let t0 = time.monotonic_ms()
+    let fd = connect_retry(sock, 500)
+    let _ = send_line(fd, "{\"jsonrpc\":\"2.0\",\"id\":" <> str.from_int(id)
+      <> ",\"method\":\"describe\",\"params\":{}}")
+    let r = json_of(read_line(fd))
+    if describe_ok(r, id) {
+      ServedOk(fd, r)
+    } else {
+      let spent = time.monotonic_ms() - t0
+      let _ = net.close(fd)
+      let _ = time.sleep(10)
+      reconnect_served(sock, id, budget_ms - spent, r)
     }
   }
 }
