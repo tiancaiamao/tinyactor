@@ -218,8 +218,8 @@ const LESSONS = [
     "id": "monitor-down",
     "section": "Actors",
     "title": "monitor / DOWN",
-    "text": "monitor(pid) 监控另一个进程并返回一个 ref。被监控进程死亡时，监控方收到 down.Down(ref, pid, reason)（定义在 lib/down.ta，需 import）。reason 的类型是 ExitReason：正常结束是 down.Normal，监控已死进程是 down.Noproc，其余错误是 down.Other(String)——崩溃原因在这里已经是字符串，不再是内部符号。这是构建 supervisor 的基础。这里 worker 除零崩溃，main 从 Other 里取出 \"divzero\"；VM 还会额外打一行 ** CRASH 报告（带 pid 与帧号），那不是 print 的输出。",
-    "code": "import \"tinyactor:lib/down\"\n\nfn worker() {\n  1 / 0\n}\n\nfn main() {\n  let pid = spawn(worker)\n  let ref = monitor(pid)\n  match recv() {\n    down.Down(_, _, down.Other(reason)) -> print(str.concat(\"DOWN: \", reason))\n    down.Down(_, _, _) -> print(\"DOWN: unexpected reason\")\n  }\n}",
+    "text": "monitor(pid) 监控另一个进程并返回一个 ref。被监控进程死亡时，监控方收到 down.Down(ref, pid, reason)（定义在 lib/down.ta，需 import）。reason 的类型是 ExitReason：正常结束是 down.Normal，监控已死进程是 down.Noproc，其余错误是 down.Other(String)——崩溃原因在这里已经是字符串，不再是内部符号。这是构建 supervisor 的基础。spawn 和 monitor 要一起做就用 spawn_monitor：它是原子原语，watcher 在子进程入队前挂好，DOWN 必带真实死因；裸 spawn 之后紧跟的 monitor 可能撞上子进程已崩完的窗口，那时拿到的是 down.Noproc。这里 worker 除零崩溃，main 从 Other 里取出 \"divzero\"；VM 还会额外打一行 ** CRASH 报告（带 pid 与帧号），那不是 print 的输出。",
+    "code": "import \"tinyactor:lib/down\"\n\nfn worker() {\n  1 / 0\n}\n\nfn main() {\n  let pair = spawn_monitor(worker)\n  match recv() {\n    down.Down(_, _, down.Other(reason)) -> print(str.concat(\"DOWN: \", reason))\n    down.Down(_, _, _) -> print(\"DOWN: unexpected reason\")\n  }\n}",
     "expected": "DOWN: divzero"
   },
   {
