@@ -968,6 +968,7 @@ coverage: test-cov
 
 coverage-gate:
 	@test -n "$(COV_PROFDATA_INPUT)" || { echo 'coverage-gate: 需要 COV_PROFDATA_INPUT' >&2; exit 1; }
+	@mkdir -p $(dir $(COV_PROFDATA))
 	@command -v llvm-profdata >/dev/null 2>&1 || { echo "llvm-profdata not found (install Homebrew LLVM; it also provides the clang used for the COV build)" >&2; exit 1; }
 	@command -v $(COV_TOOL) >/dev/null 2>&1 || { echo "$(COV_TOOL) not found in PATH" >&2; exit 1; }
 	llvm-profdata merge -sparse $(COV_PROFDATA_INPUT) -o $(COV_PROFDATA)
