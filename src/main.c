@@ -542,8 +542,12 @@ static int lisp_walk_stack(const VM *vm, const Proc *p, int *out, int max_depth)
             break; /* entry 帧：无 caller —— 顶层就崩的 proc 叶帧足够 */
         /* 调用者帧：cont 三槽在本帧尾（base+nargs+1..+3） */
         long nargs = g_vm->fn_args[fid];
-        if (base + nargs + 3 > live)
-            break; /* 防御：cont 不在已发布栈深内（现场被截断） */
+        /* 上界：cont 槽不在已发布栈深内（现场被截断）。
+         * 下界：这些 base 都是「已发布」的陈值（发布只发生在控制转移边界），
+         * 幽灵槽里读出来的 base 可以是负数 —— 负 base 永远小于 live，上界查
+         * 不出来，walk_slot 就会算到 mem + mem_size 之外（越界读）。 */
+        if (base < 0 || base + nargs + 3 > live)
+            break;
         pc = val_get_int(*walk_slot(p, base + nargs + 1));
         base = val_get_int(*walk_slot(p, base + nargs + 2));
     }
@@ -992,6 +996,10 @@ int main(int argc, char **argv) {
             fclose(df);
         }
     }
+    /* 收场钩子：内省服务线程要 join，不能放在 if (prof_out) 里（没带
+     * --profile 也要停）；钩子自己幂等，vm_free 还会兜一次。 */
+    if (g_vm->inspect_stop_hook)
+        g_vm->inspect_stop_hook(g_vm);
     if (prof_out)
         prof_finish(g_vm);
     if (!quiet) {

@@ -536,10 +536,19 @@ static inline int crash_buf_clamp(int n, size_t cap) {
     return (n < 0 || (size_t)n >= cap) ? (int)cap - 1 : n;
 }
 
-static void crash_report_write(VM *vm, int pid, Val reason, const int *frames, int depth) {
+/* name 为 NULL/空串 = 未命名 actor，报告与旧格式逐字节一致；有名字时插在
+ * pid 后面（`** CRASH pid 7 (worker): 'divzero`），"CRASH pid" 与 "'<reason>"
+ * 两个既有子串不变 —— 依赖它们的测试与日志解析不受影响。名字由调用方拷进
+ * 栈缓冲后再传进来（§7-10：裸指针出不了 procs_lock 临界区）。
+ * capture != 0 时同一份字节也追进 vm->oom_report（'oom 隔离收场用，
+ * §5.8）；stderr 那份不变 —— 只是多看一眼同一块 buf，不重新格式化。 */
+static void crash_report_write(VM *vm, int pid, const char *name, Val reason, const int *frames,
+                               int depth, int capture) {
     char buf[4096];
     size_t cap = sizeof buf;
-    int n = crash_buf_clamp(snprintf(buf, cap, "** CRASH pid %d: '", pid), cap);
+    int n = (name && *name)
+                ? crash_buf_clamp(snprintf(buf, cap, "** CRASH pid %d (%s): '", pid, name), cap)
+                : crash_buf_clamp(snprintf(buf, cap, "** CRASH pid %d: '", pid), cap);
     if (val_is_symbol(reason)) {
         const char *rname = vm_symbol_name(vm, val_get_symbol(reason));
         n = crash_buf_clamp(n + snprintf(buf + n, cap - (size_t)n, "%s", rname ? rname : "?"), cap);
@@ -570,6 +579,8 @@ static void crash_report_write(VM *vm, int pid, Val reason, const int *frames, i
         }
         off += (size_t)w;
     }
+    if (capture)
+        vm_oom_report_append(vm, buf, n);
 }
 
 void proc_die(VM *vm, Proc *p, Val reason) {
@@ -600,7 +611,12 @@ void proc_die(VM *vm, Proc *p, Val reason) {
         if (p->mem != NULL) {
             int frames[64];
             int depth = vm_walk_stack(vm, p, frames, 64);
-            crash_report_write(vm, p->pid, reason, frames, depth);
+            /* 名字表是 procs_lock 保护的，而报告在无锁段里打 ⇒ 先拷进栈缓冲，
+             * 报告只吃这个缓冲（§7-10：直接把 vm_proc_name_get 的裸指针传
+             * 出去就是 UAF + data race）。 */
+            char name[VM_PROC_NAME_MAX + 1];
+            vm_proc_name_copy(vm, p->pid, name);
+            crash_report_write(vm, p->pid, name, reason, frames, depth, 0);
         }
         /* main_crashed flag itself is set at proc_die entry above */
     }
@@ -609,6 +625,9 @@ void proc_die(VM *vm, Proc *p, Val reason) {
     pthread_mutex_lock(&vm->procs_lock);
     vm->procs[p->pid] = NULL;
     vm->procs_count--;
+    /* 名字条目的删除落在这段持锁区里（§7-10）：与清槽同一个临界区，所以
+     * 「槽还在」与「名字还在」不会分叉；长跑 lifetime 下条目被 free，不涨。 */
+    vm_proc_name_clear(vm, p->pid);
     pthread_mutex_unlock(&vm->procs_lock);
 
     /* Stop VM when no live processes remain.
@@ -737,10 +756,15 @@ void proc_oom_finish(VM *vm, Proc *p) {
     Val reason = val_symbol((uint32_t)sym);
     int frames[64];
     int depth = vm_walk_stack(vm, p, frames, 64);
-    crash_report_write(vm, p->pid, reason, frames, depth);
+    char name[VM_PROC_NAME_MAX + 1];
+    vm_proc_name_copy(vm, p->pid, name);
+    /* 'oom 报告缓冲（§5.8）：只留最近一份 ⇒ 先清掉上一次的，再让下面
+     * 两份报告（崩溃行 + 堆直方图）逐行追进来。时刻就是此刻的墙上钟。 */
+    vm_oom_report_reset(vm);
+    crash_report_write(vm, p->pid, name, reason, frames, depth, 1);
     /* 现场报告：旧 arena 还活着才有得看（下面几行就 free 了）。'oom 的
      * 「为什么」几乎总在「这个 actor 手里攥着什么」里 —— 见 gc.c。 */
-    gc_heap_report(p);
+    gc_heap_report_oom(vm, p);
 
     /* 旧 arena 的遗产：归属资源逐个释放（proc_die 原本在 DOWN 广播后做
      * 这一步，顺序前提是 DOWN 构建会移动堆对象 —— 这里旧堆直接整个
@@ -1184,7 +1208,7 @@ void vm_threads_stop(VM *vm) {
  *
  *   entry 终止后先排空 DRAIN_QUANTA 片（已投递、已入队的消息要跑完再收场）；
  *   entry 异常死亡，或 runq 排空且 entry 已终止；
- *   空转（runq 空 & 无忙 worker & wait 表空）连续 DEADLOCK_SAMPLES 拍 → fatal。
+ *   空转（runq 空 & 无忙 worker & wait 表空）连续 DEADLOCK_IDLE_MS 毫秒 → fatal。
  *
  * 停下来的 proc（recv 等不到消息）不算死锁：main 还活着就 BEAM 语义地等，
  * 不报；main 死后由 proc_die 的 main-死亡清算接管（见那里的注释）。
@@ -1236,10 +1260,21 @@ static void *worker_thread_entry(void *arg) {
  * 「全局还能再跑几片」：每 worker 一份各自数到上限就提前 N 倍收场。 */
 #define DRAIN_QUANTA 64
 
-/* 死锁判据连续成立几次才报：投递方「摘表 → 入队」两步之间有微秒级瞬态，
- * 会落进空转采样；连续 DEADLOCK_SAMPLES 次超时（2 × 100ms）都空才算，
- * 对齐旧版「连续 100 拍 × 1ms」的防误报窗口。 */
-#define DEADLOCK_SAMPLES 2
+/* 空窗要**连续**成立多少毫秒才判死锁。判据按「时长」而不是「连续采到几拍」，
+ * 因为采样者一侧压根没有 100ms 的拍子：worker 只要被 runq_enqueue 的
+ * cond_signal 叫醒、或进 rq_lock 时发现 rq_count != 0，就整个跳过
+ * cond_timedwait 直接采下一拍 —— 两拍间隔是微秒级，不是 100ms。
+ * 而「唤醒交接」本身在判据眼里就是一个真空窗：投递方把
+ * 【state 发布成 PROC_RUNNING + 摘 wait 表】做完、还没走到【入 runq】的那
+ * 一段，busy_workers/rq_count/wait_count 三个数全为 0（这段还要抢 rq_lock，
+ * 而 idle worker 每拍都要拿它，被排队/抢占就是十微秒到毫秒级）。数拍子
+ * 会把这种瞬态当成死锁报掉并 exit 1 —— 于是 test-inspect 的 driver 在
+ * case_churn 里 2–27% 假 deadlock（P3-T9b）。
+ * 改成「连续空窗 ≥ DEADLOCK_IDLE_MS」：真死锁（没人可跑、没人挂起、entry
+ * 还活着）永远满足；任何一次采到「有活可跑 / 有挂起者」都把起点清掉，
+ * 所以毫秒级的交接瞬态再也凑不满时长。数值沿用旧版 2 拍 × 100ms 的
+ * 防误报窗口。 */
+#define DEADLOCK_IDLE_MS 200
 
 /* 取 procs[] 里的 Proc（procs_lock 下的短锁读）。procs[] 是固定容量、
  * 不 realloc 的 pid 索引表（见 proc_new），但「摘除」（proc_die 置 NULL）
@@ -1288,7 +1323,7 @@ static void prof_attach_consume(VM *vm) {
 }
 
 static void worker_loop(VM *vm, int entry_pid, int ring_idx) {
-    int suspect = 0; /* 连续「空转」采样次数（判据见 DEADLOCK_SAMPLES） */
+    int64_t empty_since = -1; /* 连续「空转」采样起点（毫秒；-1 = 本拍有活，见 DEADLOCK_IDLE_MS） */
     trace_bind(vm, ring_idx);
     for (;;) {
         /* 收场已决策（别的 worker，或 proc_die 的无活进程清算）：退出。
@@ -1339,7 +1374,7 @@ static void worker_loop(VM *vm, int entry_pid, int ring_idx) {
                     runq_enqueue(vm, pid);
             }
             atomic_fetch_sub(&vm->busy_workers, 1); /* 忙窗口关 */
-            suspect = 0; /* 有活可跑：连续空转采样重新计数 */
+            empty_since = -1;                       /* 有活可跑：连续空窗计时清零 */
             /* entry 终止不立刻收场（tavm 同款）：send 已投递、receiver 已
              * 入 runq 的消息要排空再收场，否则消息往返类测试连 PASS 都来
              * 不及打。排空有界 —— 见 DRAIN_QUANTA：够数就收场，仍在 recv
@@ -1382,13 +1417,13 @@ static void worker_loop(VM *vm, int entry_pid, int ring_idx) {
         /* 收场/终止决策可能在上一拍等待期间被发布：entry 正常返回不经过
          * proc_die（op_ret 直接置 entry_done），wait 表本来就空，而 stop 要
          * 等某个 worker 空转到收场分支才置位。若在这里不复读这两个决策，
-         * 「poller 唤醒路径上 unregister→enqueue 之间的瞬态空窗」给 suspect
-         * 攒下第 1 拍，entry 死后的空表凑满第 2 拍 —— 对一个刚刚正常跑完
+         * 「poller 唤醒路径上 unregister→enqueue 之间的瞬态空窗」给空窗计时
+         * 攒下第 1 拍，entry 死后的空表把时长凑满 —— 对一个刚刚正常跑完
          * 打出 PASS 的程序报 deadlock，还顺带在 exit 前跳过 poller join
          * （#638：TSAN 把这条 finished-unjoined 线程报成 thread leak）。
          * 复读后 continue：loop 顶重读 stop，空转分支里 entry_done 走唯一
          * 收场决策点。真死锁（entry 活着、无人可跑也无人挂起、无收场决策）
-         * 两拍判据依旧成立，不受影响。 */
+         * 空窗时长判据依旧成立，不受影响。 */
         if (atomic_load(&vm->stop) || atomic_load(&vm->entry_done))
             continue;
         /* 死锁判据：没有任何可跑的（runq 空 + 没有 worker 手上有活）也没有
@@ -1396,10 +1431,15 @@ static void worker_loop(VM *vm, int entry_pid, int ring_idx) {
          * 活着就等投递；main 死后走 proc_die 的清算，不在这里报）。 */
         if (atomic_load(&vm->busy_workers) == 0 && atomic_load(&vm->rq_count) == 0 &&
             vm_wait_count(vm) == 0) {
-            if (++suspect >= DEADLOCK_SAMPLES)
+            /* 只在「本拍空」时推进起点：任何一拍看到有活/有挂起者就把
+             * 起点清掉（见 DEADLOCK_IDLE_MS）。 */
+            int64_t now = mono_now_ms();
+            if (empty_since < 0)
+                empty_since = now;
+            else if (now - empty_since >= DEADLOCK_IDLE_MS)
                 fatal("deadlock: no runnable or waiting procs");
         } else {
-            suspect = 0;
+            empty_since = -1;
         }
     }
 }

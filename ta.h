@@ -32,8 +32,11 @@
  * TA_BC_VERSION（bytecode 段），守「.tabc 图像 ↔ 装载器」的字节流格式。两者
  * 的产物由不同工具在不同时间生成（cc 编 .so，TA 编译器出 .tabc），陈旧与否
  * 也不同步，所以不共用一个计数器：加一条 opcode 会同时撞两把（指令集变了，
- * 图像编码也变了），改一个模块可见的结构体只撞这把。 */
-#define TA_ABI_VERSION 5
+ * 图像编码也变了），改一个模块可见的结构体只撞这把。
+ *
+ * 10：VM 新增 oom_report/oom_mutex（'oom 报告缓冲）；trace.c 抽出
+ * trace_sink_start / trace_groups_set / trace_status_get + TraceStatus。 */
+#define TA_ABI_VERSION 10
 
 __attribute__((weak)) int ta_abi_version(void) { return TA_ABI_VERSION; }
 
@@ -232,6 +235,65 @@ typedef struct {
 } TaFunc;
 
 typedef enum { PROC_RUNNING, PROC_WAIT_RECV, PROC_WAIT_IO, PROC_DEAD } ProcState;
+
+/* ---- actor 元数据快照（docs/inspect-design.md §5.2/§5.5）----
+ * 名字表：只存**已命名**的 actor（`vm_proc_name_set` 才建条目）。不许按 pid
+ * 索引 procs_cap —— 1M actor 时那就是 8 MB 的空指针数组，而绝大多数 actor
+ * 一辈子没有名字。名字本身是 strdup 的 C 串（≤ VM_PROC_NAME_MAX 字节）。 */
+#define VM_PROC_NAME_MAX 32
+/* `watchers` 快照的条数上限（§5.5）：Proc.watchers 无 cap，被 1000 个
+ * monitor() 看着的 actor 会让一个响应在锁内无界增长。 */
+#define VM_PROC_WATCHERS_MAX 32
+
+typedef struct {
+    int pid;
+    char *name;
+} ProcName;
+
+/* 单个 actor 的元数据快照：调用方拿到的就是一个普通 C 结构，**锁已经在
+ * VM 层取完了**（§5.1.1 的分工：lib 与服务线程不需要知道任何锁）。
+ *
+ * has_* 三态标志对应 §5.5 的「字段可读性」表：读它们有 data race 风险的
+ * 字段只在 pin 住的状态给真值，其余状态回 0（JSON 出 null、TA 出 nil）。
+ *   has_heap  → arena/heap_used/gc_trigger/gc_pending/stack_depth（WAIT_RECV/DEAD）
+ *   has_wait_fd → wait_fd（仅 WAIT_IO）
+ * 客户端看到 null 就知道「这个 actor 正在跑」，那不是一个一致的观测。 */
+typedef struct {
+    int pid;
+    char name[VM_PROC_NAME_MAX + 1]; /* 空串 = 未命名（表里没有条目） */
+    int state;                       /* ProcState；PROC_DEAD 的行是「槽还在」的死者 */
+    int claimed;                     /* (Proc.owner != 0) —— 三态原子，不是 worker 号 */
+    int mbox_count;                  /* 持 p->mbox_lock 短读（普通 int 字段） */
+    int64_t mbox_bytes;              /* 原子，随便读 */
+    int has_heap;
+    int arena;      /* = Proc.mem_size */
+    int heap_used;  /* = Proc.heap_ptr（bump top，含垃圾，不是活集） */
+    int gc_trigger; /* 触发收集的 heap_ptr 阈值 */
+    int gc_pending; /* 攒下的收集请求（与 gc_gate 共用一个字，位域） */
+    int stack_depth; /* 已发布的栈深（Val 槽数 = -Proc.sp）；帧要走栈，不在本任务 */
+    int has_wait_fd;
+    int wait_fd; /* 仅 WAIT_IO：单独持 wait_lock 读出来的 */
+    int64_t wait_deadline_ms;
+    int64_t recv_deadline_ms; /* -1 = 未武装 */
+    int watcher_count;        /* 实际拷出的条数（≤ VM_PROC_WATCHERS_MAX） */
+    int watchers_truncated;   /* 真实 watcher 数超过上限 → 1 */
+    int watchers[VM_PROC_WATCHERS_MAX];
+} ProcMeta;
+
+/* 单个 actor 的栈快照（§5.3/§5.4）。与 ProcMeta 同款：调用方拿到的是普通 C
+ * 数据，锁已经在 VM 层取完了。frames 存的是图内 fn_id、不是名字 ——
+ * fn_names/fn_names_count 只在装载期（install_frame_hooks，线程起来之前）写
+ * 一次，运行期只读，所以 vm_fn_name 不需要锁、名字解析放在出锁之后做。
+ * frames[0] = 叶帧（停住的那个函数），帧序与 vm_walk_stack 一致。 */
+#define VM_PROC_STACK_MAX 64
+typedef struct {
+    int pid;
+    int state;     /* ProcState；exact=0 时也给真值 */
+    int exact;     /* 1 = 按 §5.3 的 pin 规则站得住的真栈；0 = 没读栈 */
+    int depth;     /* frames 里的有效帧数（≤ VM_PROC_STACK_MAX；exact=0 → 0） */
+    int truncated; /* 真实栈深超过上限 ⇒ 1（depth 封在 64） */
+    int frames[VM_PROC_STACK_MAX];
+} ProcStack;
 
 /* The C-callback arena (issue #160): the bump allocator a running C module's
  * allocations land in while the GC gate is closed, so the managed heap stays
@@ -580,6 +642,13 @@ struct VM {
     int procs_count, procs_cap;
     Proc *retired; /* dead procs deferred to vm_free (proc_die list) */
 
+    /* 名字表（§5.2 / §7-10）：只存已命名 actor 的动态数组 {pid, strdup 串}。
+     * 由 procs_lock 保护 —— proc.list / proc.info / proc_die 的删条目本来就在
+     * 那个临界区里，不另立一把锁（也就不会给锁图加边）。条目在 proc_die 清槽
+     * 的同一段持锁区里删（长跑 lifetime 下不涨），vm_free 清表兜底。 */
+    ProcName *proc_names;
+    int proc_names_count, proc_names_cap;
+
     int *runq; /* ready queue (pid array, circular buffer) */
     int rq_head, rq_tail, rq_cap;
     atomic_int rq_count;
@@ -788,6 +857,17 @@ struct VM {
      * worker_loop 顶部与 trace 消费点同一位置认领消费。请求文件路径由
      * 宿主 env 给出（TA_PROF_REQ），dump 输出名前缀同源。0 = 无请求。 */
     atomic_int prof_dump_req;
+    /* 内省模块（懒 dylib）的收场钩子：serve / serve_unix 成功时装入，stop 时
+     * 自清；NULL = 未起过服务（钩子要 join 的服务线程不是 worker 池线程，
+     * 进程退出漏斗不等它）。main.c 在收尾打印前无条件调一次，vm_free 第一
+     * 句再兜一次（幂等）。 */
+    void (*inspect_stop_hook)(VM *vm);
+    /* 最近一份 'oom 报告（TA_OOM_REPORT_MAX 字节的文本 + 长度 + 截断标记 +
+     * 墙上钟；结构体在 api.c 私有）。只有 'oom 收场路径写、内省读，热路径
+     * 一次都不碰。oom_mutex 是叶锁（持它期间不取别的锁）。⚠️ vm_new 是
+     * calloc ⇒ 全零 mutex 在 macOS 上 lock 是 UB，必须显式 init。 */
+    void *oom_report;
+    pthread_mutex_t oom_mutex;
 };
 
 /* Actor primitive cfuncs (src/builtin.c); called from ta_host_init. */
@@ -884,6 +964,91 @@ void vm_close_fd(VM *vm, int fd);
  * worker 之外的上下文必须经此读 procs[]，不能裸读指针数组。 */
 Proc *vm_proc_lookup(VM *vm, int pid);
 
+/* ---- actor 元数据（§5.2）：加锁在内，调用方拿到的是普通 C 数据 ---- */
+
+/* 名字表写入（≤ VM_PROC_NAME_MAX 字节，超长截断；重复命名 = 覆盖并 free 旧串）。
+ * 返回 0 成功；-1 = 没有这个 pid（槽为空）—— 名字没有意义，静默忽略。 */
+int vm_proc_name_set(VM *vm, int pid, const char *s, int len);
+/* 删条目。**调用方必须已持 procs_lock**（proc_die 在清槽那个临界区里调）；
+ * 不存在 = no-op。 */
+void vm_proc_name_clear(VM *vm, int pid);
+/* 把名字拷进调用方的栈缓冲（容量 VM_PROC_NAME_MAX + 1）；无名字 → 空串。
+ * 崩溃报告路径用它：名字表里的裸指针**只在持 procs_lock 的临界区内有效**
+ * （表会 realloc、条目会被别的线程 free），拿出去打印就是 UAF。 */
+void vm_proc_name_copy(VM *vm, int pid, char *out);
+
+/* 槽位分页枚举：offset/limit 都是**槽下标**语义，不是行序号。一次调用只扫
+ * 一批（≤ VM_PROC_SCAN_BATCH(=64) 个槽、单临界区），把非空槽的 pid 拷出去
+ * （拷 pid 不拷 Proc*：出锁之后 Proc 指针就可能被清槽并 free）。out_pids 至少
+ * max 个元素。
+ * out_next = 下一条要扫的槽下标；扫到底回 -1（对应 JSON 的 next_offset:null）。
+ * 返回写进 out_pids 的 pid 个数（槽非 NULL 就列，state 可以是 dead）；少于
+ * max 而 out_next >= 0 是正常的（这一批没那么多非空槽），调用方接着翻。 */
+#define VM_PROC_SCAN_BATCH 64
+int vm_proc_scan(VM *vm, int offset, int max, int *out_pids, int *out_next);
+
+/* 单个 actor 的元数据快照（字段可读性照 §5.5 的表，越权字段置 has_* = 0）。
+ * 返回 1 = 有值，0 = 槽为空（从来没有 / 已清槽）。 */
+int vm_proc_meta(VM *vm, int pid, ProcMeta *out);
+
+/* 单个 actor 的栈快照：pin 规则严格照 §5.3 那张表 ——
+ *   WAIT_RECV：持 procs_lock 核槽 == p → 取 p->mbox_lock → 复核 state → 走栈；
+ *   DEAD（槽还在）：持 procs_lock 核槽 == p → 直接走栈（不拿 mbox_lock）；
+ *   WAIT_IO / RUNNING：不读栈（exact=0、depth=0，state 给真值）。
+ * 锁只按既有边 procs_lock → mbox_lock 取，不碰 wait_lock；一次只走一个 proc。
+ * 返回 1 = 槽里有 actor，0 = 槽为空（与 vm_proc_meta 同口径）。 */
+int vm_proc_stack(VM *vm, int pid, ProcStack *out);
+
+/* 单个 actor 的堆直方图快照（§5.3 的「读 arena 的那几个命令走同一套 pin」）：
+ *
+ * 两个数据结构是 gc.c 那个纯读 walker 的进出参数（§5.2），放在这里是因为
+ * 快照结构直接用它们。
+ *   HeapBucket：下标 = HeapHeader->type - 1（HEAP_PAIR..HEAP_TUPLE）
+ *   HeapTop   ：最大的那几个对象；preview 是正文前缀（只留可打印 ASCII，
+ *               长度已 clamp 到对象自己的正文长度 —— 与崩溃报告同口径）
+ * 只有 pin 得住的状态（WAIT_RECV / DEAD）才走堆 —— 判据、锁、临界区与
+ * vm_proc_stack 逐个相同（同一把 procs_lock，WAIT_RECV 再取 mbox_lock 复核，
+ * DEAD 不拿 mbox_lock），所以「什么时候能读 p->mem」只有一份判断。
+ * 预算（对象数 / 字节）任一到就停 ⇒ truncated=1：看一眼堆不许把别人的
+ * mbox_lock 攒几百毫秒（§5.4 的锁粒度纪律）。 */
+typedef struct {
+    int objs;
+    int bytes;
+} HeapBucket;
+#define HEAP_PREVIEW_MAX 44 /* 预览前缀上限（与 heap_preview 同口径） */
+typedef struct {
+    int type, size, off;
+    char preview[HEAP_PREVIEW_MAX + 1];
+} HeapTop;
+
+#define VM_PROC_HEAP_TOP_MAX 32
+typedef struct {
+    int pid;
+    int state;     /* ProcState；exact=0 时也给真值 */
+    int exact;     /* 1 = 按 §5.3 pin 住、走完了堆；0 = 没走堆（桶与 top 全 0） */
+    int truncated; /* 撞预算 / walker 在脏对象上停住 ⇒ 1 */
+    int top_count; /* top 里的有效条数（≤ VM_PROC_HEAP_TOP_MAX） */
+    HeapBucket by_type[HEAP_TUPLE];
+    HeapTop top[VM_PROC_HEAP_TOP_MAX];
+} ProcHeap;
+int vm_proc_heap(VM *vm, int pid, ProcHeap *out);
+
+/* 进程级计数快照（§5.5 的 vm.stats 里「一个数说清」的那几项）。
+ * procs_count 是普通 int（两个写者都在 procs_lock 下），所以在 VM 层那把锁
+ * 里读出来；procs_cap / nworkers 建完不变；其余是原子。
+ * mbox_bytes_total 不在本结构：它没有 VM 级字段，要扫全表累加
+ * （与 heap.stats 同一趟），累加函数在库层。 */
+typedef struct {
+    int active_procs;
+    int procs_count;
+    int procs_cap;
+    int busy_workers;
+    int nworkers;
+    int rq_count;
+    int wait_count;
+} VmStats;
+void vm_stats(VM *vm, VmStats *out);
+
 /* scheduler API — process lifecycle, mailbox, run queue (scheduler.c) */
 void runq_enqueue(VM *vm, int pid);
 int runq_trydequeue(VM *vm);
@@ -968,6 +1133,46 @@ void trace_park(int pid);
 int64_t trace_now(void);
 void trace_run_end(int pid, int64_t t0);
 void trace_gc(int pid, int live, int64_t t0);
+
+/* trace 组位图（A/B 两个 bit；trace.c 的 selector 词表与内省共用这一份，
+ * 不另造短名）。"all" 展开成两位都置。 */
+enum { TRACE_GROUP_SCHED = 1, TRACE_GROUP_GC = 2, TRACE_GROUP_ALL = 3 };
+
+/* 组名词表（trace.c 是唯一持有者）：1 = 认得（*mask 填位），0 = 不认得。
+ * cfunc 那边把「不认得」当「业务事件名」放过去（C 层对业务词汇无知），而
+ * 调试协议不能静默接受没生效的名字 ⇒ 内省侧靠这个函数把 trace.groups 的
+ * 未知名挡成 -32602。 */
+int trace_group_lookup(const char *name, unsigned *mask);
+
+/* 下面的入口是既有 TA cfunc（trace.set_sink / enable / disable / set）的
+ * 肉身：cfunc 要 Proc + 堆上的 HeapString，而内省服务线程两样都没有，
+ * 所以薄入口只吃 C 字符串与位掩码（§5.2）。
+ *
+ * trace_sink_start 返回码：0 = 建好；-1 = 参数/环境不行；-2 = 已经有 sink
+ * —— 一进程一次，协议层对「已有 sink」与「其它」的回包不同（-32000 与
+ * -32602），所以两者必须分得开。 */
+#define TRACE_SINK_OK 0
+#define TRACE_SINK_ERR -1
+#define TRACE_SINK_EXISTS -2
+int trace_sink_start(VM *vm, const char *dir, int count, int64_t size);
+/* 拨组：on!=0 → fetch_or，on==0 → fetch_and；没有 sink 返回 -1。
+ * 位操作是原子的 ⇒ 任何线程可调，不需要投递到 worker（§5.6）。 */
+int trace_groups_set(VM *vm, unsigned mask, int on);
+
+#define TA_TRACE_DIR_MAX 256
+/* 只读快照：sink_dir / 当前开着的组位图 / dropped / 当前文件字节。
+ * 返回 1 = 有 sink（out 已填），0 = 没有 sink（out 不动）。
+ * 读 vm->trace_sink 的安全性：它是启动后不变的指针，唯一写者就是调
+ * trace.set 的那条线程（P0 里就是服务线程自己），而 sink 的寿命到
+ * vm_free 的 trace_free —— 那时的服务线程已经由收场钩子 join 掉了
+ * （§5.6 收场三条路径）。并发建两个 sink 的既有窗口见 §5.6 Tier 2。 */
+typedef struct {
+    char dir[TA_TRACE_DIR_MAX]; /* 超长目录名截断 */
+    unsigned groups;
+    uint64_t dropped;
+    uint64_t bytes;
+} TraceStatus;
+int trace_status_get(VM *vm, TraceStatus *out);
 void vm_register_trace_module(VM *vm); /* static host module "trace" */
 
 /* debug */
@@ -1154,6 +1359,34 @@ void gc_collect_converge(Proc *p, Val *extra_root);
  * 只给「arena 静止且完整」的现场调（proc_oom_finish / ta_arena_fatal），
  * 见 docs/oom-isolation-design.md。 */
 void gc_heap_report(Proc *p);
+/* 同上，但同一份字节也追进 vm->oom_report 缓冲（'oom 隔离收场的写入点）。
+ * 两条路子分开是因为 stderr 那份还有别的调用者（ta_inline.h 的
+ * ta_arena_fatal，仓里改不了）：stderr 的字节必须逐字节不变，所以只能多
+ * 一个入口，不能改 gc_heap_report 的签名。 */
+void gc_heap_report_oom(VM *vm, Proc *p);
+
+/* 'oom 报告缓冲（§5.8）：只留最近一份，最多 TA_OOM_REPORT_MAX 字节。
+ * 写点是 proc_oom_finish（reset 一次 + 每段文本 append 一次），读点是
+ * 内省模块。文本按整行存：容量不够时只收得下完整行，绝不截在半行里。 */
+#define TA_OOM_REPORT_MAX 8192
+void vm_oom_report_reset(VM *vm); /* 清空 + 记墙上钟（CLOCK_REALTIME） */
+void vm_oom_report_append(VM *vm, const char *text, int len);
+/* 返回写进 out 的字节数（≤ cap）；0 = 还没有过 'oom。ts_ms/truncated 写
+ * 向两个出参（可为 NULL）。 */
+int vm_oom_report_read(VM *vm, char *out, int cap, int64_t *ts_ms, int *truncated);
+
+/* 上面那份报告里的 walker：**纯读、不分配、不持锁**（锁由调用者拿 —— 它是
+ * VM 层快照函数的内部件，不直接给 C 模块用）。arena 里是完整对象还是半成品
+ * 取决于调用点，所以遇到 type 越界 / off+sz 越过 heap_ptr 就 break 并置
+ * *out_truncated（不能报错，也不能当作「堆已经乱了」，§7-14）。
+ * 预算（max_objs / max_bytes，<=0 = 不限）任一到就停并置 truncated。
+ * out：直方图（下标 = type - 1）；top：top_n 个最大的对象，由本函数清零，
+ * 返回写进 top 的条数（0..top_n）。 */
+int heap_walk_hist(const Proc *p, HeapBucket *out, int top_n, HeapTop *top, int max_objs,
+                   int max_bytes, int *out_truncated);
+/* 六个堆类型名（pair/clos/string/bytes/resource/tuple，未知 → "?"）。一个来源：
+ * 崩溃报告与 by_type 的 type 字段都读它，不另造短名。 */
+const char *heap_type_name(int type);
 
 /* 一次「进不去的拷贝」的现场：拷贝要进 arena 却失败了，那棵树还在父堆 /
  * off-heap 分片里（arena 是空的，gc_heap_report 一无所获），而「是谁要的」

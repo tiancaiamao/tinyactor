@@ -1,0 +1,75 @@
+// inspect 模块：运行时内省服务的 TA 侧声明（lib/inspect.c 是懒 dylib 实现）。
+//
+// 入口：
+//   serve_unix(path) -> 0 | -1   同步建好监听 socket（unlink/bind/listen），
+//                                服务线程只做 accept（Unix socket）；
+//                                sun_path 超长、或已有服务 → -1 且不留痕迹
+//   serve(fd)        -> 0 | -1   接管一条已连接的 fd（改回阻塞；已有服务 → -1）
+//   stop()           -> 0        停服务线程、join、关 fd、删 socket、清 VM 钩子（幂等）
+//
+// serve / serve_unix 返回后服务线程独立运行（不是调度器池线程，不碰 Proc）；
+// 协议是 JSON-RPC 2.0 一行一条，第一个命令惯例是 `describe`（协议握手 +
+// 自描述方法表），错误码与拒绝语义见 docs/inspect-design.md §5.5。
+//
+// 装载路径：`import "tinyactor:lib/inspect"` 是普通声明文件 import；首次
+// inspect.* 引用时宿主按模块名懒 dlopen dylib（同 timer / net）。
+external fn inspect.serve(fd : Int) -> Int
+external fn inspect.serve_unix(path : String) -> Int
+external fn inspect.stop() -> Int
+
+// —— actor 元数据的原语（JSON 的 proc.list / proc.info 是同一批 VM 快照
+// 函数的另外一张脸；两边字段一一对应，见 lib/inspect.c）。
+//
+//   name(pid, s)   -> 0 | -1   给 actor 起名：s 截到 32 B、重复命名覆盖、
+//                              无此 pid（槽为空）→ -1
+//   procs(off, lim) -> List(Int)  槽下标分页枚举 pid；lim 夹进 1..1000
+//                              （必须带页：全量 cons 出来会把调用者打成 'oom）
+//   proc_info(pid) -> a        单个 actor 的元数据 alist；无此 pid → nil
+//   proc_stack(pid) -> a       单个 actor 的调用栈 alist：exact / depth /
+//                              truncated / state / frames（List(String)，叶在前，
+//                              ≤64 帧）；无此 pid → nil。只有 pin 得住的状态
+//                              （wait_recv / dead）exact 为 true，其余 exact:false
+//                              且 frames 是 nil（设计 §5.3 的表，不是错误）
+//
+// pid 是 Int（不是 Pid）：本模块是调试面，只吃裸下标。要拿到 pid，用
+// procs；要自己的 pid，spawn 时自己记。
+external fn inspect.name(pid : Int, s : String) -> Int
+external fn inspect.procs(offset : Int, limit : Int) -> a
+external fn inspect.proc_info(pid : Int) -> a
+external fn inspect.proc_stack(pid : Int) -> a
+
+// —— 内存账与堆直方图（JSON 的 vm.stats / heap.stats / heap.objects 同源）。
+//
+//   stats()              -> a   vm.stats 的 alist：active_procs / procs_count /
+//                               procs_cap / busy_workers / nworkers / rq_count /
+//                               wait_count / mbox_bytes_total（best-effort 快照，
+//                               mbox_bytes_total 与 heap_stats 同一个累加函数）
+//   heap_stats()         -> a   heap.stats 的 alist：peak_rss_bytes / arena_sum /
+//                               heap_used_sum / mbox_bytes_total /
+//                               actors_measured / actors_total / top（榜单默认 10
+//                               行；arena / heap_used 只在 pin 得住的 actor 上有
+//                               值，其余 nil，且不计进 arena_sum）
+//   heap_objects(pid, top) -> a 单个 actor 的堆直方图 alist：exact / truncated /
+//                               total_objs / total_bytes / by_type（只列 objs>0
+//                               的类型）/ top（最大的对象，默认 8 条、夹到
+//                               1..32 条）；无此 pid
+//                               → nil。只有 pin 得住的状态（wait_recv / dead）
+//                               exact 为 true，其余 exact:false + 空表
+//
+// 这批原语都是纯读：不触发 GC、不报 live（字段是 heap_used：「堆自上次 GC 起
+// 用掉多少字节」，不是存活集）。
+external fn inspect.stats() -> a
+external fn inspect.heap_stats() -> a
+external fn inspect.heap_objects(pid : Int, top : Int) -> a
+
+// —— 最近一份 `'oom` 报告（JSON 的 oom.last 同源）。
+//
+//   oom_last() -> a    alist：truncated（Bool）/ ts_ms（Int 或 nil，墙上钟毫秒）/
+//                      report（String 或 nil）。report 是**多行**原文（崩溃行 +
+//                      堆直方图），nil 表示这个进程还没发生过 `'oom`（与 JSON 侧
+//                      {report:null} 同义）—— alist 本身总是在，不要拿它判空。
+//                      只留最近一份；超过 8 KiB 按整行截，此时 truncated 为真。
+//
+// 写入点是 `'oom` 的隔离收场（stderr 那份报告的同一份字节），所以写它的人已经
+// 死了；这里只是把那份文本捞回来。
+external fn inspect.oom_last() -> a

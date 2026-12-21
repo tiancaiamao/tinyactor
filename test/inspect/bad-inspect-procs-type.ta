@@ -1,0 +1,7 @@
+// 负例：procs(offset, limit) 两个参数都必须是 Int；传 String 必须在编译期被拒绝。
+import "tinyactor:lib/inspect"
+
+fn main() {
+  let _ = inspect.procs("0", 10)
+  0
+}

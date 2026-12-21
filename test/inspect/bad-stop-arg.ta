@@ -1,0 +1,7 @@
+// 负例：stop() 不吃参数；传 1 必须被编译器拒绝，不能等到运行期才失败。
+import "tinyactor:lib/inspect"
+
+fn main() {
+  inspect.stop(1)
+  0
+}

@@ -3,6 +3,7 @@
  */
 
 #include "ta.h"
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -261,16 +262,16 @@ static int gc_collect_internal(Proc *p, int extra_room, Val *extra_root) {
  * 「攥着什么」线性扫一遍 fromspace 就是全量答案（比采样准），不需要每对象
  * 一份分配点标签。真缺口是崩溃报告答不了这个。
  *
- * 只读、不分配（崩溃现场不能再分配）：栈上数组 + fprintf。
+ * 只读、不分配（崩溃现场不能再分配）：栈上数组 + 一次格式化到栈缓冲。
  * 步进纪律同 resource_release_space / gc_scan_tospace（8 对齐，尺寸唯一
  * 来源 gc_obj_size）。任何一步看着不对就停 —— 诊断路径不能自己变成事故
  * （读越界，或死循环）。
  * ================================================================ */
 
-#define HEAP_REPORT_TOP 5      /* 单独列出来的最大对象个数 */
-#define HEAP_REPORT_PREVIEW 44 /* 最大对象可读正文的前缀长度 */
+#define HEAP_REPORT_TOP 5                    /* 单独列出来的最大对象个数 */
+#define HEAP_REPORT_PREVIEW HEAP_PREVIEW_MAX /* 最大对象可读正文的前缀长度 */
 
-static const char *heap_type_name(int type) {
+const char *heap_type_name(int type) {
     switch (type) {
     case HEAP_PAIR:
         return "pair";
@@ -307,44 +308,140 @@ static void heap_preview(char *out, const char *data, int len) {
     out[n] = '\0';
 }
 
-void gc_heap_report(Proc *p) {
-    /* 直方图下标 = HeapHeader->type - 1（HEAP_PAIR..HEAP_TUPLE） */
-    int bytes[HEAP_TUPLE] = {0}, objs[HEAP_TUPLE] = {0};
-    int top_sz[HEAP_REPORT_TOP] = {0}, top_off[HEAP_REPORT_TOP] = {0};
-    int total_bytes = 0, total_objs = 0;
-    int off = 0;
+/* 正文可读长度：clamp 到对象自己的尺寸。半截对象 / 没写完的 header 会让 len
+ * 大于本体 —— 那正是「按 len 读就越界」的那一刀。有效堆上 sz - 头 ≥ len
+ * （string 还多一个 NUL），所以对合法堆这是恒等变换。 */
+static int heap_body_len(const HeapHeader *h, int sz) {
+    int hdr, len;
+    if (h->type == HEAP_STRING) {
+        hdr = (int)sizeof(HeapString);
+        len = ((const HeapString *)h)->len;
+    } else {
+        hdr = (int)sizeof(HeapBytes);
+        len = ((const HeapBytes *)h)->len;
+    }
+    int room = sz - hdr;
+    if (room < 0)
+        room = 0;
+    if (len < 0)
+        len = 0;
+    return len < room ? len : room;
+}
 
+/* 一个对象的正文前缀（只有 string / bytes 有正文，其它类型空串）。 */
+static void heap_obj_preview(const HeapHeader *h, int sz, char *out) {
+    out[0] = '\0';
+    if (h->type == HEAP_STRING)
+        heap_preview(out, ((const HeapString *)h)->data, heap_body_len(h, sz));
+    else if (h->type == HEAP_BYTES)
+        heap_preview(out, (const char *)((const HeapBytes *)h)->data, heap_body_len(h, sz));
+}
+
+int heap_walk_hist(const Proc *p, HeapBucket *out, int top_n, HeapTop *top, int max_objs,
+                   int max_bytes, int *out_truncated) {
+    int off = 0, total_objs = 0, total_bytes = 0;
+
+    *out_truncated = 0;
+    memset(out, 0, sizeof(HeapBucket) * HEAP_TUPLE);
+    if (top_n > 0)
+        memset(top, 0, sizeof(HeapTop) * (size_t)top_n);
     if (p->mem == NULL || p->heap_ptr <= 0)
-        return;
+        return 0;
+
     while (off < p->heap_ptr) {
-        HeapHeader *h = (HeapHeader *)(p->mem + off);
-        if (h->type < HEAP_PAIR || h->type > HEAP_TUPLE)
-            break; /* 不是完整对象（堆已乱）：停，报已数到的部分 */
-        int sz = gc_obj_size(h);
-        if (sz <= 0 || off + sz > p->heap_ptr)
+        /* 步数预算（§5.8）：调用者可能正拿着别人的 mbox_lock，一眼堆的代价
+         * 必须有上界。撞了预算就停，报的是「扫到的那一段」，不是错误。 */
+        if ((max_objs > 0 && total_objs >= max_objs) ||
+            (max_bytes > 0 && total_bytes >= max_bytes)) {
+            *out_truncated = 1;
             break;
+        }
+        HeapHeader *h = (HeapHeader *)(p->mem + off);
+        if (h->type < HEAP_PAIR || h->type > HEAP_TUPLE) {
+            *out_truncated = 1;
+            break; /* 不是完整对象（堆已乱）：停，报已数到的部分 */
+        }
+        int sz = gc_obj_size(h);
+        if (sz <= 0 || off + sz > p->heap_ptr) {
+            *out_truncated = 1;
+            break;
+        }
         int k = h->type - 1;
-        bytes[k] += sz;
-        objs[k]++;
+        out[k].bytes += sz;
+        out[k].objs++;
         total_bytes += sz;
         total_objs++;
-        if (sz > top_sz[HEAP_REPORT_TOP - 1]) { /* 插入 top-N（降序） */
-            int i = HEAP_REPORT_TOP - 1;
-            while (i > 0 && top_sz[i - 1] < sz) {
-                top_sz[i] = top_sz[i - 1];
-                top_off[i] = top_off[i - 1];
+        if (top_n > 0 && sz > top[top_n - 1].size) { /* 插入 top-N（降序） */
+            int i = top_n - 1;
+            while (i > 0 && top[i - 1].size < sz) {
+                top[i] = top[i - 1];
                 i--;
             }
-            top_sz[i] = sz;
-            top_off[i] = off;
+            top[i].size = sz;
+            top[i].off = off;
+            top[i].type = h->type;
+            heap_obj_preview(h, sz, top[i].preview);
         }
         off += sz;
     }
 
+    /* 有效条目是 top[] 的前缀（插入时始终从第 0 格往下填）。 */
+    int n = 0;
+    if (top_n > 0)
+        while (n < top_n && top[n].size > 0)
+            n++;
+    return n;
+}
+
+/* 一行报告既到 stderr、又在 vm != NULL 时追进 'oom 报告缓冲（§5.8）。
+ * 用 vsnprintf + fwrite 而不是 fprintf + 另一份副本：stderr 上的字节必须与
+ * 改之前逐字节相同，一次格式化两处是最不容易走形的做法。行长上限远大于
+ * 实际（最长那行是 largest + 44 B 预览 ≈ 80 B）。 */
+static void heap_report_line(VM *vm, const char *fmt, ...) {
+    char line[512];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    if (n <= 0)
+        return;
+    if (n >= (int)sizeof line)
+        n = (int)sizeof line - 1;
+    fwrite(line, 1, (size_t)n, stderr);
+    if (vm)
+        vm_oom_report_append(vm, line, n);
+}
+
+/* vm == NULL 就是原来的 gc_heap_report（只打 stderr）；非 NULL 时同一份字节
+ * 也进 vm->oom_report（'oom 隔离收场的写入点）。 */
+static void heap_report_emit(VM *vm, Proc *p) {
+    HeapBucket hist[HEAP_TUPLE];
+    HeapTop top[HEAP_REPORT_TOP];
+    int truncated = 0;
+
+    /* 空 arena 一行都不打（下面那行头是「有东西」的报告的头）。 */
+    if (p->mem == NULL || p->heap_ptr <= 0)
+        return;
+    int ntop = heap_walk_hist(p, hist, HEAP_REPORT_TOP, top, 0, 0, &truncated);
+    /* 脏堆（只数到一半）不加新行：这份 stderr 的字节是 crash/oom 套件在
+     * 断言的东西，truncated 只用来说明「数到哪儿为止」，报告照旧打。 */
+    (void)truncated;
+
+    /* 直方图下标 = HeapHeader->type - 1（HEAP_PAIR..HEAP_TUPLE）；拷一份是因为
+     * 下面按类型打印时会就地抹掉已报的桶。 */
+    int bytes[HEAP_TUPLE], objs[HEAP_TUPLE];
+    int total_bytes = 0, total_objs = 0;
+    for (int i = 0; i < HEAP_TUPLE; i++) {
+        bytes[i] = hist[i].bytes;
+        objs[i] = hist[i].objs;
+        total_bytes += bytes[i];
+        total_objs += objs[i];
+    }
+
     char size[16];
     heap_size_str(size, total_bytes);
-    fprintf(stderr, "tavm:   arena walk: %s in %d objects (heap since the last GC):\n", size,
-            total_objs);
+    heap_report_line(vm, "tavm:   arena walk: %s in %d objects (heap since the last GC):\n", size,
+                     total_objs);
     /* 按字节降序，每种类型一行（选择排序足够，6 种） */
     for (int row = 0; row < HEAP_TUPLE; row++) {
         int pick = -1;
@@ -354,28 +451,26 @@ void gc_heap_report(Proc *p) {
         if (pick < 0)
             break;
         heap_size_str(size, bytes[pick]);
-        fprintf(stderr, "tavm:     %-8s %10s %8d objs  avg %d B\n", heap_type_name(pick + 1), size,
-                objs[pick], bytes[pick] / objs[pick]);
+        heap_report_line(vm, "tavm:     %-8s %10s %8d objs  avg %d B\n", heap_type_name(pick + 1),
+                         size, objs[pick], bytes[pick] / objs[pick]);
         bytes[pick] = 0; /* 已报，抹掉让下一轮选下一个 */
     }
     /* 最大的几个对象：尺寸 + 类型 + 正文开头 —— 「a big string」与「那 24KB
      * 的工具输出 JSON」之间的差别就是这一行的全部价值。 */
-    for (int i = 0, prev_sz = -1; i < HEAP_REPORT_TOP && top_sz[i] > 0; i++) {
-        if (top_sz[i] == prev_sz)
+    for (int i = 0, prev_sz = -1; i < ntop; i++) {
+        if (top[i].size == prev_sz)
             continue; /* 同尺寸重复：一条就够（2722 个 24 B 的 pair 不是 5 条信息） */
-        prev_sz = top_sz[i];
-        HeapHeader *h = (HeapHeader *)(p->mem + top_off[i]);
-        char preview[HEAP_REPORT_PREVIEW + 1];
-        preview[0] = '\0';
-        if (h->type == HEAP_STRING)
-            heap_preview(preview, ((HeapString *)h)->data, ((HeapString *)h)->len);
-        else if (h->type == HEAP_BYTES)
-            heap_preview(preview, (const char *)((HeapBytes *)h)->data, ((HeapBytes *)h)->len);
-        fprintf(stderr, "tavm:     largest: %-8s %7d B%s%s%s\n", heap_type_name(h->type), top_sz[i],
-                preview[0] ? " \"" : "", preview, preview[0] ? "\"" : "");
+        prev_sz = top[i].size;
+        heap_report_line(vm, "tavm:     largest: %-8s %7d B%s%s%s\n", heap_type_name(top[i].type),
+                         top[i].size, top[i].preview[0] ? " \"" : "", top[i].preview,
+                         top[i].preview[0] ? "\"" : "");
     }
     fflush(stderr);
 }
+
+void gc_heap_report(Proc *p) { heap_report_emit(NULL, p); }
+
+void gc_heap_report_oom(VM *vm, Proc *p) { heap_report_emit(vm, p); }
 
 /* 「一次进不去的大拷贝」现场：死者是空 arena 的 actor，gc_heap_report 走
  * 不出任何东西，而那棵树还在父堆 / off-heap 分片里（拷贝成功才进 arena）。
