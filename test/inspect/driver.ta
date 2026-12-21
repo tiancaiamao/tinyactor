@@ -2903,6 +2903,11 @@ fn case_meta_canon(base) {
   match start("meta", base <> "-mc") {
     Fixture(p, out, sock, ready) -> {
       let c = connect_retry(sock, 500)
+      // 第一拍就是 proc.info(0)：meta 的 main 打完 READY 还要走到 command_loop
+      // 的阻塞 read 才挂进 WAIT_IO，这中间 proc.info(0) 的 state 可能还是
+      // running，链式哈希从第一拍就错开（CI coverage 实发 bad-step=1）。带上限
+      // 等到 main 停稳再采数，金标准不变（钉值那轮 main 本来就是 wait_io）。
+      settle_main_io(c, 100)
       let dbg = env_or("TA_CANON_DEBUG") != ""
       let dbgdir = if dbg { trace_dir(base, "mc-dbg") } else { "" }
       let r1 = ask_info(c, 1, 0)
