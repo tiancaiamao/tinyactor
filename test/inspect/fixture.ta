@@ -35,6 +35,14 @@
 // P2-T5 的 profiler 场景：
 //   prof <sock>   命令环 `spin <ms>` / `alloc <n>` / `stop`（运行期 prof.start
 //                 武装起来之后的两种采样现场）；打 `READY`
+//
+// P3-T7c 的客户端验收现场（§5.9 例 5 / §6-25 / §6-27）：
+//   leak <sock>   两个 actor 持续收消息（喂消息的泵 4 条 / 2 ms）：一个每轮
+//                 append 进列表（活集涨）、一个每轮丢（活集不动）；打
+//                 `READY <growpid> <droppid>`
+//   allocbig <sock> 命令环 `big <n>`（每轮 1 MiB、共 n MiB）/ `small <n>`
+//                 （每轮 4 KiB 就丢、n 轮）/ `stop`；打 `READY`
+
 
 import "tinyactor:lib/file"
 import "tinyactor:lib/inspect"
@@ -971,11 +979,30 @@ fn last_pid(ps, acc) {
 
 // 场景 14：运行时拨 trace。服务先起（driver 才能 trace.set），之后从 stdin
 // 收 `spawn` 才造事件 —— trace 打开之后才动起来的现场。
+// `spawn_parked` 造完就再无事件，用来验「最后一批的尾巴」；`stream <ms>`
+// 则持续到 deadline（比观察窗长）都在造事件，用来验长 burst 的门宽。
+// 低频（200 ms 一批）是故意的：2 s 观察窗内攒下的字节远小于 stdio 缓冲，
+// 不能让缓冲写满的自动 flush 替时间门交卷。
+fn trace_stream_until(deadline) {
+  if time.monotonic_ms() >= deadline {
+    0
+  } else {
+    spawn_parked(1)
+    let _ = time.sleep(200)
+    trace_stream_until(deadline)
+  }
+}
+
 fn trace_cmd_loop() {
   let cmd = str.trim(read_line(""))
   if cmd == "spawn" {
     spawn_parked(6)
     print("SPAWNED")
+    trace_cmd_loop()
+  } else if str.index_of(cmd, "stream ") == 0 {
+    let ms = str.to_int(str.substr(cmd, 7, str.length(cmd) - 7))
+    let _ = spawn(fn { trace_stream_until(time.monotonic_ms() + ms) })
+    print("STREAMING " <> str.from_int(ms))
     trace_cmd_loop()
   } else if cmd == "stop" {
     let r = inspect.stop()
@@ -1074,6 +1101,231 @@ fn run_oomprims() {
   0
 }
 
+// ---------------- P3-T7b 补缺夹具模式（§6 场景 2/15/18/20 的现场） ----------------
+
+// 场景 2 的第二个 parked actor：recv_after(60s) 挂上去 → recv_deadline_ms 被武装
+// （ta.h:383-388）。60s 远大于驱动那趟的寿命，所以查询时它一直停在 WAIT_RECV。
+fn recv_after_forever() {
+  let _ = recv_after(60000)
+  recv_after_forever()
+}
+
+// 打 `READY`，名字与槽位由驱动按 name 找（不赌 spawn 顺序）。
+fn run_deadline(sock) {
+  let _r1 = spawn(fn { drain_forever() })
+  let _r2 = spawn(fn { recv_after_forever() })
+  let ps = inspect.procs(0, 20)
+  let _ = inspect.name(pid_at(ps, 1), "drecv")
+  let _ = inspect.name(pid_at(ps, 2), "ddl")
+  let _ = inspect.serve_unix(sock)
+  print("READY")
+}
+
+// 场景 15：`fds` 命令把本进程的 /dev/fd 条目数打回给驱动（fd 泄漏的唯一可观测量
+// —— 服务线程在子进程里，驱动数不到它的 fd）。`list_dir` 自己那个目录句柄两次
+// 采样都在，差值里自然消掉。
+fn fds_cmd_loop() {
+  let cmd = str.trim(read_line(""))
+  if cmd == "stop" {
+    let r = inspect.stop()
+    print("STOPPED " <> str.from_int(r))
+  } else if cmd == "fds" {
+    print("FDS " <> str.from_int(list.length(file.list_dir("/dev/fd"))))
+    fds_cmd_loop()
+  } else if cmd == "exit" || cmd == "" {
+    0
+  } else {
+    fds_cmd_loop()
+  }
+}
+
+fn run_fdcount(sock) {
+  let _ = inspect.serve_unix(sock)
+  print("READY")
+}
+
+// 场景 18 的 `_exit` 漏斗：`exit` 命令走 os.exit（worker 线程里 exit()，绕过
+// inspect.stop 与 vm_run 的收场），退出码 7 必须原样带到进程外。
+fn hardexit_cmd_loop() {
+  let cmd = str.trim(read_line(""))
+  if cmd == "stop" {
+    let r = inspect.stop()
+    print("STOPPED " <> str.from_int(r))
+  } else if cmd == "exit" {
+    os.exit(7)
+  } else if cmd == "" {
+    0
+  } else {
+    hardexit_cmd_loop()
+  }
+}
+
+fn run_hardexit(sock) {
+  let _ = inspect.serve_unix(sock)
+  print("READY")
+}
+
+// 场景 20：spawn-die 洪水。每轮 16 个「起来就返回」的 actor + 2 ms 让它们死透，
+// 这样 10 秒压测里 pid 消耗 ≤ 8 万（MAX_PROCS 1M 的天花板远够，不会撞 procs[]
+// 上限 abort），而任何时刻表里都有十几个刚起来 / 正在死的槽给 proc.stack 抓。
+fn die_done() { 0 }
+
+fn rapid_burst(n) {
+  if n <= 0 {
+    0
+  } else {
+    let _ = spawn(fn { die_done() })
+    rapid_burst(n - 1)
+  }
+}
+
+fn rapid_spawner(n) {
+  if n <= 0 {
+    0
+  } else {
+    rapid_burst(16)
+    let _ = time.sleep(2)
+    rapid_spawner(n - 1)
+  }
+}
+
+fn run_rapid(sock) {
+  let _ = inspect.serve_unix(sock)
+  let _ = spawn(fn { rapid_spawner(20000) })
+  print("READY")
+}
+
+// ---------------- P3-T7c：leak 差分现场（§6-25）+ alloc 采样现场（§6-27）----
+
+// 每轮 recv 后把消息 append 进列表：活集一路涨（§6-25 的「漏」那一半）。
+fn leak_grow(acc) {
+  match recv() {
+    m -> leak_grow(cons(m, acc))
+  }
+}
+
+// 每轮 recv 后丢掉消息：活集不动（§6-25 的另一半）。
+fn leak_drop() {
+  match recv() {
+    _ -> leak_drop()
+  }
+}
+
+// 喂消息的泵：一轮给两个 actor 各 4 条、隔 2 ms ⇒ 2000 条/秒。有界（n 轮），
+// 免得跨用例一直攒到 'oom。喂多少由驱动在差分窗口前一条命令决定。
+fn leak_pump(target, n) {
+  if n <= 0 {
+    0
+  } else {
+    let _ = send(target, n)
+    leak_pump(target, n - 1)
+  }
+}
+
+fn leak_feed(grower, dropper, n) {
+  if n <= 0 {
+    0
+  } else {
+    let _ = leak_pump(grower, 4)
+    let _ = leak_pump(dropper, 4)
+    let _ = time.sleep(2)
+    leak_feed(grower, dropper, n - 1)
+  }
+}
+
+// 命令环：`feed <n>` 起一个泵喂 n 轮（n × 2 ms），`stop` 收场。
+fn leak_loop(grower, dropper) {
+  let cmd = str.trim(read_line(""))
+  if cmd == "stop" {
+    let r = inspect.stop()
+    print("STOPPED " <> str.from_int(r))
+  } else if str.index_of(cmd, "feed ") == 0 {
+    let n = str.to_int(str.substr(cmd, 5, str.length(cmd) - 5))
+    let _ = spawn(fn { 1 + leak_feed(grower, dropper, n) })
+    print("FED " <> str.from_int(n))
+    leak_loop(grower, dropper)
+  } else if cmd == "exit" || cmd == "" {
+    0
+  } else {
+    leak_loop(grower, dropper)
+  }
+}
+
+fn run_leak(sock) {
+  let grower = spawn(fn { 1 + leak_grow(nil) })
+  let dropper = spawn(fn { 1 + leak_drop() })
+  let ps = inspect.procs(0, 60)
+  let gpid = pid_at(ps, 1)
+  let dpid = pid_at(ps, 2)
+  let _ = inspect.name(gpid, "grower")
+  let _ = inspect.name(dpid, "dropper")
+  let _ = wait_parked(gpid, 400)
+  let _ = wait_parked(dpid, 400)
+  let _ = inspect.serve_unix(sock)
+  print("READY " <> str.from_int(gpid) <> " " <> str.from_int(dpid))
+  leak_loop(gpid, dpid)
+}
+
+// 每轮分配 1 MiB、只留最新的那一个：活集 ≈ 1 MiB ⇒ gc_trigger ≈ 2 MiB ⇒ 每个
+// GC epoch 都跨过好几个 256 KiB 档 —— n 轮 = 累计 n MiB，默认档（shift=18）
+// 采得到（§6-27 的正例；§5.8.1 的前提就是「每 epoch 分配量 > 2^shift」）。
+// 每轮隔 10 ms 是给采样窗口留裕度：不隔的话 200 MiB 在本机 ~0.2s 就攒完了，
+// `flame alloc 0.5s` 武装好时现场已经挂住（实测 0 样本）。隔 10 ms ⇒
+// 200 MiB ≈ 2s，是 0.5s 窗口的 4 倍。
+fn alloc_big(n, prev) {
+  if n <= 0 {
+    let _ = prev
+    let _ = recv()
+    0
+  } else {
+    let _ = time.sleep(10)
+    alloc_big(n - 1, str.pad_end("x", 1048576, 'y'))
+  }
+}
+
+// 每轮只分 4 KiB 就丢：活集 ≲4 KiB ⇒ gc_trigger = max(2×活集, 4096) ≈ 8 KiB
+// ⇒ heap_ptr 永远到不了 256 KiB 那一档 ⇒ 默认档下恒 0 样本（§7-25、§6-27 的
+// 反例）。每轮隔 1 ms 同理：让分配现场活过 0.5s 的采样窗口。
+fn alloc_small(n, prev) {
+  if n <= 0 {
+    let _ = prev
+    let _ = recv()
+    0
+  } else {
+    let _ = time.sleep(1)
+    alloc_small(n - 1, str.pad_end("x", 4096, 'y'))
+  }
+}
+
+// 命令环：`big <n>` / `small <n>` 各起一个分配 actor，`stop` 收场。
+fn allocbig_loop() {
+  let cmd = str.trim(read_line(""))
+  if cmd == "stop" {
+    let r = inspect.stop()
+    print("STOPPED " <> str.from_int(r))
+  } else if str.index_of(cmd, "big ") == 0 {
+    let n = str.to_int(str.substr(cmd, 4, str.length(cmd) - 4))
+    let _ = spawn(fn { 1 + alloc_big(n, "") })
+    print("BIG " <> str.from_int(n))
+    allocbig_loop()
+  } else if str.index_of(cmd, "small ") == 0 {
+    let n = str.to_int(str.substr(cmd, 6, str.length(cmd) - 6))
+    let _ = spawn(fn { 1 + alloc_small(n, "") })
+    print("SMALL " <> str.from_int(n))
+    allocbig_loop()
+  } else if cmd == "exit" || cmd == "" {
+    0
+  } else {
+    allocbig_loop()
+  }
+}
+
+fn run_allocbig(sock) {
+  let _ = inspect.serve_unix(sock)
+  print("READY")
+  allocbig_loop()
+}
+
 fn main() {
   let args = os.args()
   let mode = arg_at(args, 1)
@@ -1097,6 +1349,24 @@ fn main() {
   } else if mode == "stack-dead" {
     // 不读命令：run_stack_dead 返回 = main 正常死（批量标 DEAD 的触发点）。
     run_stack_dead(sock)
+  } else if mode == "deadline" {
+    run_deadline(sock)
+    command_loop()
+  } else if mode == "fds" {
+    run_fdcount(sock)
+    fds_cmd_loop()
+  } else if mode == "hardexit" {
+    run_hardexit(sock)
+    hardexit_cmd_loop()
+  } else if mode == "rapid" {
+    run_rapid(sock)
+    command_loop()
+  } else if mode == "leak" {
+    // 自带命令环（feed / stop）：喂消息的泵要听驱动的，不在启动时跑。
+    run_leak(sock)
+  } else if mode == "allocbig" {
+    // 自带命令环（big / small / stop）。
+    run_allocbig(sock)
   } else {
     if mode == "fd" {
       run_fd(sock)

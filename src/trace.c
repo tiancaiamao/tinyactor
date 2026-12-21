@@ -36,6 +36,12 @@
  * 唯一写者线程），全进程 inflight 字节数以 CAS 限流；满则丢弃 + 计数，
  * 写者恢复时补一条 DROP 记录。热路径不持锁；flush 是 condvar 握手，
  * 排空所有队列后 fsync（只给测试断言 / 关停路径用）。
+ *
+ * 活进程可读：写者线程按时间门（TRACE_FLUSH_NS）把攒下的 stdio 缓冲 fflush
+ * 一次（只 fflush 不 fsync）——首批立刻、长 burst 期间每 ≤100 ms 一次、
+ * 最后一批在追平后门开时落盘；闲着且没有待刷字节时零 syscall。
+ * 任一记录的滞后上界 ≈ TRACE_FLUSH_NS + 一轮 drain，与后面还有没有事件无关。
+ * 生产者的每条记录仍然零 I/O。
  */
 #include <errno.h>
 #include <pthread.h>
@@ -59,6 +65,9 @@
 #define TRACE_DEFAULT_SIZE (1u << 20) /* 4 × 1 MiB 总预算 */
 #define TRACE_QUEUE_CAP (1u << 16)    /* 每 worker 64 KiB 字节环 */
 #define TRACE_LEDGER_NAME "trace-spans.bin"
+/* 写者线程两次 fflush 之间最小间隔：时间门（不是每批）⇒ 稳态下算记录速率
+ * 无关，最多 10 次/秒 syscall；这也是「活进程可读」的滞后预算。 */
+#define TRACE_FLUSH_NS (100 * 1000000LL)
 
 typedef enum {
     TR_SPAWN = 1,
@@ -90,6 +99,11 @@ struct TraceSink {
     char *fname;
     char *ledger_name;
     uint64_t seq;
+    /* 上一次 fflush 的时刻（mono_ns）。写者线程独占；0 = 还没刷过 ⇒ 第一批
+     * 记录立刻落盘（mono_ns 是开机以来的纳秒，恒大于 TRACE_FLUSH_NS）。 */
+    int64_t last_flush_ns;
+    /* 上次 fflush 之后是否写过字节。写者线程独占；闲时靠它跳过 syscall。 */
+    int pending;
     /* 当前文件已写字节。writer 线程独占写，内省模块（trace.status）在
      * 另一条线程上读 ⇒ 必须原子（relaxed 就够：它只是个计数，不守任何
      * 不变量）。原本是普通 uint64，内省模块读它就是 data race。 */
@@ -268,6 +282,9 @@ static void write_header(FILE *f, int64_t epoch_ns, int64_t mono_ns, uint64_t se
 static void write_file_header(TraceSink *s) {
     write_header(s->f, s->epoch_ns, s->mono_ns, s->seq);
     atomic_store_explicit(&s->file_bytes, TRACE_HEADER, memory_order_relaxed);
+    /* 文件头立刻交给 OS：ring 文件从被创建那一刻起就是一份合法的（空）trace
+     * 文件，活进程期间 decode 不会再撞「too short for a header」。 */
+    fflush(s->f);
 }
 
 static void rotate_file(TraceSink *s) {
@@ -302,13 +319,16 @@ static void write_record(TraceSink *s, const unsigned char *rec, uint32_t len) {
     if (!s->f)
         return;
     fwrite(rec, 1, len, s->f);
+    s->pending = 1;
     atomic_store_explicit(&s->file_bytes, used + len, memory_order_relaxed);
 }
 
 /* Append-only span ledger: never rotates, so B/E metadata outlives the ring. */
 static void write_ledger(TraceSink *s, const unsigned char *rec, uint32_t len) {
-    if (s->ledger)
+    if (s->ledger) {
         fwrite(rec, 1, len, s->ledger);
+        s->pending = 1;
+    }
 }
 
 /* 消费一条队列字节；返回是否推动了 tail。 */
@@ -377,6 +397,16 @@ static void wait_1ms(TraceSink *s) {
     pthread_cond_timedwait(&s->cv, &s->mu, &until);
 }
 
+/* 把 stdio 缓冲交给 OS 页缓存——不 fsync：解码器只 read，不等介质。写者
+ * 线程独占 FILE*，与 write_record 同一个 owner，无锁。 */
+static void flush_buffers(TraceSink *s) {
+    if (s->f)
+        fflush(s->f);
+    if (s->ledger)
+        fflush(s->ledger);
+    s->pending = 0;
+}
+
 static void drain_all(TraceSink *s) {
     int progressed;
     do {
@@ -387,6 +417,13 @@ static void drain_all(TraceSink *s) {
         uint64_t before = atomic_load_explicit(&s->reported, memory_order_relaxed);
         write_drop_marker(s);
         progressed |= before != atomic_load_explicit(&s->reported, memory_order_relaxed);
+        /* 只看时间门，不看本轮有没有新记录：长 burst 每 ≤100 ms 刷一次，
+         * 最后一批在写者追平后门一开就落盘，不会卡在 stdio 缓冲里等下一条。
+         * 没有待刷字节则零 syscall；成本与记录速率无关。 */
+        if (s->pending && mono_ns() - s->last_flush_ns >= TRACE_FLUSH_NS) {
+            flush_buffers(s);
+            s->last_flush_ns = mono_ns();
+        }
     } while (progressed);
 }
 
@@ -410,14 +447,11 @@ static void *trace_writer(void *arg) {
 
         pthread_mutex_lock(&s->mu);
         if (flushing) {
-            if (s->f) {
-                fflush(s->f);
+            flush_buffers(s);
+            if (s->f)
                 fsync(fileno(s->f));
-            }
-            if (s->ledger) {
-                fflush(s->ledger);
+            if (s->ledger)
                 fsync(fileno(s->ledger));
-            }
             atomic_store_explicit(&s->flush_done, target, memory_order_release);
             pthread_cond_broadcast(&s->cv);
         }
@@ -559,6 +593,7 @@ int trace_sink_start(VM *vm, const char *dir, int count, int64_t size) {
     s->epoch_ns = real_ns();
     s->mono_ns = mono_ns();
     write_header(s->ledger, s->epoch_ns, s->mono_ns, 0);
+    fflush(s->ledger); /* 同上：空 ledger 也是一份合法文件 */
     s->count = count;
     s->file_size = (uint64_t)size;
     s->budget = count * size;

@@ -81,6 +81,8 @@ fn main() {
 - [设计决策记录]({{ site.baseurl }}/design-decisions.html)
 - [改进计划]({{ site.baseurl }}/improvement-plan.html)
 - [C 模块编写指南]({{ site.baseurl }}/c-module.html)
+- [活体体检（tinyactor attach）设计]({{ site.baseurl }}/inspect-design.html)
+- [调试与观测指南]({{ site.baseurl }}/debugging.html)
 - [Typecheck 性能分析]({{ site.baseurl }}/typecheck-performance.html)
 
 ## 项目状态
