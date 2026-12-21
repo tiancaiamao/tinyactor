@@ -14,16 +14,27 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # Linux runs the C implementation coverage suite (`make coverage`) and
+    # Linux runs the C implementation coverage suite (`make coverage`) and
   # the TA function coverage check (`make coverage-ta`) as two PARALLEL
   # jobs: they are independent pipelines (each starts from its own build)
   # and used to run back-to-back in one ~11 min job, which dominated CI
   # wall time. `make coverage` = clean + COV build + parallel suite +
   # llvm-cov report; the same command reproduces it locally.
+  #
+  # The suite outgrew one job (inspect suites pushed the whole COV run
+  # past 19 min against a 20 min timeout), so the category list is split
+  # round-robin into two shards (make test-shard / test-cov-shard, the
+  # SAME list as `make test` — no second list to keep in sync). Each
+  # shard merges its own profraws and uploads shard.profdata; the merge
+  # job runs coverage-gate, the one place the COV_MIN verdict lives.
   coverage-c:
     runs-on: ubuntu-latest
     # 硬上限：卡死（而非慢）的 job 快速失败，日志随 job 结束立即可读
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1]
 
     steps:
       - uses: actions/checkout@v4
@@ -42,11 +53,51 @@ jobs:
       - name: Check kernfuzz frozen snapshots
         run: make kernfuzz-snapshot-check
 
-      - name: Build + run full test suite (parallel) + C coverage report
+      - name: Build + run suite shard (parallel) + merge shard profdata
         # -j4（不是 -j8）：插桩二进制慢 2-3 倍，曾经 -j8 把多线程 GC 测试饿过
         # 180s 超时。category 内部那个 pool 检测到 jobserver 会自动退回串行，
         # 所以这里的 -jN 就是总并发（N ≤ 核数）。
-        run: make -j4 coverage
+        run: make -j4 test-cov-shard SHARDS=2 SHARD=${{ matrix.shard }}
+
+      - name: Upload shard coverage profile
+        uses: actions/upload-artifact@v4
+        with:
+          name: cov-shard-${{ matrix.shard }}
+          path: coverage/shard.profdata
+          retention-days: 1
+
+  # 汇总 + 门：唯一写 COV_MIN 判定的地方（coverage-gate），两路输入同一份
+  # 门代码。profdata 与源码版本绑定，这里按同一 commit 重建插桩 tavm 供
+  # llvm-cov export 做行映射。
+  coverage-c-merge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: coverage-c
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install LLVM coverage tools (only if missing)
+        run: |
+          command -v llvm-profdata >/dev/null 2>&1 || {
+            sudo apt-get update
+            sudo apt-get install -y clang llvm
+          }
+          llvm-profdata --version
+          llvm-cov --version
+
+      - name: Build instrumented tavm (no tests)
+        run: make COV=1 tavm
+
+      - name: Download shard profiles
+        uses: actions/download-artifact@v4
+        with:
+          pattern: cov-shard-*
+          merge-multiple: false
+          path: shards/
+
+      - name: Merge shard profiles + coverage gate
+        run: make coverage-gate COV_PROFDATA_INPUT='shards/cov-shard-*/shard.profdata'
 
   # TA 函数覆盖率：跑同一套测试，编译半程用插桩版 bootstrap driver
   # （compiler 组），每个测试程序用各自的插桩镜像（program 组），
