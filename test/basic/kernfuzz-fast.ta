@@ -50,6 +50,7 @@ fn main() {
   let bad = bad + check("driver-category", str.eq(tafuzz_cmp.category('bc_crash), "backend-crash"));
   let bad = bad + check("clean-verdict", tafuzz_cmp.verdict(run_halves(0, 0), 10000) == 'ok);
   let bad = bad + check("asan-arm", asan_arm());
+  let bad = bad + check("asan-lsan-wire", asan_lsan_wire());
   if bad == 0 {
     print("PASS")
   } else {
@@ -66,6 +67,30 @@ fn asan_arm() {
     result.Err(_) -> there == 0
     result.Ok(tool) -> match tool {
       tafuzz_arm.Tool(ta, tv, seed, cache, env) -> there == 1 && str.eq(tv, "./tavm_asan") && str.eq(car(env), "ASAN_OPTIONS=exitcode=42")
+    }
+  }
+}
+
+// asan_lsan_wire: the leak-suppression wire exists exactly on a runtime that
+// has LSan (Linux), and is absent where the flag would abort the sanitizer
+// (macOS). Pins tafuzz_arm.asan_env's gate: drop the wire and Linux runs
+// unsuppressed (the #444 regression this pins against); drop the gate and
+// every macOS phase dies parsing LSAN_OPTIONS.
+fn asan_lsan_wire() {
+  match tafuzz_arm.asan("build/kernfuzz/test-cache") {
+    result.Err(_) -> true
+    result.Ok(tool) -> match tool {
+      tafuzz_arm.Tool(ta, tv, seed, cache, env) -> {
+        if tafuzz_arm.lsan_present() {
+          if length(env) == 2 {
+            str.eq(car(cdr(env)), "LSAN_OPTIONS=suppressions=tools/kernfuzz/lsan.supp")
+          } else {
+            false
+          }
+        } else {
+          length(env) == 1
+        }
+      }
     }
   }
 }

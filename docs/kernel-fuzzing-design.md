@@ -123,14 +123,14 @@ finding 的签名是 `<category>:<sha256(去空白源码)[:16]>`，与 P8 之前
 | `tools/kernfuzz/build/` | 全部 scratch（gitignored）：workspace、cache、findings、selfcheck |
 | `test/kernfuzz-frozen/` | 冻结数据，只读（§6） |
 
-`tools/kernfuzz/lsan.supp` 是净化器抑制清单：**今天没有调用方，但它不是死文件**。
+`tools/kernfuzz/lsan.supp` 是净化器抑制清单，由 `tafuzz_arm.asan_env` 接线：
+`LSAN_OPTIONS=suppressions=…` 只在 `lsan_present()`（一次 `uname -s` 探测）为真时挂上。
 它圈的是 `ta_resource_new` 那处 by-design 的进程期分配（`docs/c-resource-design.md` §7
-裁决 ③）——Linux 的 LSan 会在退出时把它报成 leak 并按 `exitcode=42` 算 backend 崩溃，
-于是 B 臂编译每次必红；macOS 的 ASan 没有 LSan，本地复现不了。接线不白给：把
-`suppressions=` 塞进 `ASAN_OPTIONS`（`tafuzz_arm.asan_env`）会让 **macOS 直接 abort**
-（`AddressSanitizer: failed to parse suppressions`，实测 rc=134，因为没有 LSan 的运行时
-不认识 `leak:` 这种类型），所以要么加平台分支，要么留作 Linux 专用数据。取后者：
-文件留着，删除 = 把一条只在 Linux 上出现的假红放回来。见 §10。
+裁决 ③）——Linux 的 LSan 会在退出时把它报成 leak 并按 `exitcode=42` 结算相位；漏挂
+这根线，假红会顺着出口码通道流进比较器（#444 重写漏了接线，CI 把一次单侧 exit 0→42
+误判成 fmt-semantics，run 50820126709）。门不是可选项：macOS 的 ASan 没有 LSan，
+无条件挂线会 **直接 abort**（`AddressSanitizer: failed to parse suppressions`，实测
+rc=134，因为没有 LSan 的运行时不认识 `leak:` 这种类型）。见 §10。
 
 ---
 
@@ -460,7 +460,7 @@ nightly job `timeout-minutes: 90`（实测 7.2 min，约 12 倍余量）。runne
 | 冻结语料被手滑改写 | 门 = `git status`（§6.3）；生成器先写后扫（§6.3 末段） |
 | 计数器丢失 / 回退 | 读不到当 0（新 clone 从序列头开始）；seed 仍可复现，只是重复跑旧批次 |
 | hang finding 换个预算就"复现"不了 | 归约器沿用原 finding 的预算（`BUDGET=` 显式传） |
-| `tools/kernfuzz/lsan.supp` 无调用方 | 有意保留：它挡的是 Linux 上 LSan 把 by-design 分配报成 leak → `exitcode=42` → B 臂假红（macOS 复现不了）；而无条件接线会让 macOS 的 ASan `failed to parse suppressions` 直接 abort（无 LSan 的运行时不认识 `leak:`）。要接线得先有平台分支——见 §4 |
+| `tools/kernfuzz/lsan.supp` 接线只在 Linux 挂上 | `tafuzz_arm.asan_env` 按 `lsan_present()`（`uname -s`）挂线：Linux 挡住 LSan 把 by-design 分配报成 leak → `exitcode=42` → 相位假红；macOS 无 LSan，`failed to parse suppressions` 会直接 abort，故不挂——见 §4 |
 
 ---
 

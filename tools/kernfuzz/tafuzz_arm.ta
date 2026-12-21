@@ -139,6 +139,7 @@ const tinyactor_bin = "./tinyactor"
 const tavm_bin = "./tavm"
 const tavm_asan_bin = "./tavm_asan"
 const driver_seed = "lib/bootstrap.tabc"
+const lsan_supp = "tools/kernfuzz/lsan.supp"
 
 // asan_exit: the code an ASan report ends a phase with, pinned by the
 // environment below and read by the comparators — one definition, so the code
@@ -181,8 +182,42 @@ pub fn asan(cache) {
   }
 }
 
+// asan_env: the environment every phase of the sanitizer arm runs under.
+// ASAN_OPTIONS pins the exit protocol (asan_exit). LSAN_OPTIONS carries the
+// leak suppressions only where a sanitized process actually exits under LSan:
+// the by-design process-lifetime allocation in ta_resource_new
+// (docs/c-resource-design.md §7 裁决 ③) is unreachable-but-allocated at exit,
+// and an unsuppressed LSan ends the phase with exitcode=42 — a false
+// backend-crash, or a one-sided exit diff that the fmt ring misfiles as
+// fmt-semantics (CI run 50820126709, PR #673). The gate is not optional: a
+// runtime without LSan rejects the flag outright (macOS ASan: "failed to
+// parse suppressions", measured rc=134 — docs/kernel-fuzzing-design.md §4),
+// so an unconditional wire turns every dev-mac run red.
 fn asan_env() {
-  [str.concat("ASAN_OPTIONS=exitcode=", str.from_int(asan_exit()))]
+  let base = str.concat("ASAN_OPTIONS=exitcode=", str.from_int(asan_exit()))
+  if lsan_present() {
+    [base, str.concat("LSAN_OPTIONS=suppressions=", lsan_supp)]
+  } else {
+    [base]
+  }
+}
+
+// lsan_present: does a sanitized process on this machine exit under LSan?
+// Linux's ASan enables it at process exit by default; macOS's ships none.
+// One `uname -s` probe per arm construction, captured the way every phase
+// here is (redirect to a scratch file under the module's gitignored build
+// tree). Anything the probe cannot answer reads as "no LSan" — the unwired
+// behavior of record, not a guess at a platform.
+pub fn lsan_present() {
+  file.mkdir_p("tools/kernfuzz/build")
+  let out = "tools/kernfuzz/build/uname.txt"
+  match process.run("/bin/sh", ["-c", str.concat("uname -s >", out), "sh"]) {
+    result.Err(_) -> false
+    result.Ok(p) -> {
+      process.wait(p)
+      str.eq(slurp(out), "Linux\n")
+    }
+  }
 }
 
 // ---- the arms -------------------------------------------------------------
