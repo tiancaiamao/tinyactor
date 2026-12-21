@@ -602,6 +602,9 @@ VM *vm_new(void) {
     vm->wake_pipe_w = -1;
     atomic_init(&vm->prof_live_armed, 0);
     atomic_init(&vm->prof_dump_req, 0);
+    /* 分配采样的两个新字段：0 = 关 / 0 = 无请求（§5.8.1、§5.6） */
+    atomic_init(&vm->alloc_prof_shift, 0);
+    atomic_init(&vm->inspect_prof_req, (uintptr_t)0);
     atomic_init(&vm->main_dead, 0);
     atomic_init(&vm->main_crashed, 0);
     atomic_init(&vm->entry_done, 0);
@@ -656,6 +659,15 @@ void vm_free(VM *vm) {
      * CLI 路径已经调过的话这里是 no-op。 */
     if (vm->inspect_stop_hook)
         vm->inspect_stop_hook(vm);
+    /* 没被 worker 认领的 prof.start 请求（服务线程投了就收场了）：exchange
+     * 取出再还 —— 认领者持的那份早已不在槽里，所以这里是幂等的，且不必和
+     * worker 竞争（线程已 join）。必须在 prof_finish 之前（它可能删掉 ps）。 */
+    InspectProfReq *prof_req =
+        (InspectProfReq *)(void *)atomic_exchange(&vm->inspect_prof_req, (uintptr_t)0);
+    if (prof_req != NULL) {
+        free(prof_req->dir);
+        free(prof_req);
+    }
     prof_finish(vm); /* safety net for embedders that skip the CLI path */
     trace_free(vm);  /* dump（未 dump 过时）+ 释放 ring */
 

@@ -1114,7 +1114,10 @@ static inline void *proc_heap_alloc(Proc *p, int size) {
         }
     }
     void *ptr = p->mem + p->heap_ptr;
+    int b = p->heap_ptr;
     p->heap_ptr += size;
+    if (ta_alloc_prof_on()) /* jump-band alloc sampling, inspect §5.8.1 */
+        alloc_prof_bump(p, b, p->heap_ptr);
     memset(ptr, 0, size);
     return ptr;
 }

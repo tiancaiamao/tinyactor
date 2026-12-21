@@ -556,12 +556,14 @@ $(TIMER_MODS): lib/timer.c $(HDRS)
 $(INSPECT_MODS): lib/inspect.c $(HDRS) $(STAMP)
 	$(CC) $(MOD_CFLAGS) -DTA_TOOLCHAIN_VERSION=\"$(TOOLCHAIN_VERSION)\" -fPIC -shared $(UNDEF_OK) -o $@ $< $(MOD_LDLIBS)
 
-# inspect 的两条 C 层直证（walk_dirty_test / oom_report_test）：「arena 里只有
-# 半个对象」和「>8 KiB 的 'oom 报告」在 TA 侧造不出来，只能在 C 层摆。它们直接
+# inspect 的 C 层直证（walk_dirty_test / oom_report_test / alloc_prof_test /
+# prof_dump_test）：「arena 里只有半个对象」「>8 KiB 的 'oom 报告」「跳档的字节
+# 权重」「快照之后的锁窗口」在 TA 侧造不出来，只能在 C 层摆。它们直接
 # 链 VM 的对象（main.o 除外），所以跟着当前树的对象目录与变体走：一条规则覆盖
 # 四个变体（后缀即 $(MOD_SUFFIX)），脚本不再自己猜 obj_asan/obj_tsan 与
 # -fsanitize 链接参数。产物放 build/（唯一早就在 .gitignore 里的输出目录）。
-INSPECT_CTESTS := build/walk_dirty_test$(MOD_SUFFIX) build/oom_report_test$(MOD_SUFFIX)
+INSPECT_CTESTS := build/walk_dirty_test$(MOD_SUFFIX) build/oom_report_test$(MOD_SUFFIX) \
+                  build/alloc_prof_test$(MOD_SUFFIX) build/prof_dump_test$(MOD_SUFFIX)
 export TA_INSPECT_CTEST_DIR := $(CURDIR)/build
 build/%_test$(MOD_SUFFIX): test/inspect/%_test.c $(OBJ) $(HDRS)
 	@mkdir -p build
