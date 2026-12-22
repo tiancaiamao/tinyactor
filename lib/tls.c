@@ -28,9 +28,14 @@
  *   -2 not owner — EPERM (the handle was sent to another actor; this
  *        copy must never touch the receiver's SSL* — which the receiver
  *        may already have freed);
- *   otherwise unchanged from v1: SSL_ERROR_SYSCALL keeps the syscall
- *   errno, a protocol failure (SSL_ERROR_SSL) reports EPROTO, a
- *   mid-handshake EOF reports ECONNRESET.
+ *   otherwise unchanged from v1: SSL_ERROR_SYSCALL keeps a plausible
+ *   socket-level syscall errno (run 2d9bd5: the raw value may be a stale
+ *   stamp from an unrelated earlier failing syscall — SSL_read/SSL_write
+ *   do not set errno themselves, and the successful syscalls in between
+ *   never clear it — so only socket-shaped values survive the gate in
+ *   tls_record_error, everything else reports ECONNRESET), a protocol
+ *   failure (SSL_ERROR_SSL) reports EPROTO, a mid-handshake EOF reports
+ *   ECONNRESET.
  * nil means the actor suspended on WANT_READ / WANT_WRITE
  * (vm_watch_fd + vm_yield, the net.c idiom). Under the three-phase
  * ccall protocol (src/vm.c do_ccall) the nil return is DISCARDED and
@@ -151,17 +156,43 @@ static void tls_open_errno(Proc *p, int code) { p->last_errno = (code == -2) ? E
 
 /* Store the errno for a failed TLS operation on the calling proc (the
  * net.c last_errno convention, read back via net.errno()):
- *   SYSCALL with errno   -> that errno
- *   SYSCALL with errno 0 -> ECONNRESET (unexpected EOF at the syscall
- *                           layer: the peer hung up mid-operation)
+ *   SYSCALL with a plausible socket errno -> that errno
+ *   SYSCALL with errno 0 or an implausible value -> ECONNRESET
  *   SSL (protocol)       -> EPROTO
  *   anything else        -> ECONNRESET
- * errno is trusted ONLY on SSL_ERROR_SYSCALL: SSL_read/SSL_write do not
- * guarantee setting it on their own failures, so a syscall from an
- * earlier VM step (poll et al.) would otherwise leak a stale errno —
- * possibly EAGAIN — into the caller's error report. The OpenSSL error
- * queue is drained either way so a later failure is never reported
- * through a stale queue entry. */
+ * errno is trusted on SSL_ERROR_SYSCALL only after a plausibility gate
+ * (tls_errno_plausible): SSL_read/SSL_write do not guarantee setting it
+ * on their own failures — most visibly the mid-operation EOF case, where
+ * the peer's FIN leaves errno untouched — so a syscall from an earlier
+ * VM step (a poll, a DNS lookup, a failed open) would otherwise leak a
+ * stale errno into the caller's error report. EAGAIN is the motivating
+ * stale value (any earlier non-blocking poll/read leaves it behind and
+ * it can never be fresh here: on this module's fds a would-block surfaces
+ * as SSL_ERROR_WANT_READ/WANT_WRITE, handled above), but the gate is a
+ * whitelist, not an EAGAIN special case. The OpenSSL error queue is
+ * drained either way so a later failure is never reported through a
+ * stale queue entry. */
+static int tls_errno_plausible(int e) {
+    switch (e) {
+    /* What a genuinely failing socket syscall can leave behind at this
+     * point: peer reset / closed pipe / network stack errors, the fd
+     * being gone, an interrupted blocking call. Everything else in the
+     * global errno slot is by definition leftover from another syscall. */
+    case ECONNRESET:
+    case EPIPE:
+    case ETIMEDOUT:
+    case ECONNREFUSED:
+    case EHOSTUNREACH:
+    case ENETUNREACH:
+    case ENETDOWN:
+    case EBADF:
+    case EINTR:
+    case EIO:
+        return 1;
+    }
+    return 0;
+}
+
 static void tls_record_error(Proc *p, int err) {
     if (err == SSL_ERROR_SSL) {
 #ifdef EPROTO
@@ -169,7 +200,7 @@ static void tls_record_error(Proc *p, int err) {
 #else
         p->last_errno = EIO;
 #endif
-    } else if (err == SSL_ERROR_SYSCALL && errno != 0) {
+    } else if (err == SSL_ERROR_SYSCALL && tls_errno_plausible(errno)) {
         p->last_errno = errno;
     } else {
         p->last_errno = ECONNRESET;
