@@ -1236,6 +1236,17 @@ fn trunc_note(res) -> List(String) {
   }
 }
 
+// exact_note：exact:false 的快照没 pin 住进程（它在跑），服务端按 §5.3 不读
+// 半截、桶全 0 —— 单看有 exact 标注兜底，拿去差分就是「泄漏消失」级别的假
+// 答案。sample_once 重试用尽仍不 exact 才会走到这里（§5.7 不许静默）。
+fn exact_note(res) -> List(String) {
+  if jbool(res, "exact", true) {
+    nil
+  } else {
+    cons("! exact: false — 采样没 pin 住进程（在跑），这份快照是空的：数字不可比", nil)
+  }
+}
+
 // ---------------------------------------------------------------- 差分
 
 fn tb_of(res) -> List(Tb) {
@@ -1320,16 +1331,19 @@ fn render_diff(before, after, ms : Int) -> List(String) {
   } else {
     rows
   }
-  list.append(head, list.append(body, list.append(trunc_note(before), trunc_note(after))))
+  list.append(head, list.append(body, list.append(trunc_note(before),
+    list.append(exact_note(before), list.append(trunc_note(after), exact_note(after))))))
 }
 
 // sample_twice：隔 ms 再采一次（服务端无状态，leak 差分在客户端做）。
+// 两端都必须 exact（sample_once 重采到 pin 住为止）—— 进程在跑时服务端按
+// §5.3 不读半截，快照是全 0，差分它会编造出「泄漏消失」这种假结论。
 // `--json` 的信封是 {result:{before,after}}。
 fn sample_twice(sess : Session, method : String, params : json.Json, ms : Int) -> Out {
-  match rpc(sess, method, params) {
+  match sample_once(sess, method, params, 10) {
     Rpc(s1, ARes(before)) -> {
       let _ = time.sleep(ms)
-      match rpc(s1, method, params) {
+      match sample_once(s1, method, params, 10) {
         Rpc(s2, ARes(after)) -> {
           let res = json.JObj(put(put(dict.str_new(), "before", before), "after", after))
           Out(s2, ARes(res), render_diff(before, after, ms))
@@ -1338,6 +1352,23 @@ fn sample_twice(sess : Session, method : String, params : json.Json, ms : Int) -
       }
     }
     Rpc(s1, a) -> Out(s1, a, nil)
+  }
+}
+
+// sample_once：采一次；结果带 exact:false（§5.3 pin 不住：进程在跑、堆没读、
+// 桶全 0）就等 50ms 重采。泵是 2ms 一拍，拍间隙必然停回 WAIT_RECV —— 10 次
+// × 50ms 足够跨过调度抖动；用尽仍不 exact 就交付，render 会把 exact:false
+// 打出来。没有 exact 字段的方法（vm.stats 等 raw --diff）当 exact 处理。
+fn sample_once(sess : Session, method : String, params : json.Json, tries : Int) -> Rpc {
+  match rpc(sess, method, params) {
+    Rpc(s1, ARes(res)) ->
+      if tries > 0 && !jbool(res, "exact", true) {
+        let _ = time.sleep(50)
+        sample_once(s1, method, params, tries - 1)
+      } else {
+        Rpc(s1, ARes(res))
+      }
+    Rpc(s1, a) -> Rpc(s1, a)
   }
 }
 
