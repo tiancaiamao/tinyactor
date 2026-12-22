@@ -888,6 +888,7 @@ int main(int argc, char **argv) {
     run_reset(); /* 重入场景静态态归零（详见函数注释）；首跑是空操作 */
     const char *path = NULL;
     const char *prof_out = NULL;
+    int no_stop_signals = 0;
     int argi = 1; /* 第一个非 flag 参数 = .tabc 路径，其后全是目标程序参数 */
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-q") == 0) {
@@ -913,6 +914,17 @@ int main(int argc, char **argv) {
                 return 1;
             }
             argi = i + 1;
+        } else if (strcmp(argv[i], "--no-stop-signals") == 0) {
+            /* 冻结型测试（inspect stack-dead/proc-stuck）的契约：池子必须冻
+             * 到被 SIGKILL 为止。任何送达的 SIGINT/SIGTERM 都会走优雅停机
+             * （vm_signal_mark → vm_request_stop → 服务线程回 -32002），
+             * 冻结当场失效 —— CI 上一次无主 signal 就这么打穿过用例。此旗
+             * 下不装 INT/TERM handler，改为阻塞（pending 永不投递）：冻结
+             * 不受外部信号干扰，SIGKILL 收尾不受影响。必须在起线程前执行
+             * —— vm_run 尚未建池，此刻 sigprocmask 即全进程掩码，之后创建
+             * 的 worker / poller / 服务线程一并继承。 */
+            no_stop_signals = 1;
+            argi = i + 1;
         } else if (argv[i][0] == '-') {
             /* 路径之前的 flag 位置：认不出就报错，别当成 image 路径去 open
              * （否则 `tavm --trace 5 x.tabc` 报 "cannot open file"，看不出
@@ -927,7 +939,10 @@ int main(int argc, char **argv) {
     }
     if (!path) {
         fprintf(stderr,
-                "usage: %s [-q] [--profile[=base]] prog.tabc [target-args...]\n"
+                "usage: %s [-q] [--profile[=base]] [--no-stop-signals] prog.tabc [target-args...]\n"
+                "  --no-stop-signals  block SIGINT/SIGTERM instead of installing the\n"
+                "                     graceful-stop handlers (freeze-shape test fixtures;\n"
+                "                     SIGKILL is the only way to stop such a run)\n"
                 "  --profile[=base]  sampling profiler; writes <base>.json (speedscope) +\n"
                 "                    <base>.folded (flamegraph.pl) at run end\n"
                 "  TA_PROF=1         arms vm.prof_dump: a running image can dump live\n"
@@ -945,10 +960,20 @@ int main(int argc, char **argv) {
      * 反复经过这里，signal() 幂等。SIGPIPE 的忽略在 lib/net.c 的 vm_load_self
      * （懒加载单次入口），不在这里——它不是宿主启动路径的职责（#323/#357）。
      * SIGUSR2 门铃无条件注册（#612 的教训：默认处置是杀进程，装了 handler
-     * 没设 TA_PROF_REQ 时消费点是 no-op，进程不再被 USR2 意外杀死）。 */
+     * 没设 TA_PROF_REQ 时消费点是 no-op，进程不再被 USR2 意外杀死）。
+     * --no-stop-signals：INT/TERM 优雅停机对冻结型用例是干扰而非特性，
+     * 阻塞两者、不装 handler（见上方 flag 分支注释）。 */
     signal(SIGUSR2, on_signal);
-    signal(SIGINT, on_signal);
-    signal(SIGTERM, on_signal);
+    if (no_stop_signals) {
+        sigset_t stop_sigs;
+        sigemptyset(&stop_sigs);
+        sigaddset(&stop_sigs, SIGINT);
+        sigaddset(&stop_sigs, SIGTERM);
+        sigprocmask(SIG_BLOCK, &stop_sigs, NULL);
+    } else {
+        signal(SIGINT, on_signal);
+        signal(SIGTERM, on_signal);
+    }
     extern void vm_set_argv(int argc, char **argv);
     /* Set argv for TA code: g_argv[0] = .tabc 路径，get_arg(0) = 第一个
      * 目标参数（与 main.c:119 的语义对齐）。 */
