@@ -50,6 +50,7 @@
 #define _DARWIN_C_SOURCE
 #endif
 
+#include "lib/json_core.h"
 #include "ta.h"
 
 #include <errno.h>
@@ -117,99 +118,13 @@ static void ibuf_free(InspectBuf *b) {
     b->bad = 0;
 }
 
-/* 合法 UTF-8 序列长度（1..4），非法返回 0。用于输出端的「非法 UTF-8 换 ?」，
- * 保证 JSON 永远不用把半截序列原样吐出去。 */
-static int utf8_seq_len(const unsigned char *s, int n) {
-    if (n <= 0)
-        return 0;
-    unsigned char c = s[0];
-    if (c < 0x80)
-        return 1;
-    int need;
-    unsigned char lo = 0x80, hi = 0xBF;
-    if (c >= 0xC2 && c <= 0xDF) {
-        need = 2;
-    } else if (c == 0xE0) {
-        need = 3;
-        lo = 0xA0;
-    } else if (c >= 0xE1 && c <= 0xEC) {
-        need = 3;
-    } else if (c == 0xED) {
-        need = 3;
-        hi = 0x9F;
-    } else if (c >= 0xEE && c <= 0xEF) {
-        need = 3;
-    } else if (c == 0xF0) {
-        need = 4;
-        lo = 0x90;
-    } else if (c >= 0xF1 && c <= 0xF3) {
-        need = 4;
-    } else if (c == 0xF4) {
-        need = 4;
-        hi = 0x8F;
-    } else {
-        return 0;
-    }
-    if (n < need)
-        return 0;
-    if (s[1] < lo || s[1] > hi)
-        return 0;
-    for (int i = 2; i < need; i++)
-        if (s[i] < 0x80 || s[i] > 0xBF)
-            return 0;
-    return need;
-}
+/* 转义与 UTF-8 序列长度走 lib/json_core.h（issue #672 的单一来源）：
+ * jc_json_string / jc_utf8_seq_len 就是原先本文件里的 utf8_seq_len +
+ * ibuf_json_string 原身搬出去的，wire 字节不变（meta-canon 金标压着）。 */
+static void ibuf_json_sink(void *ctx, const char *s, int n) { ibuf_put((InspectBuf *)ctx, s, n); }
 
-/* JSON 字符串转义（§5.5）：`"` `\` 与控制字符转义；< 0x20 出 `\uXXXX`；
- * 坏 UTF-8 字节换成 `?`。summary 是中文，所以非 ASCII 合法序列原样透传。 */
 static void ibuf_json_string(InspectBuf *b, const char *s, int n) {
-    static const char hex[] = "0123456789abcdef";
-    ibuf_put(b, "\"", 1);
-    for (int i = 0; i < n && !b->bad; i++) {
-        unsigned char c = (unsigned char)s[i];
-        switch (c) {
-        case '"':
-            ibuf_put(b, "\\\"", 2);
-            break;
-        case '\\':
-            ibuf_put(b, "\\\\", 2);
-            break;
-        case '\n':
-            ibuf_put(b, "\\n", 2);
-            break;
-        case '\r':
-            ibuf_put(b, "\\r", 2);
-            break;
-        case '\t':
-            ibuf_put(b, "\\t", 2);
-            break;
-        case '\b':
-            ibuf_put(b, "\\b", 2);
-            break;
-        case '\f':
-            ibuf_put(b, "\\f", 2);
-            break;
-        default:
-            if (c < 0x20) {
-                char esc[6] = {'\\', 'u', '0', '0', 0, 0};
-                esc[4] = hex[(c >> 4) & 0xf];
-                esc[5] = hex[c & 0xf];
-                ibuf_put(b, esc, 6);
-            } else if (c < 0x80) {
-                ibuf_put(b, (const char *)&c, 1);
-            } else {
-                int k = utf8_seq_len((const unsigned char *)s + i, n - i);
-                if (k > 0) {
-                    ibuf_put(b, s + i, k);
-                    i += k - 1;
-                } else {
-                    ibuf_put(b, "?", 1);
-                }
-            }
-            break;
-        }
-    }
-    ibuf_put(b, "\"", 1);
+    jc_json_string(ibuf_json_sink, b, s, n);
 }
 
 /* ------------------------------------------------------------ JSON 请求扫描 */
@@ -305,7 +220,7 @@ static int jp_scan_string(JParser *p) {
         } else if (c < 0x80) {
             p->pos++;
         } else {
-            int k = utf8_seq_len((const unsigned char *)p->s + p->pos, p->n - p->pos);
+            int k = jc_utf8_seq_len((const unsigned char *)p->s + p->pos, p->n - p->pos);
             if (k <= 0)
                 return -1;
             p->pos += k;
@@ -451,7 +366,7 @@ static int json_decode_string(const char *src, int n, char *dst, int cap) {
         unsigned char c = (unsigned char)src[i];
         unsigned unit = 0;
         if (c != '\\') {
-            int k = utf8_seq_len((const unsigned char *)src + i, end - i);
+            int k = jc_utf8_seq_len((const unsigned char *)src + i, end - i);
             if (k <= 0)
                 return -1;
             for (int j = 0; j < k; j++) {

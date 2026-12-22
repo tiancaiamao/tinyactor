@@ -50,6 +50,7 @@
  * hot loop pays ~zero.
  */
 
+#include "lib/json_core.h"
 #include "ta.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -390,6 +391,10 @@ static void prof_sort_snapshot(ProfSnapshot *s, const ProfUnit *u) {
           u->alloc ? cmp_entry_bytes_desc : cmp_entry_ns_desc);
 }
 
+/* jc sink into the dump FILE* — the frames array is the only place prof
+ * JSON carries strings (fn names), so one wrapper serves all of it. */
+static void prof_file_put(void *ctx, const char *s, int n) { fwrite(s, 1, (size_t)n, (FILE *)ctx); }
+
 static void prof_write_json(FILE *f, const VM *vm, const ProfSnapshot *s, const ProfUnit *u) {
     /* pass 1: intern unique frame names */
     const char **names = NULL;
@@ -405,13 +410,13 @@ static void prof_write_json(FILE *f, const VM *vm, const ProfSnapshot *s, const 
     fprintf(f, "  \"shared\": {\n");
     fprintf(f, "    \"frames\": [\n");
     for (int i = 0; i < nnames; i++) {
-        fprintf(f, "      {\"name\": \"");
-        for (const char *c = names[i]; *c; c++) {
-            if (*c == '"' || *c == '\\')
-                fputc('\\', f);
-            fputc(*c, f);
-        }
-        fprintf(f, "\"}%s\n", i + 1 < nnames ? "," : "");
+        fprintf(f, "      {\"name\": ");
+        /* lib/json_core.h's shared escape (issue #672): the old inline loop
+         * only escaped " \ — a frame name with a control character (a
+         * symbol come from generated code) produced invalid speedscope
+         * JSON; now it gets the canonical \u00xx form. */
+        jc_json_string(prof_file_put, f, names[i], (int)strlen(names[i]));
+        fprintf(f, "}%s\n", i + 1 < nnames ? "," : "");
     }
     fprintf(f, "    ]\n");
     fprintf(f, "  },\n");
