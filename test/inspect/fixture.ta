@@ -276,9 +276,17 @@ fn hold_lock_then(path, me) {
 }
 
 // 抢不到锁就卡在 ccall 里（state 一直是 running，claim 在 worker 手里）。
+// flock 失败（EINTR / 锁文件打不开）返回 -1：吞掉 -1 掉进 park_forever 的
+// WAIT_RECV，blocker 会被 main 死亡清算扫成 DEAD，把 worker 放回池里去排空
+// runq，触发 vm_request_stop，之后整条用例的 RPC 全是 -32002（CI 实发）。
+// 失败就重试：blocker 要么持锁、要么在重试，永远不是一个可清算的挂起者。
 fn lock_blocker(path) {
-  let _ = file.lock(path)
-  park_forever()
+  let h = file.lock(path)
+  if int?(h) {
+    lock_blocker(path)
+  } else {
+    park_forever()
+  }
 }
 
 fn spawn_parked(n) {
