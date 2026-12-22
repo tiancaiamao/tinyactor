@@ -52,7 +52,17 @@ fn bool_str(b) {
 fn spawn_fixture(mode, sock) {
   let tavm = env_or("TA_INSPECT_TAVM")
   let fixture = env_or("TA_INSPECT_FIXTURE")
-  match process.run(tavm, ["-q", fixture, mode, sock]) {
+  // 冻结型用例（stack-dead / stuck）的契约是「池子冻到被 SIGKILL 为止」：
+  // 任何送达的 INT/TERM 都会走优雅停机（vm_signal_mark → stop），服务线程
+  // 开始回 -32002，用例必死 —— CI 上一次无主 signal 就这么打穿过 stack-dead。
+  // 这两个用例的 fixture 用 --no-stop-signals 起：INT/TERM 在宿主侧被阻塞、
+  // 永不投递，冻结不受外部信号干扰；SIGKILL 收尾不受影响。
+  let args = if mode == "stack-dead" || mode == "stuck" {
+    ["--no-stop-signals", "-q", fixture, mode, sock]
+  } else {
+    ["-q", fixture, mode, sock]
+  }
+  match process.run(tavm, args) {
     result.Ok(p) -> p
     result.Err(_) -> {
       print("FAIL - setup (cannot spawn " <> tavm <> ")")
