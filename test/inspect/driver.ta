@@ -1342,11 +1342,18 @@ fn case_dead(base) {
       let n = size_of(procs)
       let p_chain = pid_by_name(procs, "dchain")
       let p_deep = pid_by_name(procs, "ddeep")
-      let r_chain = result_of(ask_stack(c, 700, p_chain))
-      let r_deep = result_of(ask_stack(c, 701, p_deep))
-      let info_chain = result_of(ask_info(c, 702, p_chain))
+      // 回包原样留着：result_of 把 error body 丢成 null，FAIL 时只有 chain=null
+      // 查不出是 -32002 还是断连。判别字段在前，四个原始回包垫在最后，日志
+      // 截断才截不掉关键信息（同 busy-reject 的排序理由，见 31549ed）。
+      let raw_chain = ask_stack(c, 700, p_chain)
+      let raw_deep = ask_stack(c, 701, p_deep)
+      let raw_info = ask_info(c, 702, p_chain)
       // 同一页 vm.dump 里 dead 行也要带真栈。
-      let dres = result_of(ask_dump(c, 703, 0, 100))
+      let raw_dump = ask_dump(c, 703, 0, 100)
+      let r_chain = result_of(raw_chain)
+      let r_deep = result_of(raw_deep)
+      let info_chain = result_of(raw_info)
+      let dres = result_of(raw_dump)
       let drow = row_by_name(field_of(dres, "procs"), "dchain", 0, 100)
       let stuck_rows = count_stuck_rows(procs, 0, n, 0)
       let _ = process.kill_tree(p, 9)
@@ -1381,7 +1388,11 @@ fn case_dead(base) {
           <> " chain=" <> json.write(r_chain)
           <> " deep=" <> json.write(r_deep) <> " info=" <> json.write(info_chain)
           <> " drow=" <> json.write(drow) <> " stuck=" <> str.from_int(stuck_rows)
-          <> " code=" <> str.from_int(code))
+          <> " code=" <> str.from_int(code)
+          <> " raw_chain=" <> json.write(raw_chain)
+          <> " raw_deep=" <> json.write(raw_deep)
+          <> " raw_info=" <> json.write(raw_info)
+          <> " raw_dump=" <> json.write(raw_dump))
     }
   }
 }
@@ -2892,6 +2903,11 @@ fn case_meta_canon(base) {
   match start("meta", base <> "-mc") {
     Fixture(p, out, sock, ready) -> {
       let c = connect_retry(sock, 500)
+      // 第一拍就是 proc.info(0)：meta 的 main 打完 READY 还要走到 command_loop
+      // 的阻塞 read 才挂进 WAIT_IO，这中间 proc.info(0) 的 state 可能还是
+      // running，链式哈希从第一拍就错开（CI coverage 实发 bad-step=1）。带上限
+      // 等到 main 停稳再采数，金标准不变（钉值那轮 main 本来就是 wait_io）。
+      settle_main_io(c, 100)
       let dbg = env_or("TA_CANON_DEBUG") != ""
       let dbgdir = if dbg { trace_dir(base, "mc-dbg") } else { "" }
       let r1 = ask_info(c, 1, 0)
