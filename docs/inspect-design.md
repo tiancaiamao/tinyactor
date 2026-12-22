@@ -727,6 +727,8 @@ RSS ~4 MB，`test/run_inspect_client_tests.sh` 的 `ps-stream-200k` / `json-ps-s
   所以只报 `heap_used`。要判断「长的是活集还是垃圾」看 `gc_pending`/`gc_trigger` 两个数
   （`proc.info` 已带，但同样只在 pin 住时可读），**文档与 `describe` 的 summary 都要写明**。
 - **服务端不做快照差分状态**：`heap.objects` 只回当下分布，差分在客户端（`attach … --diff 5s`）。
+  客户端两端都采到 exact（撞上 RUNNING 就隔 50ms 重采、有上限；仍 pin 不住就原样交付并
+  醒目打 `! exact: false`，不许拿全 0 快照编「泄漏消失」）。
   分配归因（§5.8.1）已经把「哪条栈在漏」答了：差分给「哪种对象在涨」，火焰图给「谁分的」。
 
 ### 5.9 用户视角：attach 之后能干什么（样例）
