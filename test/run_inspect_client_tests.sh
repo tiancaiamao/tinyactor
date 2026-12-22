@@ -816,6 +816,7 @@ SOCK_H="$WORK/h.sock"
 if ! start_fixture heap "$SOCK_H" "$TAVM" -q "$FIXTURE" heap "$SOCK_H"; then
   bad s59-3-mem-summary "heap fixture did not start"
   bad s59-4-mem-pid-histogram "heap fixture did not start"
+  bad s59-4b-mem-diff-inexact-note "heap fixture did not start"
 else
   attach_run "$SOCK_H" mem
   if [ "$RC" = 0 ] \
@@ -846,6 +847,24 @@ else
     ok s59-4-mem-pid-histogram
   else
     bad s59-4-mem-pid-histogram "rc=$RC out=[$(printf '%s' "$OUT" | head -8 | tr '\n' '|')]"
+  fi
+
+  # ---- §5.9 例 5 的反面：对 RUNNING（spin，死循环永不 recv）做差分 —— sample_once
+  # 重试用尽仍 pin 不住 ⇒ 照样交付，但必须把 exact:false 醒目打出来（§5.7 不许静默），
+  # 不许拿全 0 快照编「泄漏消失」级别的假差分。恒 RUNNING，这条是确定性的。
+  # （这一类正是 coverage-c 里 s59-5 / s6-25 偶发「total_objs N → 0 -200」的根子：
+  # 第二拍撞上 RUNNING，服务端 §5.3 只能给 exact:false 全 0，客户端不许拿它当真的。）
+  # READY 行是 `READY <kpid> <spid> <rpid> <h0> …`：$3 是 small（recv 空转、pin 得
+  # 住、堆本来就空），$4 才是 spin —— 恒 RUNNING、sample_once 重试用尽的那条路。
+  RPID="$(awk '/^READY /{print $4; exit}' "$WORK/heap.log")"
+  attach_run "$SOCK_H" mem "$RPID" --diff 0.1s
+  if [ "$RC" = 0 ] \
+     && printf '%s' "$OUT" | grep -qE '^sampling twice, 0\.100s apart …$' \
+     && printf '%s' "$OUT" | grep -qE '^total_objs 0 → 0 ' \
+     && printf '%s' "$OUT" | grep -qF '! exact: false'; then
+    ok s59-4b-mem-diff-inexact-note
+  else
+    bad s59-4b-mem-diff-inexact-note "rc=$RC rpid=$RPID out=[$(printf '%s' "$OUT" | head -6 | tr '\n' '|')]"
   fi
   # heap 夹具带两个死循环 actor（spin / spin2）：用完收场，别烧着 CPU 陪跑。
   send_cmd heap stop
