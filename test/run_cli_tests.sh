@@ -251,6 +251,10 @@ fn main() {
     print("sink open failed")
   } else {
     let _ = emit_many(200)
+    // flush 屏障：先把 200 条 burst 排空出队，孤儿记录才保证不撞上环满
+    // 丢弃（dropped() 是设计行为，不是失败路径）。屏障之后队列必空，
+    // 两条孤儿必然活到收尾 flush —— 门禁于是测的是确定性合约而非竞态。
+    print(trace.flush())
     let _ = trace.emit("{\"name\":\"orphan-b\",\"phase\":\"B\",\"cat\":\"biz\",\"spanId\":\"orphan-b\",\"fields\":{}}")
     let _ = trace.emit("{\"name\":\"orphan-e\",\"phase\":\"E\",\"cat\":\"biz\",\"spanId\":\"orphan-e\",\"fields\":{}}")
     print(trace.flush())
@@ -487,8 +491,13 @@ if span.get("tid") != 1 or span.get("dur") != 12000:
     raise SystemExit("CLI TEST FAIL: perfetto lost business span shape: %r" % span)
 if span.get("args") != {"dur_ms": 12, "step": 1}:
     raise SystemExit("CLI TEST FAIL: perfetto wrapped fields in payload: %r" % span)
-if any(e["name"] in ("orphan-b", "orphan-e") for e in biz):
-    raise SystemExit("CLI TEST FAIL: perfetto kept unbalanced B/E span")
+orphan_b = [e for e in biz if e["name"] == "orphan-b"]
+# shipped contract (fcb1ee6 #662): a trailing B whose E never lands is kept,
+# rendered ph=X with dur = last record ts - B ts; a trailing E is dropped.
+if len(orphan_b) != 1 or orphan_b[0].get("ph") != "X" or not orphan_b[0].get("dur", 0) > 0:
+    raise SystemExit("CLI TEST FAIL: perfetto lost unpaired B as X span: %r" % (orphan_b[:1],))
+if any(e["name"] == "orphan-e" for e in biz):
+    raise SystemExit("CLI TEST FAIL: perfetto kept unpaired E span")
 PY
 # Wrapped ring: rotate_file rewrites trace-000000.bin, so glob order is not
 # emission order. The decoder must sort by file mtime before linking flows.
