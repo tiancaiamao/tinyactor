@@ -836,7 +836,29 @@ wasm: $(TEST_DEPS)
 #                  默认核数封顶 8）。coverage-ta 这类在 recipe 里跑 test 的地方
 #                  就是这条路，别处也可以不用 -j。
 # TEST_JOBS=1 退回完全串行——定位单个用例或怀疑并发交互时用。
-test: test-basic test-gc test-actor test-module test-compiler test-example test-cli test-unit-gate test-opcode-mirror test-kl-link test-kl-sem test-kill-tree test-signal test-inspect test-inspect-client test-fmt-guard test-tour
+#
+# TEST_CATEGORIES 是分片的唯一列表（test 与 test-shard 共用，没有第二份要
+# 同步）。SHARDS=2 时 coverage-c 把它按 round-robin 拆成两片并行跑
+# （重活 inspect / cli / compiler 天然摊开），这正是 CI 里 coverage-c
+# 临界路径的来源——见 test-cov-shard。
+TEST_CATEGORIES := test-basic test-gc test-actor test-module test-compiler \
+	test-example test-cli test-unit-gate test-opcode-mirror test-kl-link \
+	test-kl-sem test-kill-tree test-signal test-inspect test-inspect-client \
+	test-fmt-guard test-tour
+test: $(TEST_CATEGORIES)
+
+# 第 SHARD 片（SHARDS 片中）：类别 i 取 i、i+SHARDS、i+2·SHARDS……
+# test-bootstrap 不进分片——COV 路径里它固定跟 BOOTSTRAP_SHARD（默认 0）
+# 那片跑一次；plain 路径不需要它（test-bootstrap 是独立目标）。
+shard_categories = $(shell echo $(TEST_CATEGORIES) | tr ' ' '\n' | \
+	awk -v s=$(SHARD) -v n=$(SHARDS) '(NR - 1) % n == s { printf "%s ", $$0 }')
+# 用法：$(shard_categories)（依赖全局 SHARD/SHARDS，见 test-shard）
+test-shard:
+	@test '$(SHARDS)' != '' || { echo 'test-shard: 需要 SHARDS / SHARD（如 make test-shard SHARDS=2 SHARD=0）' >&2; exit 1; }
+	@test '$(SHARD)' != '' || { echo 'test-shard: 需要 SHARDS / SHARD（如 make test-shard SHARDS=2 SHARD=0）' >&2; exit 1; }
+	@test $(SHARD) -lt $(SHARDS) || { echo "test-shard: SHARD=$(SHARD) 越界（0..$(SHARDS)-1）" >&2; exit 1; }
+	@echo "shard $(SHARD)/$(SHARDS): $(shard_categories)"
+	$(MAKE) $(shard_categories)
 
 # ============================================================
 # Coverage targets
@@ -918,6 +940,16 @@ test-cov:
 	$(MAKE) clean
 	$(COV_RUN_ENV) $(MAKE) COV=1 test test-bootstrap
 
+# 分片版 test-cov（CI coverage-c 用）：类别走 test-shard 的 round-robin，
+# test-bootstrap 固定跟 BOOTSTRAP_SHARD 片（重活，只在一片跑）。profraw
+# 落点与整跑完全一致（coverage/profraw/），所以每片收尾后在本片内
+# llvm-profdata merge 出 shard.profdata 交给 coverage-gate 汇总（ci.yml）。
+test-cov-shard:
+	$(MAKE) clean
+	$(COV_RUN_ENV) $(MAKE) COV=1 $(shard_categories) \
+		$(if $(filter $(SHARD),$(if $(BOOTSTRAP_SHARD),$(BOOTSTRAP_SHARD),0)),test-bootstrap)
+	llvm-profdata merge -sparse coverage/profraw/*.profraw -o coverage/shard.profdata
+
 # coverage: run the suite under COV=1, then gate on line coverage.
 #
 # Exactly one binary carries instrumentation (tavm — see COV_RUN_ENV
@@ -926,10 +958,20 @@ test-cov:
 # $(COV_LCOV) exactly once and the LF/LH sum the gate reads below covers the
 # whole instrumented universe. The ignore regex drops build products
 # (obj_/).
+#
+# coverage-gate 是报告+门本体，输入用 COV_PROFDATA_INPUT（profdata 列表）：
+#   make coverage                — 整跑路径，输入是本机 profraw 全集
+#   CI 汇总 job                  — 输入是各分片上传的 shard-*.profdata
+# 两路同一份门代码，判据永不漂移。
 coverage: test-cov
+	$(MAKE) coverage-gate COV_PROFDATA_INPUT='coverage/profraw/*.profraw'
+
+coverage-gate:
+	@test -n "$(COV_PROFDATA_INPUT)" || { echo 'coverage-gate: 需要 COV_PROFDATA_INPUT' >&2; exit 1; }
+	@mkdir -p $(dir $(COV_PROFDATA))
 	@command -v llvm-profdata >/dev/null 2>&1 || { echo "llvm-profdata not found (install Homebrew LLVM; it also provides the clang used for the COV build)" >&2; exit 1; }
 	@command -v $(COV_TOOL) >/dev/null 2>&1 || { echo "$(COV_TOOL) not found in PATH" >&2; exit 1; }
-	llvm-profdata merge -sparse coverage/profraw/*.profraw -o $(COV_PROFDATA)
+	llvm-profdata merge -sparse $(COV_PROFDATA_INPUT) -o $(COV_PROFDATA)
 	$(COV_TOOL) export tavm -instr-profile=$(COV_PROFDATA) -format=lcov \
 		-ignore-filename-regex='(^|/)obj_/' > $(COV_LCOV)
 	$(COV_TOOL) report tavm -instr-profile=$(COV_PROFDATA) \
