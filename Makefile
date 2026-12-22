@@ -136,6 +136,7 @@ INSPECT_LIB := lib/inspect$(MOD_SUFFIX).$(HTTP_EXT)
 COV_LIB := lib/cov$(MOD_SUFFIX).$(HTTP_EXT)
 INT_LIB := lib/int$(MOD_SUFFIX).$(HTTP_EXT)
 FLOAT_LIB := lib/float$(MOD_SUFFIX).$(HTTP_EXT)
+JSON_LIB := lib/json$(MOD_SUFFIX).$(HTTP_EXT)
 
 # Export the per-config module infix to every recipe's environment so test
 # harnesses that fabricate stub modules (test/run_crash_tests.sh) name them the
@@ -267,7 +268,8 @@ OBJ     = $(SRC:src/%.c=$(OBJ_DIR)/%.o)
 MOD_LIBS := $(DEMO_LIB) $(MATH_LIB) $(TIME_LIB) $(BUFFER_LIB) $(PROCESS_LIB) \
             $(SEXP_LIB) $(ENCODING_LIB) $(RANDOM_LIB) $(STR_LIB) $(TLS_LIB) \
             $(SHA256_LIB) $(FILE_LIB) $(OS_LIB) $(NET_LIB) $(IO_LIB) \
-            $(TIMER_LIB) $(INSPECT_LIB) $(COV_LIB) $(INT_LIB) $(FLOAT_LIB)
+            $(TIMER_LIB) $(INSPECT_LIB) $(COV_LIB) $(INT_LIB) $(FLOAT_LIB) \
+            $(JSON_LIB)
 all: tavm $(MOD_LIBS)
 
 # vendor/ 是生成物，tinyactor.deps 才是入 git 的那份（唯一真相）：
@@ -395,6 +397,9 @@ COV_MODS = lib/cov.$(HTTP_EXT) lib/cov_asan.$(HTTP_EXT) lib/cov_tsan.$(HTTP_EXT)
 # 不用它们，所以只进 TEST_DEPS；`make all` 也建，免得手跑脚本时缺库。
 INT_MODS = lib/int.$(HTTP_EXT) lib/int_asan.$(HTTP_EXT) lib/int_tsan.$(HTTP_EXT) lib/int_cov.$(HTTP_EXT)
 FLOAT_MODS = lib/float.$(HTTP_EXT) lib/float_asan.$(HTTP_EXT) lib/float_tsan.$(HTTP_EXT) lib/float_cov.$(HTTP_EXT)
+# json module — DOM parser + canonical escape (lib/json.c, issue #672). The
+# compiler never imports json, so TEST_DEPS + `make all` only, like int/float.
+JSON_MODS = lib/json.$(HTTP_EXT) lib/json_asan.$(HTTP_EXT) lib/json_tsan.$(HTTP_EXT) lib/json_cov.$(HTTP_EXT)
 # buffer module — the .tabc writer (lib/bootstrap/bytecode.ta) composes its
 # text in a Buffer, so the dylib is a driver runtime prerequisite exactly
 # like str/file/os. Defined here, before DRIVER_DEPS reads it (same
@@ -421,7 +426,7 @@ backend-gate: $(DRIVER_DEPS) vendor
 	sh test/backend/run_bridge.sh
 	bash test/backend/run_corpus.sh
 
-HDRS = ta.h ta_inline.h
+HDRS = ta.h ta_inline.h lib/json_core.h
 
 # issue #591: TOOLCHAIN_VERSION 只存在于 CFLAGS 字符串里，make 对它的变化无感知
 # —— pull 新提交后旧的 .o（烙着旧 stamp）不会重编，只重链接，装出错标安装根。
@@ -582,6 +587,11 @@ $(INT_MODS): lib/int.c $(HDRS)
 $(FLOAT_MODS): lib/float.c $(HDRS)
 	$(CC) $(MOD_CFLAGS) -fPIC -shared $(UNDEF_OK) -o $@ $< -lm $(MOD_LDLIBS)
 
+# json module — DOM parser + canonical escape; json_core.h (the shared
+# escape header, also compiled into prof.o / inspect) rides in $(HDRS).
+$(JSON_MODS): lib/json.c $(HDRS)
+	$(CC) $(MOD_CFLAGS) -fPIC -shared $(UNDEF_OK) -o $@ $< $(MOD_LDLIBS)
+
 # cov module — lazy dylib like net, no reverse edge at all (the poller
 # never touches it); cov_dump_env died with the move (no caller).
 $(COV_MODS): lib/cov.c $(HDRS)
@@ -720,7 +730,7 @@ benchmark-clean:
 # 的第一个 sexp.* 调用就 fatal（`cannot load C module 'sexp' from
 # lib/sexp.so: <dlerror>`，见 main.c find_cfunc_autoload）——以前是静默压 nil，劣化成无限分配（arena exhausted abort）
 # 或符号表缺项（undefined: null?）。
-TEST_DEPS = tinyactor vendor $(TR_DECODE) $(DRIVER_DEPS) lib/bootstrap.tabc $(DEMO_MODS) $(MATH_MODS) $(TIME_MODS) $(BUFFER_MODS) $(PROCESS_MODS) $(ENCODING_MODS) $(RANDOM_MODS) $(TLS_MODS) $(SHA256_MODS) $(NET_MODS) $(IO_MODS) $(TIMER_MODS) $(INSPECT_MODS) $(COV_MODS) $(INT_MODS) $(FLOAT_MODS)
+TEST_DEPS = tinyactor vendor $(TR_DECODE) $(DRIVER_DEPS) lib/bootstrap.tabc $(DEMO_MODS) $(MATH_MODS) $(TIME_MODS) $(BUFFER_MODS) $(PROCESS_MODS) $(ENCODING_MODS) $(RANDOM_MODS) $(TLS_MODS) $(SHA256_MODS) $(NET_MODS) $(IO_MODS) $(TIMER_MODS) $(INSPECT_MODS) $(COV_MODS) $(INT_MODS) $(FLOAT_MODS) $(JSON_MODS)
 
 test-basic: $(TEST_DEPS)
 	@bash test/run_basic_tests.sh
