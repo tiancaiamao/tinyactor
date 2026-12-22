@@ -55,7 +55,9 @@ trace.flush()                       # 排空全部队列 + fsync；测试断言�
   `src/trace.c` 与 `tools/trace_decode` 为准。
 - **span ledger**：B/E 业务事件（kind=9 `SPAN`）除写入有界环外，还复制进
   `trace-spans.bin`；该文件不轮转，长 run 环绕后仍保留完整层级。解码器
-  按 `ts + payload` 去掉 ledger/ring 重复副本，Perfetto 输出再丢弃孤儿 B/E。
+  按 `ts + payload` 去掉 ledger/ring 重复副本；Perfetto 输出里没有配对
+  E 的收尾 B 保留为 `ph:"X"`（dur = 最后一条记录 ts − B ts，#662），
+  没有配对 B 的 E 丢弃。
 - **`List(TraceEvent)` 不跨 C→TA 边界**：热路径红线，不变。
 
 ## 删除清单
@@ -83,12 +85,13 @@ The decoder orders input files by modification time before this pairing; glob/ar
 - 业务事件（llm/tool/log/delta/actor_spawn 登记）经 TA→C external fn
   `emit` 进同一 sink；B/E span 走 `span`，额外进 append-only ledger。业务事件
   频率低（每 turn 几十条），TA 侧序列化 JSON 一次的分配成本可接受。Perfetto
-  的配对检查放在离线 decoder：孤儿 B/E 不参与输出，避免 importer 因不完整
-  层级报错；JSONL 仍保留原始记录。
+  的配对检查放在离线 decoder：无配对 E 丢弃、无配对的收尾 B 保留为 X，
+  避免 importer 因不完整层级报错；JSONL 仍保留原始记录。
 - ai6 现有 trace 管线（jsonl 写入器、perfetto 分段重建、trace actor、
   spans 记账）删除——selector 解析仍在应用侧（config.ta）；模块退化为
-  无状态纯函数封装（span id 生成 + 序列化 + emit）；parent 校验由 decoder
-  的 B/E 配对承担。
+  无状态纯函数封装（span id 生成 + 序列化 + emit）；配对检查由 decoder
+  承担：无配对 E 丢弃、无配对的收尾 B 保留为 X（在途 span 不丢，
+  importer 也不会因不完整层级报错）；JSONL 仍保留原始记录。
 - `/set trace-events` 双层分发：runtime 组走本 API（**默认出厂关闭**，
   `/set` 随时开），业务组在 TA 侧 emit 封装过滤（C 层对业务 payload
   无知）。
