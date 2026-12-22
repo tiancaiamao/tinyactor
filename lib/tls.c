@@ -28,9 +28,14 @@
  *   -2 not owner — EPERM (the handle was sent to another actor; this
  *        copy must never touch the receiver's SSL* — which the receiver
  *        may already have freed);
- *   otherwise unchanged from v1: SSL_ERROR_SYSCALL keeps the syscall
- *   errno, a protocol failure (SSL_ERROR_SSL) reports EPROTO, a
- *   mid-handshake EOF reports ECONNRESET.
+ *   otherwise unchanged from v1: SSL_ERROR_SYSCALL keeps a plausible
+ *   socket-level syscall errno (run 2d9bd5: the raw value may be a stale
+ *   stamp from an unrelated earlier failing syscall — SSL_read/SSL_write
+ *   do not set errno themselves, and the successful syscalls in between
+ *   never clear it — so only socket-shaped values survive the gate in
+ *   tls_record_error, everything else reports ECONNRESET), a protocol
+ *   failure (SSL_ERROR_SSL) reports EPROTO, a mid-handshake EOF reports
+ *   ECONNRESET.
  * nil means the actor suspended on WANT_READ / WANT_WRITE
  * (vm_watch_fd + vm_yield, the net.c idiom). Under the three-phase
  * ccall protocol (src/vm.c do_ccall) the nil return is DISCARDED and
