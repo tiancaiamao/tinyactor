@@ -13,11 +13,17 @@
 
 import "tinyactor:lib/option"
 
+// length: element count — tail-recursive accumulator, so the stack
+// stays flat no matter how long the list is.
 pub fn length(lst : List(a)) -> Int {
+  length_acc(lst, 0)
+}
+
+fn length_acc(lst, acc) {
   if null?(lst) {
-    0
+    acc
   } else {
-    1 + length(cdr(lst))
+    length_acc(cdr(lst), acc + 1)
   }
 }
 
@@ -83,12 +89,18 @@ pub fn take(n : Int, lst : List(t)) -> List(t) {
   }
 }
 
-// map: apply f to each element, order preserved.
+// map: apply f to each element, order preserved. Accumulates in
+// reverse then flips with rev_append, so the traversal is tail
+// recursive and the stack stays flat for long lists.
 pub fn map(f : fn(a) -> b, lst : List(a)) -> List(b) {
+  rev_append(map_acc(f, lst, nil), nil)
+}
+
+fn map_acc(f, lst, acc) {
   if null?(lst) {
-    nil
+    acc
   } else {
-    cons(f(car(lst)), map(f, cdr(lst)))
+    map_acc(f, cdr(lst), cons(f(car(lst)), acc))
   }
 }
 
@@ -182,14 +194,12 @@ pub fn range(start : Int, end : Int) -> List(Int) {
   }
 }
 
-// flat_map: map then flatten one level; each result list is appended
-// in order, so the output is concat(map(f, lst)).
+// flat_map: map then flatten one level, in order — the output is
+// concat(map(f, lst)). Tail recursive: foldl walks lst draining each
+// result list in reverse onto the accumulator (rev_append), then one
+// final rev_append restores the order, so the stack stays flat.
 pub fn flat_map(f : fn(a) -> List(b), lst : List(a)) -> List(b) {
-  if null?(lst) {
-    nil
-  } else {
-    append(f(car(lst)), flat_map(f, cdr(lst)))
-  }
+  rev_append(foldl(fn(acc, x) { rev_append(f(x), acc) }, nil, lst), nil)
 }
 
 // uniq: order-preserving dedup — the first occurrence of each element
