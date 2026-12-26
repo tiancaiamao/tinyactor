@@ -85,17 +85,24 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#include "io_fd.h"
 #include "ta.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#ifdef __APPLE__
+/* Darwin has no pipe2. Serialize pipe + FD_CLOEXEC against our plain fork. */
+static pthread_mutex_t inherit_lock = PTHREAD_MUTEX_INITIALIZER;
+#endif
 
 typedef struct {
     VM *vm;     /* 所属 VM：dtor 经 vm_close_fd 关闭（close-vs-poll 死锁防御，
@@ -227,7 +234,14 @@ static Val process_raw_run(VM *vm, Proc *p, Val *args, int nargs) {
         return val_int(-1);
     }
 
+#ifdef __APPLE__
+    pthread_mutex_lock(&inherit_lock);
+#endif
     pid_t pid = fork();
+#ifdef __APPLE__
+    if (pid != 0)
+        pthread_mutex_unlock(&inherit_lock);
+#endif
     if (pid < 0) {
         close(in_pipe[0]);
         close(in_pipe[1]);
@@ -458,7 +472,7 @@ static pid_t proc_spawn_detached(char **argv, const posix_spawn_file_actions_t *
     return -1;
 }
 
-static pid_t proc_launch_detached(const char *cwd, char **argv) {
+static pid_t proc_launch_detached(const char *cwd, char **argv, int input) {
     posix_spawnattr_t attrs;
     posix_spawn_file_actions_t actions;
     if (posix_spawnattr_init(&attrs) != 0)
@@ -481,7 +495,8 @@ static pid_t proc_launch_detached(const char *cwd, char **argv) {
         posix_spawnattr_setsigmask(&attrs, &empty) == 0 &&
         posix_spawnattr_setsigdefault(&attrs, &defaults) == 0 &&
         posix_spawn_file_actions_addchdir_np(&actions, cwd) == 0 &&
-        posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0) == 0 &&
+        (input < 0 ? posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0)
+                   : posix_spawn_file_actions_adddup2(&actions, input, 0)) == 0 &&
         posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_WRONLY, 0) == 0 &&
         posix_spawn_file_actions_adddup2(&actions, 1, 2) == 0
 #ifndef __APPLE__
@@ -494,9 +509,26 @@ static pid_t proc_launch_detached(const char *cwd, char **argv) {
     posix_spawnattr_destroy(&attrs);
     return pid;
 }
+
+static int proc_detached_pipe(int fds[2]) {
+#ifdef __APPLE__
+    pthread_mutex_lock(&inherit_lock);
+    int rc = pipe(fds);
+    if (rc == 0 &&
+        (fcntl(fds[0], F_SETFD, FD_CLOEXEC) < 0 || fcntl(fds[1], F_SETFD, FD_CLOEXEC) < 0)) {
+        close(fds[0]);
+        close(fds[1]);
+        rc = -1;
+    }
+    pthread_mutex_unlock(&inherit_lock);
+    return rc;
+#else
+    return pipe2(fds, O_CLOEXEC);
+#endif
+}
 #endif
 
-static Val process_raw_launch_detached(VM *vm, Proc *p, Val *args, int nargs) {
+static Val process_launch_detached(VM *vm, Proc *p, Val *args, bool pipe_input) {
 #ifdef HAVE_DETACHED_SPAWN
     if (!val_is_string(args[0]) || !val_is_string(args[2]))
         return val_int(-1);
@@ -516,24 +548,51 @@ static Val process_raw_launch_detached(VM *vm, Proc *p, Val *args, int nargs) {
     char **argv = proc_build_argv(vm, args[0], args[1]);
     if (!argv)
         return val_int(-1);
-    pid_t pid = proc_launch_detached(cwd->data, argv);
+    int fds[2] = {-1, -1};
+    if (pipe_input && proc_detached_pipe(fds) != 0) {
+        proc_free_argv(argv);
+        return val_int(-1);
+    }
+    pid_t pid = -1;
+    if (!pipe_input || io_fd_set_nonblocking(fds[1]) == 0)
+        pid = proc_launch_detached(cwd->data, argv, fds[0]);
     proc_free_argv(argv);
-    return val_int(pid);
+    if (!pipe_input)
+        return val_int(pid);
+    close(fds[0]);
+    if (pid < 0) {
+        close(fds[1]);
+        return val_int(-1);
+    }
+    return ta_resource_new(p, io_fd_create(fds[1], vm), io_fd_dtor);
 #else
     return val_int(-1);
 #endif
 }
 
-static TaFunc process_funcs[] = {{"raw_run", process_raw_run, 2},
-                                 {"raw_launch_detached", process_raw_launch_detached, 3},
-                                 {"raw_stdin_w", process_raw_stdin_w, 1},
-                                 {"raw_stdout_r", process_raw_stdout_r, 1},
-                                 {"raw_wait", process_raw_wait, 1},
-                                 {"raw_close", process_raw_close, 1},
-                                 {"raw_close_stdin", process_raw_close_stdin, 1},
-                                 {"raw_pid", process_raw_pid, 1},
-                                 {"raw_kill_tree", process_raw_kill_tree, 2},
-                                 {NULL, NULL, 0}};
+static Val process_raw_launch_detached(VM *vm, Proc *p, Val *args, int nargs) {
+    return process_launch_detached(vm, p, args, false);
+}
+
+static Val process_raw_launch_detached_stdin(VM *vm, Proc *p, Val *args, int nargs) {
+    return process_launch_detached(vm, p, args, true);
+}
+
+static TaFunc process_funcs[] = {
+    {"raw_run", process_raw_run, 2},
+    {"raw_launch_detached", process_raw_launch_detached, 3},
+    {"raw_launch_detached_stdin", process_raw_launch_detached_stdin, 3},
+    {"raw_stdin_w", process_raw_stdin_w, 1},
+    {"raw_stdout_r", process_raw_stdout_r, 1},
+    {"raw_wait", process_raw_wait, 1},
+    {"raw_close", process_raw_close, 1},
+    {"raw_close_stdin", process_raw_close_stdin, 1},
+    {"raw_pid", process_raw_pid, 1},
+    {"raw_kill_tree", process_raw_kill_tree, 2},
+    {NULL, NULL, 0}};
 
 /* Dynamic module entry: dlsym("vm_load_self") after dlopen (main.c link_unit). */
-void vm_load_self(VM *vm) { vm_register_module(vm, "process", process_funcs, 9); }
+void vm_load_self(VM *vm) {
+    vm_register_module(vm, "process", process_funcs,
+                       sizeof process_funcs / sizeof process_funcs[0] - 1);
+}
