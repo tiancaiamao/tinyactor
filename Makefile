@@ -601,7 +601,7 @@ $(COV_MODS): lib/cov.c $(HDRS)
 # static registration would make `import process` a builtin no-op and
 # lib/process.ta (the Proc ADT + lift) would never load.
 PROCESS_MODS = lib/process.$(HTTP_EXT) lib/process_asan.$(HTTP_EXT) lib/process_tsan.$(HTTP_EXT) lib/process_cov.$(HTTP_EXT)
-$(PROCESS_MODS): lib/process.c $(HDRS)
+$(PROCESS_MODS): lib/process.c lib/io_fd.h $(HDRS)
 	$(CC) $(MOD_CFLAGS) -fPIC -shared $(UNDEF_OK) -o $@ $< $(MOD_LDLIBS)
 
 # sexp module (tavm bridge, test/backend) — lazy dylib like process;
