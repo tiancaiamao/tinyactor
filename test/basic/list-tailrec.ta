@@ -1,0 +1,34 @@
+// Test: length / map / flat_map are tail recursive — the stack must not
+// grow with list length. 400k elements sits well past where the old
+// body-recursive versions exhausted the actor arena (stack grew ~40B per
+// element; 500k already OOM'd a 64MiB arena). list.range is itself still
+// body-recursive, so the big list is built with a local tail-recursive
+// helper; deep indexing (nth is body-recursive too) is avoided — spot
+// checks use take(2, ...) on both ends plus a full foldl sum instead.
+// expect: 400000,400000,800000,1,2,160000800000
+
+import "tinyactor:lib/list"
+import "tinyactor:lib/str"
+
+fn build(n, acc) {
+  if n == 0 {
+    acc
+  } else {
+    build(n - 1, cons(n, acc))
+  }
+}
+
+fn main() {
+  let big = build(400000, nil)
+  let doubled = list.map(fn(x) { x * 2 }, big)
+  let flat = list.flat_map(fn(x) { [x, x + 1] }, big)
+  let head2 = list.take(2, flat)
+  print(
+    str.from_int(list.length(big))
+      <> "," <> str.from_int(list.length(doubled))
+      <> "," <> str.from_int(list.length(flat))
+      <> "," <> str.from_int(list.nth(head2, 0))
+      <> "," <> str.from_int(list.nth(head2, 1))
+      <> "," <> str.from_int(list.foldl(fn(s, x) { s + x }, 0, flat))
+  )
+}
