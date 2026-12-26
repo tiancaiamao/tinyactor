@@ -81,12 +81,15 @@
 #endif
 
 #include "ta.h"
+#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef struct {
@@ -284,20 +287,16 @@ static Val process_raw_stdout_r(VM *vm, Proc *p, Val *args, int nargs) {
     return val_int(((ChildState *)r->res->ptr)->out_fd);
 }
 
-/* Reap: close the remaining pipe fds (the child sees eof / SIGPIPE),
- * blocking-waitpid for the exit, and release the resource (later
- * operations see the released -1, matching v1's stale handle). Only a
- * normal exit yields its code (>= 0); -1 covers released handles,
- * waitpid errors, and abnormal termination. The blocking reap runs with
- * no lock held — a slow child cannot stall anyone else's spawns. */
-static Val process_raw_wait(VM *vm, Proc *p, Val *args, int nargs) {
+/* Reap and release without holding a spawn lock. When checking the group,
+ * probe only the pgid of this just-reaped child and never signal it. */
+static int process_reap(Proc *p, Val handle, bool check_group) {
     HeapResource *r;
-    int st = ta_resource_open(args[0], p, &r, -1);
+    int st = ta_resource_open(handle, p, &r, -1);
     if (st < 0)
-        return val_int(st);
+        return st;
     ChildState *ps = (ChildState *)r->res->ptr;
-    if (ps->pid == -1)
-        return val_int(-1); /* already reaped */
+    if (ps->pid < 0)
+        return -1;
     pid_t pid = ps->pid;
     ps->pid = -1;
     if (ps->in_fd >= 0) {
@@ -308,11 +307,42 @@ static Val process_raw_wait(VM *vm, Proc *p, Val *args, int nargs) {
         close(ps->out_fd);
         ps->out_fd = -1;
     }
-    ta_resource_release(r); /* dtor sees sentinels: only frees the state */
+    ta_resource_release(r);
     int status = 0;
-    if (waitpid(pid, &status, 0) < 0 || !WIFEXITED(status))
-        return val_int(-1);
-    return val_int(WEXITSTATUS(status));
+    pid_t waited;
+    do {
+        waited = waitpid(pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    if (waited < 0)
+        return -1;
+    if (check_group) {
+        /* The group may briefly retain dying members after reaping its
+         * leader. Bound the grace period and require ESRCH, not just error. */
+        for (int i = 0;; i++) {
+            if (kill(-pid, 0) < 0) {
+                if (errno == ESRCH)
+                    break;
+                return -3;
+            }
+            if (i == 50)
+                return -3;
+            const struct timespec pause = {0, 20 * 1000 * 1000};
+            nanosleep(&pause, NULL);
+        }
+    }
+    if (WIFEXITED(status))
+        return WEXITSTATUS(status);
+    if (check_group && WIFSIGNALED(status))
+        return 256 + WTERMSIG(status);
+    return -1;
+}
+
+static Val process_raw_wait(VM *vm, Proc *p, Val *args, int nargs) {
+    return val_int(process_reap(p, args[0], false));
+}
+
+static Val process_raw_wait_group(VM *vm, Proc *p, Val *args, int nargs) {
+    return val_int(process_reap(p, args[0], true));
 }
 
 /* Not-yet-waited cleanup: close both pipes + graceful reap (no signal,
@@ -390,6 +420,7 @@ static TaFunc process_funcs[] = {{"raw_run", process_raw_run, 2},
                                  {"raw_stdin_w", process_raw_stdin_w, 1},
                                  {"raw_stdout_r", process_raw_stdout_r, 1},
                                  {"raw_wait", process_raw_wait, 1},
+                                 {"raw_wait_group", process_raw_wait_group, 1},
                                  {"raw_close", process_raw_close, 1},
                                  {"raw_close_stdin", process_raw_close_stdin, 1},
                                  {"raw_pid", process_raw_pid, 1},
@@ -397,4 +428,4 @@ static TaFunc process_funcs[] = {{"raw_run", process_raw_run, 2},
                                  {NULL, NULL, 0}};
 
 /* Dynamic module entry: dlsym("vm_load_self") after dlopen (main.c link_unit). */
-void vm_load_self(VM *vm) { vm_register_module(vm, "process", process_funcs, 8); }
+void vm_load_self(VM *vm) { vm_register_module(vm, "process", process_funcs, 9); }

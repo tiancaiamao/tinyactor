@@ -1,0 +1,39 @@
+// Check that closure preserves the kernel wait status, not shell conventions.
+import "tinyactor:lib/os"
+import "tinyactor:lib/process"
+import "tinyactor:lib/result"
+
+fn check(condition, label) {
+  if !condition { print("FAIL - " <> label); os.exit(1) }
+  0
+}
+
+fn run(source) {
+  match process.run("/bin/sh", ["-c", source]) {
+    result.Ok(p) -> p
+    result.Err(e) -> { print(e); os.exit(1); run(source) }
+  }
+}
+
+fn main() {
+  let normal = run("exit 137")
+  let _ = check(match process.wait_group(normal) {
+    result.Ok(process.Exited(code)) -> code == 137
+    _ -> false
+  }, "normal exit 137")
+  let _ = check(match process.wait_group(normal) {
+    result.Err(e) -> e == "wait failed"
+    _ -> false
+  }, "released handle")
+  let abnormal = run("kill -KILL $$")
+  let _ = check(match process.wait_group(abnormal) {
+    result.Ok(process.Signaled(sig)) -> sig == 9
+    _ -> false
+  }, "actual SIGKILL")
+  let lingering = run("sleep 2 </dev/null >/dev/null 2>&1 & exit 7")
+  let _ = check(match process.wait_group(lingering) {
+    result.Err(e) -> e == "group closure not confirmed"
+    _ -> false
+  }, "living descendant prevents confirmation")
+  print("PASS")
+}
