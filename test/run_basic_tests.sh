@@ -11,5 +11,12 @@ source "$(dirname "$0")/run_stdin_tests.sh"
 source "$(dirname "$0")/run_io_fd_tests.sh"
 run_stdin_tests
 run_io_fd_tests
+TOTAL=$((TOTAL + 1))
+if bash "$SCRIPT_DIR/run_detached_process_tests.sh"; then
+  PASSED=$((PASSED + 1))
+else
+  FAILED=$((FAILED + 1))
+  FAILED_TESTS+=("detached process after VM exit")
+fi
 print_summary
 exit $([ $FAILED -eq 0 ])
