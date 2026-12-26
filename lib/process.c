@@ -287,6 +287,21 @@ static Val process_raw_stdout_r(VM *vm, Proc *p, Val *args, int nargs) {
     return val_int(((ChildState *)r->res->ptr)->out_fd);
 }
 
+static Val process_raw_exited(VM *vm, Proc *p, Val *args, int nargs) {
+    HeapResource *r;
+    int st = ta_resource_open(args[0], p, &r, -1);
+    if (st < 0)
+        return val_int(st);
+    pid_t pid = ((ChildState *)r->res->ptr)->pid;
+    if (pid <= 0)
+        return val_int(-1);
+    siginfo_t info = {0};
+    do {
+        st = waitid(P_PID, (id_t)pid, &info, WEXITED | WNOHANG | WNOWAIT);
+    } while (st < 0 && errno == EINTR);
+    return val_int(st < 0 ? -1 : info.si_pid == pid);
+}
+
 /* Reap and release without holding a spawn lock. When checking the group,
  * probe only the pgid of this just-reaped child and never signal it. */
 static int process_reap(Proc *p, Val handle, bool check_group) {
@@ -316,14 +331,11 @@ static int process_reap(Proc *p, Val handle, bool check_group) {
     if (waited < 0)
         return -1;
     if (check_group) {
-        /* The group may briefly retain dying members after reaping its
-         * leader. Bound the grace period and require ESRCH, not just error. */
+        /* Allow dying members to disappear after reaping the leader.
+         * macOS may briefly return EPERM; only ESRCH confirms closure. */
         for (int i = 0;; i++) {
-            if (kill(-pid, 0) < 0) {
-                if (errno == ESRCH)
-                    break;
-                return -3;
-            }
+            if (kill(-pid, 0) < 0 && errno == ESRCH)
+                break;
             if (i == 50)
                 return -3;
             const struct timespec pause = {0, 20 * 1000 * 1000};
@@ -421,6 +433,7 @@ static TaFunc process_funcs[] = {{"raw_run", process_raw_run, 2},
                                  {"raw_stdout_r", process_raw_stdout_r, 1},
                                  {"raw_wait", process_raw_wait, 1},
                                  {"raw_wait_group", process_raw_wait_group, 1},
+                                 {"raw_exited", process_raw_exited, 1},
                                  {"raw_close", process_raw_close, 1},
                                  {"raw_close_stdin", process_raw_close_stdin, 1},
                                  {"raw_pid", process_raw_pid, 1},
@@ -428,4 +441,4 @@ static TaFunc process_funcs[] = {{"raw_run", process_raw_run, 2},
                                  {NULL, NULL, 0}};
 
 /* Dynamic module entry: dlsym("vm_load_self") after dlopen (main.c link_unit). */
-void vm_load_self(VM *vm) { vm_register_module(vm, "process", process_funcs, 9); }
+void vm_load_self(VM *vm) { vm_register_module(vm, "process", process_funcs, 10); }

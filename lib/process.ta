@@ -36,6 +36,7 @@
 //                       termination; -2 not owner. Reaps the child,
 //                       closes the remaining pipe fds and releases the
 //                       resource — later operations see Err/closed.
+//   exited(p)        -> observe child exit without blocking or reaping.
 //   wait_group(p)    -> Ok(Exited(code) | Signaled(sig)) only after
 //                       reaping the leader and confirming group absence.
 //                       After reaping, allows up to ~1 s for the group;
@@ -76,6 +77,7 @@ external fn process.raw_stdin_w(h) -> Int
 external fn process.raw_stdout_r(h) -> Int
 external fn process.raw_wait(h) -> Int
 external fn process.raw_wait_group(h) -> Int
+external fn process.raw_exited(h) -> Int
 external fn process.raw_close(h) -> Int
 external fn process.raw_close_stdin(h) -> Int
 external fn process.raw_pid(h) -> Int
@@ -111,6 +113,15 @@ pub fn wait(p : Proc) {
   match p {
     P(h) -> process.raw_wait(h)
   }
+}
+
+// Observe exit without reaping or releasing ownership of the child.
+pub fn exited(p : Proc) -> result.Result(Bool, String) {
+  match p { P(h) -> match process.raw_exited(h) {
+      -2 -> result.Err("process not owned")
+      -1 -> result.Err("wait failed")
+      status -> result.Ok(status == 1)
+    } }
 }
 
 // Reap a process whose caller no longer needs to signal it. If the group

@@ -2,6 +2,7 @@
 import "tinyactor:lib/os"
 import "tinyactor:lib/process"
 import "tinyactor:lib/result"
+import "tinyactor:lib/time"
 
 fn check(condition, label) {
   if !condition { print("FAIL - " <> label); os.exit(1) }
@@ -30,10 +31,43 @@ fn main() {
     result.Ok(process.Signaled(sig)) -> sig == 9
     _ -> false
   }, "actual SIGKILL")
-  let lingering = run("sleep 2 </dev/null >/dev/null 2>&1 & exit 7")
-  let _ = check(match process.wait_group(lingering) {
+  let linger = run("trap '' HUP; /bin/sleep 10 </dev/null >/dev/null 2>&1 & exit 7")
+  let _ = check(await_exit(linger, time.monotonic_ms() + 3000), "shell exit observed without reaping")
+  let _ = check(match process.wait_group(linger) {
     result.Err(e) -> e == "group closure not confirmed"
     _ -> false
   }, "living descendant prevents confirmation")
+  let residual = run("trap '' HUP; /bin/sleep 10 </dev/null >/dev/null 2>&1 & exit 7")
+  let _ = check(await_exit(residual, time.monotonic_ms() + 3000), "shell exit with residual group")
+  let _ = check(process.kill_tree(residual, 9) == 0, "unreaped shell still owns its group")
+  let _ = check(match process.wait_group(residual) {
+    result.Ok(process.Exited(code)) -> code == 7
+    result.Err(e) -> { print(e); false }
+    _ -> false
+  }, "cleanup does not replace shell exit status")
+  let live = run("exec /bin/sleep 10")
+    let _ = check(match process.exited(live) {
+    result.Ok(done) -> !done
+    result.Err(e) -> { print(e); false }
+  }, "live shell is not finished")
+  let _ = check(process.kill_tree(live, 9) == 0, "kill a live owned group")
+  let _ = check(match process.wait_group(live) {
+    result.Ok(process.Signaled(sig)) -> sig == 9
+    _ -> false
+  }, "confirmed SIGKILL")
+  let _ = check(match process.exited(live) {
+    result.Err(e) -> e == "wait failed"
+    _ -> false
+  }, "cannot poll a consumed handle")
   print("PASS")
+}
+
+fn await_exit(p, deadline) {
+  match process.exited(p) {
+    result.Ok(done) -> if done { true } else if time.monotonic_ms() >= deadline { false } else {
+      let _ = time.sleep(20)
+      await_exit(p, deadline)
+    }
+    result.Err(_) -> false
+  }
 }
