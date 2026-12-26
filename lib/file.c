@@ -308,7 +308,7 @@ static Val file_mkdir_p(VM *vm, Proc *p, Val *args, int nargs) {
 
 /* Directory entries as a TA list of strings; "." and ".." are skipped.
  * Entries arrive in readdir order (unsorted) — lib/fs.ta / list.sort own
- * ordering. -1 = hard error (not a string, opendir failed). */
+ * ordering. -1 = hard error (invalid path or a failed directory scan). */
 static Val file_list_dir(VM *vm, Proc *p, Val *args, int nargs) {
     if (!val_is_string(args[0]))
         return val_int(-1);
@@ -319,14 +319,20 @@ static Val file_list_dir(VM *vm, Proc *p, Val *args, int nargs) {
         return val_int(-1);
 
     Val list = val_nil();
-    struct dirent *ent;
-    while ((ent = readdir(d)) != NULL) {
+    int read_error;
+    for (;;) {
+        errno = 0;
+        struct dirent *ent = readdir(d);
+        if (!ent) {
+            read_error = errno;
+            break;
+        }
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
             continue;
         list = val_pair(p, val_string(p, ent->d_name, (int)strlen(ent->d_name)), list);
     }
     closedir(d);
-    return list;
+    return read_error ? val_int(-1) : list;
 }
 
 /* remove(2) deletes a file or an empty directory. 1 ok, -1 hard error. */

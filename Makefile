@@ -744,8 +744,13 @@ test-gc: $(TEST_DEPS)
 test-actor: $(TEST_DEPS)
 	@bash test/run_actor_tests.sh
 
-test-module: $(TEST_DEPS)
+test-module: $(TEST_DEPS) build/file_list_dir_test$(MOD_SUFFIX)
+	@./build/file_list_dir_test$(MOD_SUFFIX)
 	@bash test/run_module_tests.sh
+
+build/file_list_dir_test$(MOD_SUFFIX): test/module/file_list_dir_test.c lib/file.c $(OBJ) $(HDRS)
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ $< $(filter-out $(OBJ_DIR)/main.o,$(OBJ)) -lpthread $(LDLIBS)
 
 test-compiler: $(TEST_DEPS)
 	@bash test/run_compiler_tests.sh
