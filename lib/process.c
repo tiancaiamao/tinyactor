@@ -76,13 +76,21 @@
  * to the child's stdin with process.close_stdin(p) instead.
  */
 
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#elif defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
 
 #include "ta.h"
+#include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
@@ -386,7 +394,138 @@ static Val process_raw_kill_tree(VM *vm, Proc *p, Val *args, int nargs) {
     return val_int(kill(-pid, val_get_int(args[1])) == 0 ? 0 : -1);
 }
 
+/* Detached launches do not have a VM resource. A pre-started reaper owns
+ * waitpid while the VM is alive. It references no VM or actor state. */
+#if defined(__APPLE__)
+#define HAVE_DETACHED_SPAWN 1
+#elif defined(__GLIBC_PREREQ)
+#if __GLIBC_PREREQ(2, 34)
+#define HAVE_DETACHED_SPAWN 1
+#endif
+#endif
+
+#ifdef HAVE_DETACHED_SPAWN
+typedef struct {
+    pthread_mutex_t lock;
+    pid_t pid;
+} DetachedReap;
+
+static void *proc_reap_detached(void *arg) {
+    DetachedReap *reap = arg;
+    pthread_mutex_lock(&reap->lock);
+    pid_t pid = reap->pid;
+    pthread_mutex_unlock(&reap->lock);
+    pthread_mutex_destroy(&reap->lock);
+    free(reap);
+    if (pid > 0) {
+        while (waitpid(pid, NULL, 0) == -1 && errno == EINTR) {
+        }
+    }
+    return NULL;
+}
+
+extern char **environ;
+
+static pid_t proc_spawn_detached(char **argv, const posix_spawn_file_actions_t *actions,
+                                 const posix_spawnattr_t *attrs) {
+    DetachedReap *reap = malloc(sizeof *reap);
+    if (!reap)
+        return -1;
+    if (pthread_mutex_init(&reap->lock, NULL) != 0) {
+        free(reap);
+        return -1;
+    }
+    pthread_attr_t thread_attrs;
+    int err = pthread_attr_init(&thread_attrs);
+    if (err == 0) {
+        pthread_mutex_lock(&reap->lock);
+        pthread_t thread;
+        err = pthread_attr_setdetachstate(&thread_attrs, PTHREAD_CREATE_DETACHED);
+        if (err == 0)
+            err = pthread_create(&thread, &thread_attrs, proc_reap_detached, reap);
+        pthread_attr_destroy(&thread_attrs);
+        if (err == 0) {
+            pid_t pid;
+            err = posix_spawn(&pid, argv[0], actions, attrs, argv, environ);
+            reap->pid = err == 0 ? pid : -1;
+            pthread_mutex_unlock(&reap->lock);
+            return err == 0 ? pid : -1;
+        }
+        pthread_mutex_unlock(&reap->lock);
+    }
+    pthread_mutex_destroy(&reap->lock);
+    free(reap);
+    return -1;
+}
+
+static pid_t proc_launch_detached(const char *cwd, char **argv) {
+    posix_spawnattr_t attrs;
+    posix_spawn_file_actions_t actions;
+    if (posix_spawnattr_init(&attrs) != 0)
+        return -1;
+    if (posix_spawn_file_actions_init(&actions) != 0) {
+        posix_spawnattr_destroy(&attrs);
+        return -1;
+    }
+    short flags = POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF;
+#ifdef __APPLE__
+    flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
+#endif
+    sigset_t empty, defaults;
+    sigemptyset(&empty);
+    sigfillset(&defaults);
+    sigdelset(&defaults, SIGKILL);
+    sigdelset(&defaults, SIGSTOP);
+    pid_t pid = -1;
+    if (posix_spawnattr_setflags(&attrs, flags) == 0 &&
+        posix_spawnattr_setsigmask(&attrs, &empty) == 0 &&
+        posix_spawnattr_setsigdefault(&attrs, &defaults) == 0 &&
+        posix_spawn_file_actions_addchdir_np(&actions, cwd) == 0 &&
+        posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0) == 0 &&
+        posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_WRONLY, 0) == 0 &&
+        posix_spawn_file_actions_adddup2(&actions, 1, 2) == 0
+#ifndef __APPLE__
+        && posix_spawn_file_actions_addclosefrom_np(&actions, 3) == 0
+#endif
+    ) {
+        pid = proc_spawn_detached(argv, &actions, &attrs);
+    }
+    posix_spawn_file_actions_destroy(&actions);
+    posix_spawnattr_destroy(&attrs);
+    return pid;
+}
+#endif
+
+static Val process_raw_launch_detached(VM *vm, Proc *p, Val *args, int nargs) {
+#ifdef HAVE_DETACHED_SPAWN
+    if (!val_is_string(args[0]) || !val_is_string(args[2]))
+        return val_int(-1);
+    HeapString *cmd = val_get_string(args[0]);
+    HeapString *cwd = val_get_string(args[2]);
+    if (cmd->len == 0 || cmd->data[0] != '/' || memchr(cmd->data, 0, cmd->len) || cwd->len == 0 ||
+        cwd->data[0] != '/' || memchr(cwd->data, 0, cwd->len))
+        return val_int(-1);
+    for (Val node = args[1]; val_is_pair(node); node = val_get_cdr(node)) {
+        Val arg = val_get_car(node);
+        if (!val_is_string(arg))
+            return val_int(-1);
+        HeapString *text = val_get_string(arg);
+        if (memchr(text->data, 0, text->len))
+            return val_int(-1);
+    }
+    char **argv = proc_build_argv(vm, args[0], args[1]);
+    if (!argv)
+        return val_int(-1);
+    pid_t pid = proc_launch_detached(cwd->data, argv);
+    proc_free_argv(argv);
+    return val_int(pid);
+#else
+    return val_int(-1);
+#endif
+}
+
 static TaFunc process_funcs[] = {{"raw_run", process_raw_run, 2},
+                                 {"raw_launch_detached", process_raw_launch_detached, 3},
                                  {"raw_stdin_w", process_raw_stdin_w, 1},
                                  {"raw_stdout_r", process_raw_stdout_r, 1},
                                  {"raw_wait", process_raw_wait, 1},
@@ -397,4 +536,4 @@ static TaFunc process_funcs[] = {{"raw_run", process_raw_run, 2},
                                  {NULL, NULL, 0}};
 
 /* Dynamic module entry: dlsym("vm_load_self") after dlopen (main.c link_unit). */
-void vm_load_self(VM *vm) { vm_register_module(vm, "process", process_funcs, 8); }
+void vm_load_self(VM *vm) { vm_register_module(vm, "process", process_funcs, 9); }

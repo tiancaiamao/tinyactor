@@ -62,6 +62,7 @@ type Proc {
 // raw_run returns Resource | -1 (int? dispatches below) — no TA union
 // type, so keep return loose; params are precise: cmd String, argv List(String).
 external fn process.raw_run(cmd : String, argv : List(String)) -> a
+external fn process.raw_launch_detached(cmd : String, argv : List(String), cwd : String) -> Int
 external fn process.raw_stdin_w(h) -> Int
 external fn process.raw_stdout_r(h) -> Int
 external fn process.raw_wait(h) -> Int
@@ -80,6 +81,15 @@ pub fn run(cmd : String, argv : List(String)) -> result.Result(Proc, String) {
   } else {
     result.Ok(P(r))
   }
+}
+
+// 在新的 OS session 启动程序：标准描述符连接 /dev/null，关闭其他描述符，
+// 继承环境。cmd 与 cwd 均须为绝对路径。调用者、actor 和 VM 退出都不取消程序。
+// 成功返回的 PID 只供观察，不是能安全 wait/kill 的 Proc 能力。退出状态须由
+// 程序自行记录。目前支持 macOS 10.15+ 和 glibc 2.34+ 的 Linux。
+pub fn launch_detached(cmd : String, argv : List(String), cwd : String) -> result.Result(Int, String) {
+  let pid = process.raw_launch_detached(cmd, argv, cwd)
+  if pid < 0 { result.Err("detached spawn failed") } else { result.Ok(pid) }
 }
 
 // Raw fd accessors: a negative int is the hard error
