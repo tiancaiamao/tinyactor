@@ -53,6 +53,7 @@
 // wait/close, the release backstop closes the pipes, kills the child
 // and reaps it (see lib/process.c dtor).
 //
+import "tinyactor:lib/io"
 import "tinyactor:lib/result"
 
 type Proc {
@@ -63,6 +64,7 @@ type Proc {
 // type, so keep return loose; params are precise: cmd String, argv List(String).
 external fn process.raw_run(cmd : String, argv : List(String)) -> a
 external fn process.raw_launch_detached(cmd : String, argv : List(String), cwd : String) -> Int
+external fn process.raw_launch_detached_stdin(cmd : String, argv : List(String), cwd : String) -> a
 external fn process.raw_stdin_w(h) -> Int
 external fn process.raw_stdout_r(h) -> Int
 external fn process.raw_wait(h) -> Int
@@ -90,6 +92,13 @@ pub fn run(cmd : String, argv : List(String)) -> result.Result(Proc, String) {
 pub fn launch_detached(cmd : String, argv : List(String), cwd : String) -> result.Result(Int, String) {
   let pid = process.raw_launch_detached(cmd, argv, cwd)
   if pid < 0 { result.Err("detached spawn failed") } else { result.Ok(pid) }
+}
+
+// 与 launch_detached 相同，但 stdin 是匿名管道。只返回写端，不返回进程能力。
+// 用 io.write / io.write_after 写入，再 io.close 送 EOF；资源释放只关闭写端。
+pub fn launch_detached_stdin(cmd : String, argv : List(String), cwd : String) -> result.Result(io.Fd, String) {
+  let r = process.raw_launch_detached_stdin(cmd, argv, cwd)
+  if int?(r) { result.Err("detached spawn failed") } else { result.Ok(io.Fd(r)) }
 }
 
 // Raw fd accessors: a negative int is the hard error
