@@ -35,7 +35,7 @@
 // File locks — multi-writer exclusion via flock on a persistent lock file:
 //
 //   lock(path)      -> Result(FileLock)       blocking exclusive lock
-//   try_lock(path)  -> Result(FileLock)       Err("io") on immediate conflict
+//   try_lock(path)  -> Result(FileLock)       Err("busy") on conflict; Err("io") on failure
 //   unlock(l)       -> Result(int)            Ok(1); Err("not owner") /
 //                                             Err("closed") same as Reader
 //
@@ -89,20 +89,18 @@ type FileLock {
   FL(Resource)
 }
 
-// lock/try_lock: Ok(FileLock) 独占持有；Err("io") = 冲突（try_lock）或
-// 打开/flock 失败。阻塞与立即拒绝的差异在 C 侧 lock_fd 的 LOCK_NB。
-pub fn lock(path : String) {
+// 非阻塞冲突由 flock 明确报告；open 或其他 flock 失败不是 busy。
+pub fn lock(path : String) -> result.Result(FileLock, String) {
   lift_lock(file.lock(path))
 }
 
-pub fn try_lock(path : String) {
+pub fn try_lock(path : String) -> result.Result(FileLock, String) {
   lift_lock(file.try_lock(path))
 }
 
-// lift_lock: Resource | -1（冲突或 IO 错误）→ Result(FileLock)。
 fn lift_lock(h) {
   if int?(h) {
-    result.Err("io")
+    result.Err(if h == -2 { "busy" } else { "io" })
   } else {
     result.Ok(FL(h))
   }

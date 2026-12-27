@@ -24,8 +24,8 @@
 
 // append/write_sync: 返回 1（成功）/ -1（失败）；fs.ta 把 -1 抬为 Err("io")。
 // append 内部 O_APPEND + fsync；write_sync 内部 tmp + fsync + rename。
-// lock/try_lock: 成功返回 Resource 锁句柄，-1 = 冲突（try_lock）或 IO 错误；
-// unlock(h): 1 | -1（已释放）| -2（非属主）。fs.ta 抬为 Result(FileLock)。
+// lock/try_lock: Resource 锁句柄；-1 = IO 错误，try_lock 的 -2 = 有其他持锁者。
+// unlock(h): 1 | -1（已释放）| -2（非属主）。fs.ta 将这些值转换成 Result。
 external fn file.mkdir_p(String) -> Int
 
 external fn file.read_range(String, Int, Int) -> String

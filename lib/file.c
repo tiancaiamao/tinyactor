@@ -20,7 +20,8 @@
  *   file.raw_reader_close(h) -> 1 | -1 | -2     (deterministic release)
  *   file.append(path, data)     -> Int (1 ok, -1 error; O_APPEND + fsync)
  *   file.write_sync(path, data) -> Int (1 ok, -1 error; tmp + fsync + rename)
- *   file.lock(path)/file.try_lock(path) -> Resource | -1 (flock LOCK_EX)
+ *   file.lock(path)      -> Resource | -1 (flock LOCK_EX)
+ *   file.try_lock(path)  -> Resource | -1 (error) | -2 (lock busy)
  *   file.unlock(h)              -> Int (1 ok, -1 released, -2 not owner)
  *                               (unlock + close; the lock dies with the fd)
  *
@@ -431,8 +432,9 @@ static Val lock_fd(VM *vm, Proc *p, Val path, int nonblock) {
         return val_int(-1);
     int op = LOCK_EX | (nonblock ? LOCK_NB : 0);
     if (flock(fd, op) != 0) {
+        int err = errno;
         close(fd);
-        return val_int(-1);
+        return val_int(nonblock && (err == EWOULDBLOCK || err == EAGAIN) ? -2 : -1);
     }
     FdState *s = (FdState *)malloc(sizeof(FdState));
     if (!s) {
