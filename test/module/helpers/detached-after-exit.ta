@@ -1,0 +1,30 @@
+// 脱离的进程不继承 VM 的描述符，并且能在 VM 退出后记录结果。
+import "tinyactor:lib/net"
+import "tinyactor:lib/os"
+import "tinyactor:lib/process"
+import "tinyactor:lib/result"
+import "tinyactor:lib/str"
+
+fn launch(dir : String) {
+  let fd = net.listen(0)
+  if fd < 3 { os.exit(1) }
+  let check = "test ! -e /dev/fd/" <> str.from_int(fd) <> " || exit 1; "
+  let wait = "i=0; while [ ! -f start ] && [ \"$i\" -lt 300 ]; do i=$((i + 1)); sleep .01; done; "
+  let code = check <> wait <> "test -f start && { printf '%s' \"$PWD\" > pending; mv pending result; }"
+  let me = self()
+  let _ = spawn(fn { send(me, process.launch_detached("/bin/sh", ["-c", code], dir)) })
+  match recv_after(2000) {
+    result.Ok(pid) when pid > 1 -> match process.launch_detached(dir <> "/missing", [], dir) {
+      result.Err(_) -> 0
+      _ -> os.exit(1)
+    }
+    _ -> os.exit(1)
+  }
+}
+
+fn main() {
+  match os.args() {
+    [_, dir] -> launch(dir)
+    _ -> os.exit(2)
+  }
+}

@@ -61,8 +61,10 @@ fn main() {
       let out = read_until(rd, "", "locked", 8)
       let c1 = check("child acquired lock", str.index_of(out, "locked") >= 0)
       let conflict = fs.try_lock(lock)
-      let c2 = check("cross-process try_lock rejected",
-        match conflict { result.Err(_) -> true; _ -> false })
+      let c2 = check("cross-process try_lock reports busy",
+        match conflict { result.Err(e) -> e == "busy"; _ -> false })
+      let c_io = check("try_lock open failure is not busy",
+        match fs.try_lock(str.concat(lock, "/missing")) { result.Err(e) -> e == "io"; _ -> false })
       let code = process.wait(p)
       let c3 = check("child exit 0", code == 0)
       // wait 已收尸：子进程的锁 fd 随进程消亡，锁此时必然空闲。
@@ -78,8 +80,8 @@ fn main() {
             check("final unlock ok", false)
         }
       }
-            if c1 + c2 + c3 + c4 == 5 { print("PASS") } else {
-        print(str.concat("FAIL - ", str.concat(str.from_int(5 - c1 - c2 - c3 - c4), " of 5 checks failed")))
+      if c1 + c2 + c_io + c3 + c4 == 6 { print("PASS") } else {
+        print(str.concat("FAIL - ", str.concat(str.from_int(6 - c1 - c2 - c_io - c3 - c4), " of 6 checks failed")))
       }
     }
   }
