@@ -1,4 +1,5 @@
 // 脱离的进程不继承 VM 的描述符，并且能在 VM 退出后记录结果。
+import "tinyactor:lib/io"
 import "tinyactor:lib/net"
 import "tinyactor:lib/os"
 import "tinyactor:lib/process"
@@ -22,9 +23,30 @@ fn launch(dir : String) {
   }
 }
 
+fn launch_with_input(dir : String) {
+  let code = "i=0; while [ ! -f start ] && [ \"$i\" -lt 300 ]; do i=$((i + 1)); sleep .01; done; " <>
+    "test -f start && set -- $(/usr/bin/cksum) && test \"$1:$2\" = 4158624869:20 && " <>
+    "printf '%s' ok > pending && mv pending result"
+  match process.launch_detached_stdin(dir <> "/missing", [], dir) {
+    result.Err(_) -> 0
+    _ -> os.exit(1)
+  }
+  match process.launch_detached_stdin("/bin/sh", ["-c", code], dir) {
+    result.Ok(writer) -> match io.write_after(writer, "private test input!\n", 1000) {
+      result.Ok(20) -> match io.close(writer) {
+        result.Ok(_) -> 0
+        _ -> os.exit(1)
+      }
+      _ -> os.exit(1)
+    }
+    _ -> os.exit(1)
+  }
+}
+
 fn main() {
   match os.args() {
     [_, dir] -> launch(dir)
+    [_, dir, "stdin"] -> launch_with_input(dir)
     _ -> os.exit(2)
   }
 }
