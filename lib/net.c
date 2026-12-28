@@ -312,9 +312,10 @@ static void net_resolve_remove(NetState *ns, NetResolve *target) {
     }
 }
 
-/* Caller must hold ns->lock. Returns the not-yet-done DNS entry for pid
- * (still queued, or already dequeued and being resolved), or NULL. Sets
- * *inflight to 1 when the resolver owns the entry (getaddrinfo running),
+/* Caller must hold ns->lock. Returns the active not-yet-done DNS entry for pid
+ * (still queued, or already dequeued and being resolved), or NULL. Cancelled
+ * in-flight entries remain resolver-owned but no longer belong to the actor.
+ * Sets *inflight to 1 when the resolver owns the entry (getaddrinfo running),
  * 0 when it is still in the FIFO queue and the worker owns it. */
 static NetResolve *net_resolve_find_pending(NetState *ns, int pid, int *inflight) {
     for (NetResolve *r = ns->resolve_queue; r; r = r->next)
@@ -323,7 +324,7 @@ static NetResolve *net_resolve_find_pending(NetState *ns, int pid, int *inflight
             return r;
         }
     for (NetResolve *r = ns->in_flight; r; r = r->next)
-        if (r->pid == pid) {
+        if (r->pid == pid && !r->cancelled) {
             *inflight = 1;
             return r;
         }
