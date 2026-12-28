@@ -209,9 +209,6 @@ else
 UNDEF_OK = -undefined dynamic_lookup
 endif
 
-tools/trace_decode: tools/trace_decode.c
-	$(CC) $(WARN_FLAGS) -O2 -o $@ $<
-
 # ============================================================
 # Per-variant module flags: a module dylib's flags follow its TARGET
 # filename suffix, never the ambient configuration (#415 flag-mix).
@@ -1372,3 +1369,7 @@ fmt-check: fmt-version-check tinyactor tavm lib/bootstrap.tabc
 			exit 1; \
 		fi; \
 	done
+
+tools/trace_decode: tools/trace_decode.c
+	$(CC) $(WARN_FLAGS) -O2 -o $@ $<
+
