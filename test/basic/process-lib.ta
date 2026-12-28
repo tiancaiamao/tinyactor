@@ -122,7 +122,9 @@ fn case_false() {
   }
 }
 
-// 4. error path: nonexistent command → Err("spawn failed").
+// 4. error path: nonexistent command → Err("spawn failed: <errno text>").
+//    Assert the prefix + a non-empty errno suffix, not the exact strerror
+//    text (locale-dependent).
 fn case_bad_cmd() {
   match process.run("/nonexistent-cmd-xyz", nil) {
     result.Ok(p) -> {
@@ -130,7 +132,10 @@ fn case_bad_cmd() {
       print("FAIL - bad cmd: unexpected Ok")
       0
     }
-    result.Err(e) -> check("bad cmd: Err spawn failed", str.eq(e, "spawn failed"))
+    result.Err(e) ->
+      check("bad cmd: Err spawn failed + errno",
+        str.index_of(e, "spawn failed: ") == 0
+          && str.length(e) > str.length("spawn failed: "))
   }
 }
 
