@@ -191,22 +191,24 @@ static void proc_free_argv(char **av) {
 
 /* Spawn cmd with argv (TA cons list of strings). stdin/stdout are
  * pipes (child ends blocking, parent ends O_NONBLOCK); stderr is
- * inherited. Returns the new resource value, or Int -1 on any failure
- * (the TA layer lifts by tag: int? -> Err("spawn failed")). The state
+ * inherited. Returns the new resource value, or Int -errno on failure
+ * (usage errors report -EINVAL; the TA layer lifts by tag and formats
+ * the errno text). The state
  * and its resource are created BEFORE the fork, so every failure path
  * just releases — the dtor sees sentinel-cleared fields and only frees
  * the state. */
 static Val process_raw_run(VM *vm, Proc *p, Val *args, int nargs) {
     char **av = proc_build_argv(vm, args[0], args[1]);
     if (!av)
-        return val_int(-1);
+        return val_int(-ENOMEM); /* types pre-checked above, so NULL is OOM */
     const char *cmd = av[0];
     /* Fail fast on a missing / non-executable cmd — see the argv note
      * in the header comment (exec remains the authority; a cmd that
      * slips through still surfaces as a child exit 127 at wait). */
     if (access(cmd, X_OK) != 0) {
+        int err = errno;
         proc_free_argv(av);
-        return val_int(-1);
+        return val_int(-err);
     }
 
     ChildState *ps = (ChildState *)malloc(sizeof(ChildState));
@@ -223,16 +225,18 @@ static Val process_raw_run(VM *vm, Proc *p, Val *args, int nargs) {
 
     int in_pipe[2], out_pipe[2];
     if (pipe(in_pipe) != 0) {
+        int err = errno;
         ta_resource_release(hr);
         proc_free_argv(av);
-        return val_int(-1);
+        return val_int(-err);
     }
     if (pipe(out_pipe) != 0) {
+        int err = errno;
         close(in_pipe[0]);
         close(in_pipe[1]);
         ta_resource_release(hr);
         proc_free_argv(av);
-        return val_int(-1);
+        return val_int(-err);
     }
 
 #ifdef __APPLE__
@@ -244,13 +248,14 @@ static Val process_raw_run(VM *vm, Proc *p, Val *args, int nargs) {
         pthread_mutex_unlock(&inherit_lock);
 #endif
     if (pid < 0) {
+        int err = errno;
         close(in_pipe[0]);
         close(in_pipe[1]);
         close(out_pipe[0]);
         close(out_pipe[1]);
         ta_resource_release(hr);
         proc_free_argv(av);
-        return val_int(-1);
+        return val_int(-err);
     }
     if (pid == 0) {
         /* child: wire the pipes onto stdio, force them BLOCKING (they
@@ -484,13 +489,14 @@ static pid_t proc_spawn_detached(char **argv, const posix_spawn_file_actions_t *
                                  const posix_spawnattr_t *attrs) {
     DetachedReap *reap = malloc(sizeof *reap);
     if (!reap)
-        return -1;
-    if (pthread_mutex_init(&reap->lock, NULL) != 0) {
+        return -ENOMEM;
+    int err = pthread_mutex_init(&reap->lock, NULL);
+    if (err != 0) {
         free(reap);
-        return -1;
+        return -err;
     }
     pthread_attr_t thread_attrs;
-    int err = pthread_attr_init(&thread_attrs);
+    err = pthread_attr_init(&thread_attrs);
     if (err == 0) {
         pthread_mutex_lock(&reap->lock);
         pthread_t thread;
@@ -503,23 +509,25 @@ static pid_t proc_spawn_detached(char **argv, const posix_spawn_file_actions_t *
             err = posix_spawn(&pid, argv[0], actions, attrs, argv, environ);
             reap->pid = err == 0 ? pid : -1;
             pthread_mutex_unlock(&reap->lock);
-            return err == 0 ? pid : -1;
+            return err == 0 ? pid : -err;
         }
         pthread_mutex_unlock(&reap->lock);
     }
     pthread_mutex_destroy(&reap->lock);
     free(reap);
-    return -1;
+    return -err;
 }
 
 static pid_t proc_launch_detached(const char *cwd, char **argv, int input) {
     posix_spawnattr_t attrs;
     posix_spawn_file_actions_t actions;
-    if (posix_spawnattr_init(&attrs) != 0)
-        return -1;
-    if (posix_spawn_file_actions_init(&actions) != 0) {
+    int rc = posix_spawnattr_init(&attrs);
+    if (rc != 0)
+        return -rc;
+    rc = posix_spawn_file_actions_init(&actions);
+    if (rc != 0) {
         posix_spawnattr_destroy(&attrs);
-        return -1;
+        return -rc;
     }
     short flags = POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF;
 #ifdef __APPLE__
@@ -530,21 +538,28 @@ static pid_t proc_launch_detached(const char *cwd, char **argv, int input) {
     sigfillset(&defaults);
     sigdelset(&defaults, SIGKILL);
     sigdelset(&defaults, SIGSTOP);
-    pid_t pid = -1;
-    if (posix_spawnattr_setflags(&attrs, flags) == 0 &&
-        posix_spawnattr_setsigmask(&attrs, &empty) == 0 &&
-        posix_spawnattr_setsigdefault(&attrs, &defaults) == 0 &&
-        posix_spawn_file_actions_addchdir_np(&actions, cwd) == 0 &&
-        (input < 0 ? posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0)
-                   : posix_spawn_file_actions_adddup2(&actions, input, 0)) == 0 &&
-        posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_WRONLY, 0) == 0 &&
-        posix_spawn_file_actions_adddup2(&actions, 1, 2) == 0
+    pid_t pid = -rc;
+    if (rc == 0)
+        rc = posix_spawnattr_setflags(&attrs, flags);
+    if (rc == 0)
+        rc = posix_spawnattr_setsigmask(&attrs, &empty);
+    if (rc == 0)
+        rc = posix_spawnattr_setsigdefault(&attrs, &defaults);
+    if (rc == 0)
+        rc = posix_spawn_file_actions_addchdir_np(&actions, cwd);
+    if (rc == 0)
+        rc = input < 0 ? posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0)
+                       : posix_spawn_file_actions_adddup2(&actions, input, 0);
+    if (rc == 0)
+        rc = posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_WRONLY, 0);
+    if (rc == 0)
+        rc = posix_spawn_file_actions_adddup2(&actions, 1, 2);
 #ifndef __APPLE__
-        && posix_spawn_file_actions_addclosefrom_np(&actions, 3) == 0
+    if (rc == 0)
+        rc = posix_spawn_file_actions_addclosefrom_np(&actions, 3);
 #endif
-    ) {
+    if (rc == 0)
         pid = proc_spawn_detached(argv, &actions, &attrs);
-    }
     posix_spawn_file_actions_destroy(&actions);
     posix_spawnattr_destroy(&attrs);
     return pid;
@@ -554,16 +569,19 @@ static int proc_detached_pipe(int fds[2]) {
 #ifdef __APPLE__
     pthread_mutex_lock(&inherit_lock);
     int rc = pipe(fds);
-    if (rc == 0 &&
-        (fcntl(fds[0], F_SETFD, FD_CLOEXEC) < 0 || fcntl(fds[1], F_SETFD, FD_CLOEXEC) < 0)) {
+    if (rc != 0) {
+        rc = -errno;
+    } else if (fcntl(fds[0], F_SETFD, FD_CLOEXEC) != 0 || fcntl(fds[1], F_SETFD, FD_CLOEXEC) != 0) {
+        int err = errno;
         close(fds[0]);
         close(fds[1]);
-        rc = -1;
+        rc = -err;
     }
     pthread_mutex_unlock(&inherit_lock);
     return rc;
 #else
-    return pipe2(fds, O_CLOEXEC);
+    int rc = pipe2(fds, O_CLOEXEC);
+    return rc == 0 ? 0 : -errno;
 #endif
 }
 #endif
@@ -571,38 +589,43 @@ static int proc_detached_pipe(int fds[2]) {
 static Val process_launch_detached(VM *vm, Proc *p, Val *args, bool pipe_input) {
 #ifdef HAVE_DETACHED_SPAWN
     if (!val_is_string(args[0]) || !val_is_string(args[2]))
-        return val_int(-1);
+        return val_int(-EINVAL);
     HeapString *cmd = val_get_string(args[0]);
     HeapString *cwd = val_get_string(args[2]);
     if (cmd->len == 0 || cmd->data[0] != '/' || memchr(cmd->data, 0, cmd->len) || cwd->len == 0 ||
         cwd->data[0] != '/' || memchr(cwd->data, 0, cwd->len))
-        return val_int(-1);
+        return val_int(-EINVAL);
     for (Val node = args[1]; val_is_pair(node); node = val_get_cdr(node)) {
         Val arg = val_get_car(node);
         if (!val_is_string(arg))
-            return val_int(-1);
+            return val_int(-EINVAL);
         HeapString *text = val_get_string(arg);
         if (memchr(text->data, 0, text->len))
-            return val_int(-1);
+            return val_int(-EINVAL);
     }
     char **argv = proc_build_argv(vm, args[0], args[1]);
     if (!argv)
-        return val_int(-1);
+        return val_int(-ENOMEM); /* types pre-checked above, so NULL is OOM */
     int fds[2] = {-1, -1};
-    if (pipe_input && proc_detached_pipe(fds) != 0) {
+    int rc = pipe_input ? proc_detached_pipe(fds) : 0;
+    if (rc != 0) {
         proc_free_argv(argv);
-        return val_int(-1);
+        return val_int(rc);
     }
-    pid_t pid = -1;
-    if (!pipe_input || io_fd_set_nonblocking(fds[1]) == 0)
+    pid_t pid;
+    if (!pipe_input || io_fd_set_nonblocking(fds[1]) == 0) {
         pid = proc_launch_detached(cwd->data, argv, fds[0]);
+    } else {
+        int err = errno;
+        pid = -err;
+    }
     proc_free_argv(argv);
     if (!pipe_input)
         return val_int(pid);
     close(fds[0]);
     if (pid < 0) {
         close(fds[1]);
-        return val_int(-1);
+        return val_int(pid);
     }
     return ta_resource_new(p, io_fd_create(fds[1], vm), io_fd_dtor);
 #else
@@ -618,6 +641,16 @@ static Val process_raw_launch_detached_stdin(VM *vm, Proc *p, Val *args, int nar
     return process_launch_detached(vm, p, args, true);
 }
 
+/* errno_str(code) -> String: readable text for a positive errno value
+ * (e.g. what a -errno spawn failure carried back). Int -1 for code <= 0. */
+static Val process_raw_errno_str(VM *vm, Proc *p, Val *args, int nargs) {
+    int code = val_get_int(args[0]);
+    if (code <= 0)
+        return val_int(-1);
+    const char *text = strerror(code);
+    return val_string(p, text, (int)strlen(text));
+}
+
 static TaFunc process_funcs[] = {
     {"raw_run", process_raw_run, 2},
     {"raw_launch_detached", process_raw_launch_detached, 3},
@@ -631,6 +664,7 @@ static TaFunc process_funcs[] = {
     {"raw_close_stdin", process_raw_close_stdin, 1},
     {"raw_pid", process_raw_pid, 1},
     {"raw_kill_tree", process_raw_kill_tree, 2},
+    {"raw_errno_str", process_raw_errno_str, 1},
     {NULL, NULL, 0}};
 
 /* Dynamic module entry: dlsym("vm_load_self") after dlopen (main.c link_unit). */
