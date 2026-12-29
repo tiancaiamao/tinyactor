@@ -2036,6 +2036,23 @@ grep -Fq 'no tinyactor.deps above' "$VDEPS/nodeps.out" || {
 }
 echo "ok tinyactor vendor rejects malformed tinyactor.deps"
 
+# A module member named begin must not capture compiler-generated sequencing.
+mkdir -p "$WORK/vendor/covbegin"
+cat > "$WORK/vendor/covbegin/ops.ta" <<'EOF'
+pub fn begin(x : Int) -> Int { x + 1 }
+pub fn twice(x : Int) -> Int { let y = begin(x); begin(y) }
+EOF
+cat > "$WORK/covbegin-main.ta" <<'EOF'
+import "covbegin:ops" as ops
+fn main() { print(ops.twice(1)) }
+EOF
+(cd "$WORK" && "$TINYACTOR" build --cov covbegin-main.ta covbegin-main.tabc)
+[ "$(cd "$WORK" && "$TINYACTOR" run covbegin-main.tabc)" = 3 ] || {
+  echo "CLI TEST FAIL: --cov module begin collision" >&2; exit 1;
+}
+
+echo "ok --cov module begin collision"
+
 # ---------- TA 覆盖率工具链（--cov / covmap / dump / html） ----------
 # Coverage instrumentation: `build --cov` rewrites fn entries AND every
 # statement / match-arm body to cov.hit(k) and emits a <out>.covmap side

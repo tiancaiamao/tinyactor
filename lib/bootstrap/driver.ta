@@ -1750,7 +1750,10 @@ fn qualify_sym(s : Symbol, mod, pubs, privs, consts, bound) -> Symbol {
 fn qualify_form(items : List(form.Form), mod, pubs, privs, consts, bound) -> form.Form {
   let head = form.nth(items, 0)
   let rest = cdr(items)
-  if form.is_sym(head, 'quote) {
+  if form.is_sym(head, 'begin) && form.is_sym(form.nth(form.items(form.nth(rest, 0)), 0), 'cov.line) {
+    // Coverage-generated sequencing is syntax, not a reference to a member named begin.
+    form.lst(cons(head, qualify_forms(rest, mod, pubs, privs, consts, bound)))
+  } else if form.is_sym(head, 'quote) {
     qualify_quoted(items, mod, pubs, privs, consts)
   } else {
     if form.is_sym(head, 'lambda) {
